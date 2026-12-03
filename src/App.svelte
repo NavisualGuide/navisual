@@ -2882,6 +2882,7 @@ See the LICENSE file in the root of this repository for complete details.
     streamStepsSeen = 0;
     locateResult = null;
     locateTrace = null;
+    hintShown = false;
     sessionId = "";
     staleResponse = false;
     history = [];
@@ -3024,6 +3025,7 @@ See the LICENSE file in the root of this repository for complete details.
     streamStepsSeen = 0;
     locateResult = null;
     locateTrace = null;
+    hintShown = false;
     staleResponse = false;
     clearPrefill();
 
@@ -3546,6 +3548,18 @@ See the LICENSE file in the root of this repository for complete details.
   // prompt and response locally, joined to this row by request_id.
   const AUTOMATIC_KINDS = ["request", "worked", "worked_auto", "task_complete"];
 
+  // What the row's locate_role says was on screen. `located` stays true only for a verified
+  // pointer; when the locator missed, the role still tells the two other things apart from
+  // nothing at all -- the AI's rough hint ring (`AiHint`) and the numbered candidate boxes
+  // of a first-locate ambiguity (`Candidates`). Without this every miss read as "no
+  // pointer" (2026-12-02: the NX and App Inventor sessions could not be told apart).
+  function locateRoleOf(located: LocateResult | null | undefined, hint: boolean, cands: number): string | null {
+    if (located) return located.role ?? null;
+    if (hint) return "AiHint";
+    if (cands >= 2) return "Candidates";
+    return null;
+  }
+
   // `over` replaces fields read from panel state, for a row about a response the panel
   // may not be showing (see logRequest).
   async function logFeedback(kind: string, note: string, over: Record<string, unknown> = {}) {
@@ -3561,7 +3575,7 @@ See the LICENSE file in the root of this repository for complete details.
           instruction: automatic ? null : (currentInstruction || null),
           target_text: steps[stepIndex]?.target_text ?? null,
           located: !!locateResult,
-          locate_role: locateResult?.role ?? null,
+          locate_role: locateRoleOf(locateResult, hintShown, candidateCount),
           locate_conf: locateResult?.confidence ?? null,
           app_window: sharedApp ? (friendlyName(sharedApp.exe_name) || sharedApp.app_name) : null,
           // The task the user typed, kept across steps so a `worked` row fired on
@@ -3590,7 +3604,7 @@ See the LICENSE file in the root of this repository for complete details.
       model: res?.model || routedModel || activeModel,
       target_text: res?.steps[0]?.target_text ?? null,
       located: !!res?.located,
-      locate_role: res?.located?.role ?? null,
+      locate_role: locateRoleOf(res?.located, !!res?.hint_shown, res?.candidates?.length ?? 0),
       locate_conf: res?.located?.confidence ?? null,
       task_prompt: taskText,
       session_id: res?.session_id || sessionId || null,
