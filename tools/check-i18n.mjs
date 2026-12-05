@@ -91,13 +91,76 @@ for (const f of [...svelteFiles, ...tsFiles]) {
 
 // --------------------------------------------------------- 3. untranslated Svelte text
 
-// Strip what cannot contain user-visible markup text.
+// Strip what cannot contain user-visible markup text. Blanked rather than removed, so
+// the line numbers in a report are the file's own.
+const blank = (m) => m.replace(/[^\n]/g, " ");
 function markupOnly(src) {
   return src
-    .replace(/<script[\s\S]*?<\/script>/g, "")
-    .replace(/<style[\s\S]*?<\/style>/g, "")
-    .replace(/<!--[\s\S]*?-->/g, "");
+    .replace(/<script[\s\S]*?<\/script>/g, blank)
+    .replace(/<style[\s\S]*?<\/style>/g, blank)
+    .replace(/<!--[\s\S]*?-->/g, blank);
 }
+
+// --- Mustaches. Rules (a) and (b) skip anything holding a `{`, and so for a year they
+// never saw `{n} of {total}` (a word between two expressions) or `{busy ? "Saving…" :
+// "Save"}` (prose inside one). Both shipped English into the Chinese panel and were found
+// on camera, not by this gate (2026-12-02 demo shoot). Expressions are matched by
+// brace depth, string-aware, since `t("k", { n })` nests braces.
+function skipString(s, i) {
+  const q = s[i];
+  for (let j = i + 1; j < s.length; j++) {
+    if (s[j] === "\\") { j++; continue; }
+    if (q === "`" && s[j] === "$" && s[j + 1] === "{") { j = skipExpr(s, j + 2); continue; }
+    if (s[j] === q) return j;
+  }
+  return s.length;
+}
+// From just inside a `{`, return the index of its matching `}`.
+function skipExpr(s, i) {
+  let depth = 0;
+  for (let j = i; j < s.length; j++) {
+    const c = s[j];
+    // Comments first: an inline handler's `// it's` would otherwise open a string
+    // that never closes and swallow the rest of the file.
+    if (c === "/" && s[j + 1] === "/") { const n = s.indexOf("\n", j); j = n < 0 ? s.length : n; }
+    else if (c === "/" && s[j + 1] === "*") { const n = s.indexOf("*/", j + 2); j = n < 0 ? s.length : n + 1; }
+    else if (c === '"' || c === "'" || c === "`") j = skipString(s, j);
+    else if (c === "{") depth++;
+    else if (c === "}") { if (depth === 0) return j; depth--; }
+  }
+  return s.length;
+}
+// Top-level `{...}` spans of a markup string: [start, end] inclusive of the braces.
+function mustaches(s) {
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "{") { const e = skipExpr(s, i + 1); out.push([i, e]); i = e; }
+  }
+  return out;
+}
+// String literals in an expression, each with the code just before and after it.
+function literals(expr) {
+  const out = [];
+  for (let i = 0; i < expr.length; i++) {
+    const c = expr[i];
+    if (c === "/" && expr[i + 1] === "/") { const n = expr.indexOf("\n", i); i = n < 0 ? expr.length : n; continue; }
+    if (c === "/" && expr[i + 1] === "*") { const n = expr.indexOf("*/", i + 2); i = n < 0 ? expr.length : n + 1; continue; }
+    if (c === '"' || c === "'" || c === "`") {
+      const e = skipString(expr, i);
+      out.push({ text: expr.slice(i + 1, e), before: expr.slice(0, i), after: expr.slice(e + 1) });
+      i = e;
+    }
+  }
+  return out;
+}
+// Prose, not a key/class/identifier: a capitalised word, or two words.
+function looksLikeProse(lit) {
+  const t = lit.replace(/\$\{[\s\S]*?\}/g, " ").trim();
+  if (!/[A-Za-z]{2,}/.test(t)) return false;
+  return /^[A-Z][a-z]+/.test(t) || /[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(t);
+}
+// Attributes whose value never reaches the screen.
+const NON_VISUAL_ATTR = /(?:^|[\s"'])(class|style|id|key|value|type|name|for|href|src|role|bind:[\w]+|on[\w]+|use:[\w]+|class:[\w-]+|style:[\w-]+|in|out|transition|animate|data-[\w-]+)\s*=\s*"?$/;
 
 // A string worth translating: has letters, and is not an identifier/class/unit soup.
 function looksUserFacing(s) {
@@ -114,6 +177,14 @@ const svelteHits = [];
 for (const f of svelteFiles) {
   const src = markupOnly(readFileSync(f, "utf8"));
   const lines = src.split("\n");
+  const spans = mustaches(src);
+  // The same markup with every expression blanked to \u0001 (newlines kept), so text
+  // around expressions can be read without the expressions' own `<`, `>` and quotes.
+  let masked = src;
+  for (const [s, e] of spans) {
+    masked = masked.slice(0, s) + src.slice(s, e + 1).replace(/[^\n]/g, "\u0001") + masked.slice(e + 1);
+  }
+  const lineAt = (idx) => src.slice(0, idx).split("\n").length;
 
   lines.forEach((line, i) => {
     // (a) attributes that render to the user
@@ -122,13 +193,48 @@ for (const f of svelteFiles) {
         svelteHits.push({ file: rel(f), line: i + 1, text: m[2].trim(), kind: m[1] });
       }
     }
-    // (b) text nodes: between a closing `>` and an opening `<`, with no mustache in it
-    for (const m of line.matchAll(/>([^<>{}]+)</g)) {
-      if (looksUserFacing(m[1])) {
-        svelteHits.push({ file: rel(f), line: i + 1, text: m[1].trim(), kind: "text" });
+  });
+
+  masked.split("\n").forEach((line, i) => {
+    // (b) text nodes: between a closing `>` and an opening `<`
+    for (const m of line.matchAll(/>([^<>]+)</g)) {
+      if (!m[1].includes("\u0001")) {
+        if (looksUserFacing(m[1])) {
+          svelteHits.push({ file: rel(f), line: i + 1, text: m[1].trim(), kind: "text" });
+        }
+        continue;
+      }
+      // (c) words standing between expressions: `{n} of {total}`
+      const words = m[1].replace(/\u0001+/g, " ").replace(/\s+/g, " ").trim();
+      // A lone identifier is not prose: `<option>gemini-3.8-flash {…}</option>`. Model ids
+      // change with every roster move, so baselining them would make the gate fail on
+      // each one. "of" still counts: no hyphen, dot or digit.
+      const isId = /^[A-Za-z0-9]*[-.\d][A-Za-z0-9.-]*$/.test(words);
+      if (/\b[A-Za-z]{2,}\b/.test(words) && !isId) {
+        svelteHits.push({ file: rel(f), line: i + 1, text: words, kind: "text+expr" });
+      }
+    }
+    // (c') the same inside a user-facing attribute: title="Delete {name}"
+    for (const m of line.matchAll(/\b(title|placeholder|aria-label|alt)\s*=\s*"([^"]*\u0001[^"]*)"/g)) {
+      const words = m[2].replace(/\u0001+/g, " ").replace(/\s+/g, " ").trim();
+      if (/\b[A-Za-z]{2,}\b/.test(words)) {
+        svelteHits.push({ file: rel(f), line: i + 1, text: words, kind: `${m[1]}+expr` });
       }
     }
   });
+
+  // (d) prose inside an expression: `{busy ? "Saving…" : "Save"}`, title={...}
+  for (const [s, e] of spans) {
+    const expr = src.slice(s + 1, e);
+    if (/^\s*[#/:]/.test(expr)) continue; // {#if} {:else} {/if}: control flow, not output
+    if (NON_VISUAL_ATTR.test(masked.slice(Math.max(0, s - 40), s))) continue;
+    for (const lit of literals(expr)) {
+      if (!looksLikeProse(lit.text)) continue;
+      if (/\bt\(\s*$/.test(lit.before)) continue;                   // the key in t("...")
+      if (/[=!]==?\s*$/.test(lit.before) || /^\s*[=!]==?/.test(lit.after)) continue; // a comparison
+      svelteHits.push({ file: rel(f), line: lineAt(s), text: lit.text.trim(), kind: "expr" });
+    }
+  }
 }
 
 // --------------------------------------------------------- 4. user-facing Rust strings

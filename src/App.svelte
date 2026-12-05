@@ -467,6 +467,7 @@ See the LICENSE file in the root of this repository for complete details.
   // auto-submitted.
   let taskSuggestions = $state<string[]>([]); // current guess list (≤3)
   let prefillActive = $state(false); // task box holds an untouched prefill
+  let settingsLoaded = $state(false); // get_settings has returned (or failed) -- see coldStartPrefill
   let showSuggestAlts = $state(false); // the ▾ popover of alternates is open
   let taskInputEl: HTMLTextAreaElement | undefined = $state(undefined);
   // The suggestion currently sitting in the box never repeats in its own
@@ -540,6 +541,13 @@ See the LICENSE file in the root of this repository for complete details.
   /// the focused app (if its nav-pack curates any) ahead of a generic
   /// "Show me around {app}". Runs only while idle with an untouched box.
   async function coldStartPrefill() {
+    // Not before the saved settings are in. The locale effect below runs once at mount,
+    // while settingsForm still holds SETTINGS_DEFAULTS: suggestions ON and the language
+    // "system". On a machine whose WebView reports English that wrote "Explore this app"
+    // into a Chinese user's box -- and when the saved settings then arrived with
+    // suggestions OFF, the re-run returned at the guard below and left the English
+    // prefill sitting there (seen on camera, 2026-12-02 demo shoot).
+    if (!settingsLoaded) return;
     if (!settingsForm.task_suggestions) return;
     if (phase !== "idle" && phase !== "error") return;
     if (task.trim() && !prefillActive) return;
@@ -3923,6 +3931,8 @@ See the LICENSE file in the root of this repository for complete details.
       // told which state they are in.
       addToHistory("system", "⚠️ Couldn't load your settings — running on defaults for now. Open Settings to reload them. (" + String(e) + ")");
     }
+    // Loaded or failed, settingsForm is now what the session runs on: prefill may start.
+    settingsLoaded = true;
 
     const sw = window.screen.availWidth;
     const sh = window.screen.availHeight;
@@ -4512,7 +4522,7 @@ See the LICENSE file in the root of this repository for complete details.
         <!-- The version sits in its own span so a narrow panel can drop it and
              keep the arrow: the chip's job is "there is an update", and the
              number is detail the tooltip and About both carry. -->
-        <button class="header-update" onclick={() => openAbout("about")} title="Update available — v{pendingUpdate.version}">
+        <button class="header-update" onclick={() => openAbout("about")} title={t("about.available", { version: pendingUpdate.version })}>
           ↑<span class="header-update-version"> {pendingUpdate.version}</span>
         </button>
       {/if}
@@ -4554,7 +4564,7 @@ See the LICENSE file in the root of this repository for complete details.
       <button
         class="goal-card"
         onclick={() => (planExpanded = !planExpanded)}
-        title={planExpanded ? "Hide the planned route" : "What Navisual thinks you're trying to do — click to see the planned route"}
+        title={planExpanded ? t("status.planHideTitle") : t("status.planShowTitle")}
       >
         <span class="goal-card-icon" aria-hidden="true">🗺️</span>
         <span class="goal-card-body">
@@ -4568,7 +4578,7 @@ See the LICENSE file in the root of this repository for complete details.
               <span class="goal-card-progress-track">
                 <span class="goal-card-progress-fill" style={`width: ${(sessionPlanCompletedCount / sessionPlanOutline.length) * 100}%`}></span>
               </span>
-              <span class="goal-card-progress-label">{Math.min(sessionPlanCompletedCount + 1, sessionPlanOutline.length)} of {sessionPlanOutline.length}</span>
+              <span class="goal-card-progress-label">{t("status.planProgress", { n: Math.min(sessionPlanCompletedCount + 1, sessionPlanOutline.length), total: sessionPlanOutline.length })}</span>
             </span>
           {/if}
         </span>
@@ -4610,7 +4620,7 @@ See the LICENSE file in the root of this repository for complete details.
           {#if isThinking}
             <!-- Streaming: later steps are already flowing past — surface the live
                  count ("~" because more may follow) instead of discarding it. -->
-            <span class="step-counter">{streamStepsSeen > 1 ? `Step 1 of ~${streamStepsSeen}` : "Step 1"}</span>
+            <span class="step-counter">{streamStepsSeen > 1 ? t("st.stepFirstOfAbout", { total: streamStepsSeen }) : t("st.stepFirst")}</span>
           {:else}
             <span class="step-counter">{t("st.stepCounter", { n: stepIndex + 1, total: steps.length })}</span>
           {/if}
@@ -4913,9 +4923,9 @@ See the LICENSE file in the root of this repository for complete details.
                    flex children to ~2px. -->
               <img src="/goldfish.svg" class="h-label-fish" alt="Navisual" title="Navisual" draggable="false" />
             {:else}
-              {entry.role === "user" || entry.role === "completed" ? "You"
-              : entry.role === "correction" ? "Wrong"
-              : entry.role === "error" ? "Error"
+              {entry.role === "user" || entry.role === "completed" ? t("hist.you")
+              : entry.role === "correction" ? t("wrong.generic")
+              : entry.role === "error" ? t("hist.error")
               : "·"}
             {/if}
           </span>
@@ -5138,7 +5148,7 @@ See the LICENSE file in the root of this repository for complete details.
           <div class="target-pick-head">{t("sess.recent")}</div>
           <!-- The list is the whole store, and the store is bounded: saying so here is the
                difference between a limit and a surprise when an old one disappears. -->
-          <p class="session-pick-hint">Only the {sessionKeep} most recent are saved — export a session to keep it, and open the file when you want it back.</p>
+          <p class="session-pick-hint">{t("sess.keepHint", { n: sessionKeep })}</p>
           <!-- Export and import live at the TOP, where they can be found without scrolling
                past twenty rows -- the plan's own §6 actions, and rule 18's lesson about
                controls that get buried. -->
@@ -5170,9 +5180,9 @@ See the LICENSE file in the root of this repository for complete details.
                 <input class="session-pick-tick" type="checkbox"
                   checked={selectedSessions.includes(sess.id)}
                   onchange={() => toggleSessionSelection(sess.id)}
-                  aria-label={`Select ${sess.task_description || "untitled task"}`} />
+                  aria-label={t("sess.selectAria", { task: sess.task_description || t("sess.untitled") })} />
                 <button class="target-pick-item" onclick={() => resumeStoredSession(sess.id)}>
-                  <span class="target-pick-name">{sess.task_description || "Untitled task"}</span>
+                  <span class="target-pick-name">{sess.task_description || t("sess.untitled")}</span>
                   <span class="target-pick-sub">
                     {whenAgo(sess.last_active_at)} · {sess.turns} turn{sess.turns === 1 ? "" : "s"}
                     <!-- The open session is marked by a word and a bar, not by colour alone:
@@ -5437,15 +5447,15 @@ See the LICENSE file in the root of this repository for complete details.
                 <span class="export-tag" class:export-miss={d.pointer === "miss"}>{d.pointer}</span>
                 {#if !d.user_typed}<span class="export-tag export-auto">{d.user_kind}</span>{/if}
                 <button class="export-drop" onclick={() => toggleRedact(d.index)}
-                  title={exportRedacted.includes(d.index) ? "Include this screenshot" : "Leave this screenshot out"}>
-                  {exportRedacted.includes(d.index) ? "restore" : "drop"}
+                  title={exportRedacted.includes(d.index) ? t("exp.includeShot") : t("exp.leaveOutShot")}>
+                  {exportRedacted.includes(d.index) ? t("exp.restoreShot") : t("exp.dropShot")}
                 </button>
               </div>
             {/each}
           </div>
 
           <button class="export-go" onclick={runExport} disabled={exportBusy}>
-            {exportBusy ? "Saving…" : "Save to folder"}
+            {exportBusy ? t("exp.saving") : t("exp.saveToFolder")}
           </button>
         {/if}
       </div>
@@ -5586,7 +5596,7 @@ See the LICENSE file in the root of this repository for complete details.
               provider={settingsForm.api_provider}
               onBuy={buyCoins}
               onRefreshBalance={refreshBalance}
-              onSignedOut={() => addToHistory("system", "Signed out — you're back on the free tier.")}
+              onSignedOut={() => addToHistory("system", t("acct.signedOutNote"))}
             />
           {:else if settingsTab === "provider"}
             <!-- Provider selector — grouped so it scales as providers + paid tiers grow -->
@@ -5693,7 +5703,7 @@ See the LICENSE file in the root of this repository for complete details.
                       placeholder="sk-ant-…" spellcheck="false" />
                   {/if}
                   <button class="key-toggle" onclick={() => { showKeyAnthropic = !showKeyAnthropic; }}>
-                    {showKeyAnthropic ? "Hide" : "Show"}
+                    {showKeyAnthropic ? t("pv.hideKey") : t("pv.showKey")}
                   </button>
                 </div>
               </div>
@@ -5727,7 +5737,7 @@ See the LICENSE file in the root of this repository for complete details.
                       placeholder="AIza…" spellcheck="false" />
                   {/if}
                   <button class="key-toggle" onclick={() => { showKeyGemini = !showKeyGemini; }}>
-                    {showKeyGemini ? "Hide" : "Show"}
+                    {showKeyGemini ? t("pv.hideKey") : t("pv.showKey")}
                   </button>
                 </div>
               </div>
@@ -5777,7 +5787,7 @@ See the LICENSE file in the root of this repository for complete details.
                 <div style="display:flex; align-items:center; gap:8px; margin-top:6px">
                   <button class="key-toggle" type="button" onclick={refreshOllamaModels}>{t("pv.refresh")}</button>
                   <span class="setting-hint" style="margin:0">
-                    {ollamaModelsMsg || `${ollamaModels.length} model${ollamaModels.length === 1 ? "" : "s"} on the server · must be vision-capable`}
+                    {ollamaModelsMsg || (ollamaModels.length === 1 ? t("pv.ollamaCountOne") : t("pv.ollamaCount", { n: ollamaModels.length }))}
                   </span>
                 </div>
               </div>
@@ -5796,7 +5806,7 @@ See the LICENSE file in the root of this repository for complete details.
                       placeholder="sk-…" spellcheck="false" />
                   {/if}
                   <button class="key-toggle" onclick={() => { showKeyOpenAI = !showKeyOpenAI; }}>
-                    {showKeyOpenAI ? "Hide" : "Show"}
+                    {showKeyOpenAI ? t("pv.hideKey") : t("pv.showKey")}
                   </button>
                 </div>
               </div>
@@ -5830,7 +5840,7 @@ See the LICENSE file in the root of this repository for complete details.
                       placeholder="sk-…" spellcheck="false" />
                   {/if}
                   <button class="key-toggle" onclick={() => { showKeyDeepSeek = !showKeyDeepSeek; }}>
-                    {showKeyDeepSeek ? "Hide" : "Show"}
+                    {showKeyDeepSeek ? t("pv.hideKey") : t("pv.showKey")}
                   </button>
                 </div>
               </div>
@@ -5863,7 +5873,7 @@ See the LICENSE file in the root of this repository for complete details.
                       placeholder="sk-…" spellcheck="false" />
                   {/if}
                   <button class="key-toggle" onclick={() => { showKeyQwen = !showKeyQwen; }}>
-                    {showKeyQwen ? "Hide" : "Show"}
+                    {showKeyQwen ? t("pv.hideKey") : t("pv.showKey")}
                   </button>
                 </div>
               </div>
@@ -5923,7 +5933,7 @@ See the LICENSE file in the root of this repository for complete details.
                       placeholder={t("pv.keyPlaceholderOptional")} spellcheck="false" />
                   {/if}
                   <button class="key-toggle" onclick={() => { showKeyCustom = !showKeyCustom; }}>
-                    {showKeyCustom ? "Hide" : "Show"}
+                    {showKeyCustom ? t("pv.hideKey") : t("pv.showKey")}
                   </button>
                 </div>
               </div>
@@ -6361,7 +6371,7 @@ See the LICENSE file in the root of this repository for complete details.
                   {#each usageView as r}
                     <div style="display:flex; align-items:baseline; gap:10px; font-size:13px">
                       <span style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-primary)">{r.model || providerName(r.provider)}</span>
-                      <span style="white-space:nowrap; min-width:84px; text-align:right; color:var(--text-secondary)">{fmtTok(r.tokens)} tok</span>
+                      <span style="white-space:nowrap; min-width:84px; text-align:right; color:var(--text-secondary)">{t("usage.tokens", { n: fmtTok(r.tokens) })}</span>
                       <span style="white-space:nowrap; min-width:62px; text-align:right; color:{r.free ? 'var(--text-secondary)' : 'var(--text-primary)'}">{fmtCost(r.cost, r.free)}</span>
                     </div>
                   {/each}
