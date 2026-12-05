@@ -20,6 +20,7 @@ mod session_html;
 mod session_export;
 mod track;
 mod tts;
+mod tutorial_page;
 // Replay harness for the reasoning-harness study. Test-only, and every entry point is
 // #[ignore]d: a run spends real money on BYOK keys.
 #[cfg(test)]
@@ -4608,6 +4609,18 @@ async fn guide_inner(
     // click left behind — read it before this request changes anything.
     resolve_pending_candidates(&app, &state, false).await;
     let is_next_requery = is_machine_continuation(&task);
+    // A web address in a new task: read that page on this machine while the screen is
+    // captured, and put its text in front of the first request (tutorial_page.rs). Only the
+    // typed task is logged; the page travels with the AI request alone.
+    let tutorial_fetch = (!task.is_empty() && !is_reply && !is_next_requery)
+        .then(|| tutorial_page::first_url(&task))
+        .flatten()
+        .map(|url| {
+            tokio::spawn(async move {
+                let r = tutorial_page::fetch(&url).await;
+                (url, r)
+            })
+        });
     if task.starts_with(SKIPPED_QUESTION_PREFIX) {
         log::info!("[memory] Next past an unanswered question: same session, language kept");
     }
@@ -5303,11 +5316,32 @@ async fn guide_inner(
         // [Screen Elements] list (often in the app's UI language) between it and the model's reply.
         // Anchor on `task` itself at the tail so a short request can't be out-shouted by a screen
         // full of another language — the user's language ≠ app-UI-language case.
-        let prompt = compose_turn1_prompt(
-            &task,
-            &window_context,
-            reply_sample.as_deref(),
-            &voice_language,
+        // A tutorial page goes in FRONT, so the request and the language anchors keep the tail.
+        let page = match tutorial_fetch {
+            Some(h) => match h.await {
+                Ok((url, Ok(f))) => {
+                    log::info!(
+                        "[tutorial] read {} chars{} from {url} (title {:?})",
+                        f.text.chars().count(),
+                        if f.truncated { ", cut to the cap" } else { "" },
+                        f.title
+                    );
+                    tutorial_page::prompt_block(&f)
+                }
+                Ok((url, Err(e))) => {
+                    log::warn!("[tutorial] could not read {url}: {e}");
+                    tutorial_page::failure_block(&url, &e.to_string())
+                }
+                Err(e) => {
+                    log::warn!("[tutorial] fetch task failed: {e}");
+                    String::new()
+                }
+            },
+            None => String::new(),
+        };
+        let prompt = format!(
+            "{page}{}",
+            compose_turn1_prompt(&task, &window_context, reply_sample.as_deref(), &voice_language)
         );
         (
             router
