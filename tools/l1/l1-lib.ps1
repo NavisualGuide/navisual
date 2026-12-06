@@ -249,8 +249,27 @@ function Get-VkCode([string]$k) {
     return $null
 }
 
-# "Ctrl+Shift+N", "Alt+F4", "Enter".
+# Keys that act on Windows rather than on the app in front: the Windows key with anything, window
+# switching (Alt+Tab, Alt+Esc), the Start menu (Ctrl+Esc) and Task Manager (Ctrl+Shift+Esc). The
+# foreground check cannot stop them, since they are sent while the task app is in front: on
+# 2026-12-06 a step's Alt+Tab then Win+D minimised every window on the founder's desktop.
+function Test-SystemCombo([string]$combo) {
+    $p = @($combo.ToLower() -split '\+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (@($p | Where-Object { $_ -in 'win', 'lwin', 'rwin', 'windows', 'meta', 'super', 'cmd', 'start' }).Count) { return $true }
+    if ($p -contains 'tab' -and $p -contains 'alt') { return $true }
+    if ($p -contains 'esc' -or $p -contains 'escape') { if ($p -contains 'alt' -or $p -contains 'ctrl' -or $p -contains 'control') { return $true } }
+    return $false
+}
+
+# Why a combo was not sent, for the run log.
+function Get-ComboFailText([string]$combo) {
+    if (Test-SystemCombo $combo) { return "keys $combo not sent: they act on Windows, not on the task app" }
+    return "keys not understood: $combo"
+}
+
+# "Ctrl+Shift+N", "Alt+F4", "Enter". System combos (Test-SystemCombo) are never sent.
 function Send-Combo([string]$combo) {
+    if (Test-SystemCombo $combo) { return $false }
     $parts = $combo -split '\+' | Where-Object { $_.Trim() -ne '' }
     if ($combo.Trim().EndsWith('++')) { $parts += '+' }
     $codes = @()
@@ -516,8 +535,12 @@ function Get-StepActions($step) {
     $dir = 0
     if ($ins -match '(?i)\bscroll\b(?:\s+[a-z]+){0,6}?\s+(down|up)\b') { if ($Matches[1] -ieq 'down') { $dir = -1 } else { $dir = 1 } }
     elseif ($ins -match '(?i)\bscroll\b(?:\s+[a-z]+){0,4}?\s+to\s+(?:the|its)\s+(bottom|end|top)\b') { if ($Matches[1] -ieq 'top') { $dir = 1 } else { $dir = -1 } }
+    # The same in Chinese: a Chinese "scroll down" went unread, so the follower clicked the open list
+    # instead and picked a wrong Type, five times in one run (tut-orca-lumenfil, 2026-12-06).
+    elseif ($ins -match '\u5411\u4E0B\u6EDA|\u5F80\u4E0B\u6EDA|\u5411\u4E0B\u7FFB|\u5F80\u4E0B\u7FFB|\u4E0B\u6ED1|\u6EDA\u5230\u5E95') { $dir = -1 }
+    elseif ($ins -match '\u5411\u4E0A\u6EDA|\u5F80\u4E0A\u6EDA|\u5411\u4E0A\u7FFB|\u5F80\u4E0A\u7FFB') { $dir = 1 }
     if ($dir -ne 0) {
-        $far = $ins -match '(?i)\b(all the way|to (the|its) (bottom|end|top)|until\b.{0,60}\b(bottom|end|footer|last))'
+        $far = $ins -match '(?i)\b(all the way|to (the|its) (bottom|end|top)|until\b.{0,60}\b(bottom|end|footer|last))|\u5230\u5E95|\u6700\u5E95'
         $a.scroll = $dir * $(if ($far) { 15 } else { 8 })
     }
     # "Scroll down over the report" with a pointer on the report: the act is the scroll, not a click.
@@ -815,5 +838,27 @@ function Get-StepActions($step) {
         $t.pos = [double]$t.before.pos - 0.001
     }
     $a.seq = @($seq | Sort-Object { $_.pos })
+    # "Click the small box to the left of the text", in English or Chinese: a person clicks the box, not
+    # the label the pointer sits on. OrcaSlicer's checkboxes do not toggle from their label, and the
+    # follower clicked "Can't find vendor I want" ten times running while the model asked for the box
+    # (2026-12-06). The box sits just left of the label's first letter; a radio button's circle too.
+    if ($a.click -and $step.located -and $step.located.bbox -and [double]$step.located.bbox.height -lt 40 -and
+        $ins -match '(?i)\b(?:check ?box|box|circle|radio(?: button)?)\b[^.]{0,30}?\bleft of\b|\bleft of\b[^.]{0,30}?\b(?:check ?box|box|circle|radio(?: button)?)\b|\u5DE6(?:\u4FA7|\u8FB9)[^\u3002]{0,8}?(?:\u65B9\u6846|\u590D\u9009\u6846|\u52FE\u9009\u6846|\u5C0F\u6846|\u5706\u5708|\u5706\u5F62|\u5355\u9009)') {
+        $a.click = @([int]([double]$step.located.bbox.x - 11), $a.click[1])
+        $a.boxLeft = $true
+    }
+    # A step that says to wait ("Wait a few seconds for it to finish loading"): a person waits, then
+    # goes on. Without this the follower clicked the pointer on OrcaSlicer's "Loading......" text and
+    # pressed Next at once, turn after turn, and the model had the window closed as stuck
+    # (2026-12-06; its filament list takes ~35 s to load). 15 s, or the step's own number up to 30;
+    # a step with nothing else to do then clicks nothing.
+    $a.wait = 0
+    if ($ins -match '(?i)\bwait\b|\bgive it\b[^.]{0,30}\bseconds?\b|\u7A0D\u7B49|\u7B49\u5F85|\u7B49\u4E00\u4E0B|\u7B49\u51E0\u79D2|\u7B49\u5B83') {
+        $a.wait = 15
+        $mw = [regex]::Match($ins, '(?i)\b([0-9]{1,2})\s*(?:s|secs?|seconds?)\b|([0-9]{1,2})\s*\u79D2')
+        if ($mw.Success) { $n = [int]("$($mw.Groups[1].Value)$($mw.Groups[2].Value)"); $a.wait = [math]::Min(30, [math]::Max(5, $n)) }
+        $zhVerb = $ins -match '\u70B9|\u5355\u51FB|\u53CC\u51FB|\u9009|\u52FE|\u6309|\u8F93\u5165|\u586B'
+        if ($a.click -and -not $verb -and -not $zhVerb -and @($a.seq).Count -eq 0) { $a.click = $null; $a.pointerOnly = $true }
+    }
     return [pscustomobject]$a
 }
