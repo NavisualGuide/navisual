@@ -16,6 +16,10 @@
 //! (Windows 11), then said click "System", which the nearest-first rule matched to Part 1's step 2
 //! -- and Part 4's "About" was then too far ahead to match, so every later turn carried Windows 7's
 //! steps. A tutorial with alternative parts reuses its names across parts.
+//!
+//! The second run (same page, free tier, Chinese) is why the first step taken must be unambiguous
+//! rather than merely score 2: turn 1 said only "press Win+I" (1 point, Part 4's alone), and
+//! turn 2's "System" scored 2 in three steps of two other parts, so the earliest won again.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,8 +30,8 @@ use crate::ai::types::GuidanceStep;
 const AHEAD: usize = 3;
 /// The steps just ahead of the last guided one, where the next answer most likely is.
 const MATCH_AHEAD: usize = 5;
-/// The score a step needs to be taken within reach (or anywhere, before any step was): the
-/// target named exactly, or two of the step's names in the instruction.
+/// The score a step needs to be taken within reach: the target named exactly, or two of the
+/// step's names in the instruction.
 const NEAR: u32 = 2;
 /// The score a step out of reach needs, and it must also beat the best step within reach: a name
 /// such as "OK" or "System" recurs in many steps and alone must not jump the list.
@@ -118,8 +122,9 @@ impl Followed {
 
     /// Move `last_guided` to the step an answer works on, taking its guidance steps in turn. Each
     /// is scored against every tutorial step ([`score`]). Before any step was guided, the best
-    /// step anywhere is taken at `NEAR` -- that is where a tutorial with alternative parts gets
-    /// its part. After, the best from the last guided step to `MATCH_AHEAD` past it is taken at
+    /// step anywhere is taken at any score, but only when no step elsewhere scores as well (equals
+    /// within `MATCH_AHEAD` of it are the same place) -- that is where a tutorial with
+    /// alternative parts gets its part, and a name every part uses must not choose it. After, the best from the last guided step to `MATCH_AHEAD` past it is taken at
     /// `NEAR`, the earliest of equals (so staying put wins a tie); a step out of that reach, ahead
     /// or behind, only at `FAR` and above the best within reach. Returns the new index when it
     /// moved.
@@ -137,7 +142,9 @@ impl Followed {
             }
             let scores: Vec<u32> = self.digest.steps.iter().map(|s| score(s, &said, &text)).collect();
             let hit = match at {
-                None => best(&scores, 0..n).filter(|&i| scores[i] >= NEAR),
+                None => best(&scores, 0..n).filter(|&i| {
+                    (0..n).all(|j| scores[j] < scores[i] || j.abs_diff(i) <= MATCH_AHEAD)
+                }),
                 Some(cur) => {
                     let reach = cur..(cur + MATCH_AHEAD + 1).min(n);
                     let near = best(&scores, reach.clone()).filter(|&i| scores[i] >= NEAR);
@@ -305,6 +312,35 @@ Windows Settings to the System page.";
         assert_eq!(f.advance(&[said(turn3, None)]), Some(12));
         let turn5 = "Look at the \"System type\" line under Device info.";
         assert_eq!(f.advance(&[said(turn5, Some("System type"))]), Some(13));
+    }
+
+    #[test]
+    fn a_name_every_part_uses_does_not_choose_the_part() {
+        // The second run (2026-12-05): same page, free tier, answers in Chinese, a leaner digest.
+        let mut f = followed(vec![
+            step("Click on the Start Button.", &["Start Button"], &[]),
+            step("Type 'System' in the Start Search box", &["Start Search box"], &["SYSTEM"]),
+            step("Click \"System\" in the Programs list.", &["System"], &[]),
+            step("Press the WIN+R keys.", &["WIN+R keys"], &["WIN+R"]),
+            step("Type the following: sysdm.cpl", &["Open:"], &["SYSDM.CPL"]),
+            step("click OK.", &["OK"], &[]),
+            step("Click on \"System Summary\"", &["System Summary"], &[]),
+            step("Type in the \"Control Panel\" search box.", &["Control Panel search box"], &[]),
+            step("Click \"Control Panel\".", &["Control Panel"], &[]),
+            step("press \"System & Security\".", &["System & Security"], &[]),
+            step("Press \"System\" and read the results.", &["System"], &[]),
+            step("Open Windows Settings by pressing Win+I on the keyboard", &["Win+I"], &["Win+I"]),
+            step("Scroll down to About at the bottom of System.", &["About"], &[]),
+            step("Click on it so you can view the information in System type.", &["About"], &[]),
+        ]);
+        f.digest.kind = super::super::digest::Kind::Sections;
+        assert_eq!(f.advance(&[said("请按键盘上的 Win+I 键打开设置。", None)]), Some(11), "Win+I is Part 4's alone");
+        let mut g = f.clone();
+        assert_eq!(f.advance(&[said("请点击左侧菜单栏中的“System”。", Some("System"))]), None);
+        assert_eq!(f.advance(&[said("请向下滚动页面，找到并点击底部的“About”。", Some("About"))]), Some(12));
+        // Had turn 1 named nothing, "System" alone (three steps, two parts) chooses nothing.
+        g.last_guided = None;
+        assert_eq!(g.advance(&[said("请点击左侧菜单栏中的“System”。", Some("System"))]), None);
     }
 
     #[test]

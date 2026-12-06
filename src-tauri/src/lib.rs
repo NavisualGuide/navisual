@@ -3205,8 +3205,16 @@ fn record_exchange(
     // After the user turn, so a fact is numbered with the turn it was kept on.
     session.add_kept(keep);
     if let Some(t) = session.tutorial.as_mut() {
-        if let Some(i) = t.advance(steps) {
-            log::info!("[tutorial] last guided: step {} of {}", i + 1, t.digest.steps.len());
+        // Every turn, moved or not, so a run can be read turn by turn from the log.
+        let moved = t.advance(steps).is_some();
+        match t.last_guided {
+            Some(i) => log::info!(
+                "[tutorial] last guided: step {} of {}{}",
+                i + 1,
+                t.digest.steps.len(),
+                if moved { " (moved)" } else { " (unchanged)" }
+            ),
+            None => log::info!("[tutorial] last guided: none yet of {}", t.digest.steps.len()),
         }
     }
     let content = steps
