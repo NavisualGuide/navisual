@@ -204,6 +204,10 @@ pub struct Parsed {
 }
 
 pub fn parse(html: &str, base: &url::Url) -> Parsed {
+    // Invisible characters a page puts inside words (Microsoft's Chinese support pages write
+    // "汇总行\u{200B}\u{200B}") would ride into a control name and never match the screen. Zero-width
+    // joiners stay: emoji sequences and some scripts need them.
+    let html: String = html.chars().filter(|c| !matches!(c, '\u{200B}' | '\u{2060}' | '\u{FEFF}')).collect();
     let dom = kuchikiki::parse_html().one(html).document_node;
     let title = dom
         .select_first("title")
@@ -796,6 +800,16 @@ hundred characters that separates an article element from a stray card somewhere
         let (bytes, _, _) = encoding_rs::GBK.encode(html);
         assert!(decode(&bytes, "text/html").contains("步骤一：打开画图"));
         assert!(decode("<p>ünïcode</p>".as_bytes(), "text/html; charset=utf-8").contains("ünïcode"));
+    }
+
+    #[test]
+    fn drops_invisible_characters_inside_words() {
+        let html = "<html><body><p>启用\u{201C}汇总行\u{200B}\u{200B}\u{201D}选项，\u{FEFF}然后求和 👩\u{200D}💻</p></body></html>";
+        let p = parse(html, &url::Url::parse("https://support.example/zh-cn/a").unwrap());
+        let text = p.doc.to_text();
+        assert!(text.contains("\u{201C}汇总行\u{201D}"), "{text:?}");
+        assert!(!text.contains('\u{200B}') && !text.contains('\u{FEFF}'));
+        assert!(text.contains("👩\u{200D}💻"), "a joiner inside an emoji stays");
     }
 
     #[test]

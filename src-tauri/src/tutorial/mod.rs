@@ -15,6 +15,8 @@
 
 pub mod digest;
 pub mod entry;
+#[cfg(all(test, windows))]
+mod eval;
 #[cfg(windows)]
 pub mod images;
 pub mod web;
@@ -98,7 +100,7 @@ pub async fn read_page(address: &str) -> Result<ReadPage, web::ReadError> {
 impl ReadPage {
     /// The pictures as the digest takes them: every one's text, the first `MAX_ATTACHED` as
     /// images too.
-    fn picture_inputs(&self) -> Vec<digest::PictureIn<'_>> {
+    pub(crate) fn picture_inputs(&self) -> Vec<digest::PictureIn<'_>> {
         #[cfg(windows)]
         {
             self.pictures
@@ -132,11 +134,11 @@ pub async fn first_turn_block(router: &mut crate::ai::router::AiRouter, page: &R
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
         let sent = router
-            .send_tool_request(digest::messages(&page.doc, &pictures), digest::tool(), digest::MAX_TOKENS)
+            .send_tool_request(digest::messages(&page.doc, &pictures), digest::tool(), digest::MAX_TOKENS, None)
             .await;
         let ms = started.elapsed().as_millis();
         match sent {
-            Ok(args) => {
+            Ok((args, _, _)) => {
                 let d = digest::parse(&args);
                 log::info!(
                     "[tutorial] digest {:?}: {} steps, {} sections, {} risky, {} pictures attached of {}, \

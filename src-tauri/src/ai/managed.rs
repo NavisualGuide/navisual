@@ -196,11 +196,18 @@ impl ManagedClient {
     /// (navisual-internal docs/tutorial-input-plan.md 3.2). The relay forwards the client's tool
     /// definition as it is and bills any parseable tool call as one request at the tier's
     /// price, so a new kind of request needs no relay change. Returns the tool's arguments.
-    pub async fn send_tool_call(&self, messages: Vec<Value>, tool: Value, max_tokens: u32) -> Result<(Value, u64, u64)> {
+    /// `tier` overrides the session's paid tier (the Developer tab's digest check measures two).
+    pub async fn send_tool_call(
+        &self,
+        messages: Vec<Value>,
+        tool: Value,
+        max_tokens: u32,
+        tier: Option<&str>,
+    ) -> Result<(Value, u64, u64)> {
         let name = tool["function"]["name"].as_str().unwrap_or_default().to_string();
         let payload = json!({
             "model": self.model,
-            "tier": self.tier,
+            "tier": tier.unwrap_or(&self.tier),
             "max_tokens": max_tokens,
             "messages": messages,
             "tools": [tool],
