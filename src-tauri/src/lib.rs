@@ -4661,10 +4661,10 @@ async fn guide_inner(
             }
         })
         .map(|url| {
-            tokio::spawn(async move {
+            tutorial::Reading(tokio::spawn(async move {
                 let r = tutorial::read_page(&url).await;
                 (url, r)
-            })
+            }))
         });
     if task.starts_with(SKIPPED_QUESTION_PREFIX) {
         log::info!("[memory] Next past an unanswered question: same session, language kept");
@@ -5363,7 +5363,7 @@ async fn guide_inner(
         // full of another language — the user's language ≠ app-UI-language case.
         // A tutorial page goes in FRONT, so the request and the language anchors keep the tail.
         let page = match tutorial_fetch {
-            Some(h) => match h.await {
+            Some(mut h) => match (&mut h.0).await {
                 Ok((url, Ok(page))) => {
                     log::info!(
                         "[tutorial] read {} chars, {} images from {} (title {:?})",

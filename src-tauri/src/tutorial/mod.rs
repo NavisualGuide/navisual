@@ -98,6 +98,18 @@ pub async fn read_page(address: &str) -> Result<ReadPage, web::ReadError> {
     })
 }
 
+/// A page being read alongside the capture. Stops the reading when dropped: a request that ends
+/// before its first turn is sent (no window to capture, say) used to leave it running, and the
+/// pictures were downloaded and read twice when the user asked again (founder's wikiHow run,
+/// 2026-12-05). OCR already running on a blocking thread finishes; nothing after it starts.
+pub struct Reading(pub tokio::task::JoinHandle<(String, Result<ReadPage, web::ReadError>)>);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl ReadPage {
     /// The pictures as the digest takes them: every one's text, the first `MAX_ATTACHED` as
     /// images too.

@@ -5,10 +5,17 @@
 //! here and every later turn carries a short stretch of it: the step before, the step the guide
 //! last worked on, and the three after.
 //!
-//! Where the user is comes from local code, not from the model: each answer's targets are matched
-//! against the names the steps say are on screen. A count the model has to keep moving is the
-//! shape that stalls (Luna left `plan_completed_count` at 1/5 for 17 turns); the target it names
-//! for the step it is giving is a field every answer already carries (design decision 8).
+//! Where the user is comes from local code, not from the model: each answer's target, clipboard
+//! text and instruction are matched against the names the steps say are on screen. A count the
+//! model has to keep moving is the shape that stalls (Luna left `plan_completed_count` at 1/5 for
+//! 17 turns); what it names for the step it is giving is in every answer already (design
+//! decision 8).
+//!
+//! The first live run (founder, wikiHow "5 ways to check if your computer is 64-bit", 2026-12-05)
+//! is why it scores rather than takes the first name that matches: the model chose Part 4
+//! (Windows 11), then said click "System", which the nearest-first rule matched to Part 1's step 2
+//! -- and Part 4's "About" was then too far ahead to match, so every later turn carried Windows 7's
+//! steps. A tutorial with alternative parts reuses its names across parts.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,9 +24,14 @@ use crate::ai::types::GuidanceStep;
 
 /// Steps shown after the one last guided.
 const AHEAD: usize = 3;
-/// How far ahead of the last guided step a target may match. A name such as "OK" recurs in many
-/// steps; looking only a little way ahead, nearest first, keeps it from jumping the list.
+/// The steps just ahead of the last guided one, where the next answer most likely is.
 const MATCH_AHEAD: usize = 5;
+/// The score a step needs to be taken within reach (or anywhere, before any step was): the
+/// target named exactly, or two of the step's names in the instruction.
+const NEAR: u32 = 2;
+/// The score a step out of reach needs, and it must also beat the best step within reach: a name
+/// such as "OK" or "System" recurs in many steps and alone must not jump the list.
+const FAR: u32 = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Followed {
@@ -54,31 +66,87 @@ fn fold(s: &str) -> String {
     s.replace('&', "").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// An instruction as names are looked for in it: folded as [`fold`] folds a name.
+fn fold_text(s: &str) -> String {
+    s.replace('&', "").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Does `text` mention `name` as a whole word? A name that starts or ends with a Latin letter or
+/// digit must not run into one ("open" is not in "reopened"); Chinese has no spaces, so a name
+/// ending in a Chinese character is matched anywhere. One-character names are never looked for.
+fn mentions(text: &str, name: &str) -> bool {
+    if name.chars().count() < 2 {
+        return false;
+    }
+    let first = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let last = name.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+    text.match_indices(name).any(|(i, _)| {
+        let before = text[..i].chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+        let after = text[i + name.len()..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+        (!first || !before) && (!last || !after)
+    })
+}
+
+/// How strongly one guidance step points at a tutorial step: 2 when its target or clipboard text
+/// is one of the step's names or values, plus 1 for each other name the instruction mentions.
+fn score(step: &super::digest::Step, said: &[String], text: &str) -> u32 {
+    let mut names: Vec<String> = Vec::new();
+    for n in step.controls.iter().chain(&step.values).map(|n| fold(n)) {
+        if !n.is_empty() && !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    let exact = names.iter().position(|n| said.contains(n));
+    let mut score = if exact.is_some() { 2 } else { 0 };
+    for (i, n) in names.iter().enumerate() {
+        if Some(i) != exact && mentions(text, n) {
+            score += 1;
+        }
+    }
+    score
+}
+
+/// The best-scoring step among `range`, the earliest of equals; `None` when none scores.
+fn best(scores: &[u32], range: impl Iterator<Item = usize>) -> Option<usize> {
+    range.filter(|&i| scores[i] > 0).max_by_key(|&i| (scores[i], std::cmp::Reverse(i)))
+}
+
 impl Followed {
     pub fn new(url: &str, digest: Digest) -> Self {
         Self { url: super::for_log(url), digest, last_guided: None }
     }
 
-    /// Move `last_guided` to the step an answer works on: the furthest step, from the last guided
-    /// one to `MATCH_AHEAD` past it, whose on-screen names or exact values one of the answer's
-    /// targets or clipboard texts equals, taking the nearest match for each guidance step in
-    /// turn. Returns the new index when it moved. Never moves back: a recurring name would
-    /// otherwise pull it to an earlier step.
+    /// Move `last_guided` to the step an answer works on, taking its guidance steps in turn. Each
+    /// is scored against every tutorial step ([`score`]). Before any step was guided, the best
+    /// step anywhere is taken at `NEAR` -- that is where a tutorial with alternative parts gets
+    /// its part. After, the best from the last guided step to `MATCH_AHEAD` past it is taken at
+    /// `NEAR`, the earliest of equals (so staying put wins a tie); a step out of that reach, ahead
+    /// or behind, only at `FAR` and above the best within reach. Returns the new index when it
+    /// moved.
     pub fn advance(&mut self, steps: &[GuidanceStep]) -> Option<usize> {
-        let from = self.last_guided.unwrap_or(0);
+        let n = self.digest.steps.len();
         let mut at = self.last_guided;
         for g in steps {
             let said: Vec<String> =
                 [g.target_text.as_deref(), g.clipboard.as_deref()].into_iter().flatten().map(fold).filter(|s| !s.is_empty()).collect();
-            if said.is_empty() {
-                continue;
+            // The target's own words are taken out of the text, so a shorter name inside it
+            // ("System" in "System type") is not counted as a second mention.
+            let mut text = fold_text(&g.instruction);
+            for s in &said {
+                text = text.replace(s.as_str(), " | ");
             }
-            let start = at.unwrap_or(from);
-            let end = (from + MATCH_AHEAD + 1).min(self.digest.steps.len());
-            let hit = (start..end).find(|&i| {
-                let s = &self.digest.steps[i];
-                s.controls.iter().chain(&s.values).any(|n| said.contains(&fold(n)))
-            });
+            let scores: Vec<u32> = self.digest.steps.iter().map(|s| score(s, &said, &text)).collect();
+            let hit = match at {
+                None => best(&scores, 0..n).filter(|&i| scores[i] >= NEAR),
+                Some(cur) => {
+                    let reach = cur..(cur + MATCH_AHEAD + 1).min(n);
+                    let near = best(&scores, reach.clone()).filter(|&i| scores[i] >= NEAR);
+                    let near_score = near.map_or(0, |i| scores[i]);
+                    let far = best(&scores, (0..n).filter(|i| !reach.contains(i)))
+                        .filter(|&i| scores[i] >= FAR && scores[i] > near_score);
+                    far.or(near)
+                }
+            };
             if hit.is_some() {
                 at = hit;
             }
@@ -110,6 +178,10 @@ short clause and guide by the screen. Before a step marked RISK, say what it doe
             self.url,
             d.steps.len()
         );
+        if d.kind == super::digest::Kind::Sections && d.sections.len() > 1 {
+            let parts: Vec<String> = d.sections.iter().map(|s| format!("{} {}", s.n, s.title)).collect();
+            out.push_str(&format!("\nIts alternative parts: {}.", parts.join("; ")));
+        }
         out.push_str(match mark {
             Some(_) => "\nSteps around where the user is (\"last guided\" is the step your last answer worked on; it may be done by now):",
             None => "\nThe first steps:",
@@ -184,7 +256,7 @@ mod tests {
         ]);
         assert_eq!(f.advance(&[guide("Notepad")]), None, "no step names it");
         assert_eq!(f.advance(&[guide("Replace")]), Some(1));
-        assert_eq!(f.advance(&[guide("Edit")]), None, "never back");
+        assert_eq!(f.advance(&[guide("Edit")]), None, "one name alone never goes back");
         // A clipboard value counts, and a sequence moves it to its furthest step.
         let typed: GuidanceStep =
             serde_json::from_value(serde_json::json!({"instruction": "x", "clipboard": "cat"})).unwrap();
@@ -196,7 +268,51 @@ mod tests {
         let mut steps: Vec<Step> = (0..8).map(|i| step(&format!("step {i}"), &[&format!("C{i}")], &[])).collect();
         steps.push(step("Click OK", &["OK"], &[]));
         let mut f = followed(steps);
+        f.last_guided = Some(0);
         assert_eq!(f.advance(&[guide("OK")]), None, "OK is 8 steps ahead");
+    }
+
+    fn said(instruction: &str, target: Option<&str>) -> GuidanceStep {
+        serde_json::from_value(serde_json::json!({"instruction": instruction, "target_text": target})).unwrap()
+    }
+
+    #[test]
+    fn the_part_the_model_chose_holds_though_its_names_recur_in_other_parts() {
+        // The founder's wikiHow run (2026-12-05), its steps as digested, its answers as given.
+        let mut f = followed(vec![
+            step("Click on the Start Button.", &["Start Button"], &[]),
+            step("Type 'System' in the Start Search box", &["Start Search"], &["System"]),
+            step("Click \"System\" in the Programs list.", &["Programs", "System"], &[]),
+            step("Read the results.", &["System", "System type"], &[]),
+            step("Press the WIN+R keys.", &["WIN+R"], &["WIN+R"]),
+            step("Type sysdm.cpl and click OK.", &["Open", "OK"], &["sysdm.cpl"]),
+            step("Click \"System Summary\".", &["System Summary", "System Type"], &[]),
+            step("Type in the Control Panel search box.", &["Control Panel"], &["Control Panel"]),
+            step("Click \"Control Panel\".", &["Control Panel"], &[]),
+            step("Press \"System & Security\".", &["System & Security"], &[]),
+            step("Press \"System\" and read the results.", &["System", "System type:"], &[]),
+            step("Open Windows Settings by pressing Win+I.", &["Win+I", "System"], &["Win+I"]),
+            step("Scroll down to About at the bottom of System.", &["System", "About"], &[]),
+            step("Click on it to view System type.", &["About", "System type"], &[]),
+        ]);
+        f.digest.kind = super::super::digest::Kind::Sections;
+        let turn1 = "Since you are on Windows 11, we'll follow Part 4: press Win+I on your keyboard to open \
+Windows Settings to the System page.";
+        assert_eq!(f.advance(&[said(turn1, None)]), Some(11), "Part 4's first step, not Part 1's");
+        let turn2 = "Settings opened to the Home page instead of System, so click \"System\" near the top of the left sidebar.";
+        assert_eq!(f.advance(&[said(turn2, Some("System"))]), None, "System alone stays in Part 4");
+        let turn3 = "Scroll down on the right side of the System settings page to see the \"About\" option at the bottom.";
+        assert_eq!(f.advance(&[said(turn3, None)]), Some(12));
+        let turn5 = "Look at the \"System type\" line under Device info.";
+        assert_eq!(f.advance(&[said(turn5, Some("System type"))]), Some(13));
+    }
+
+    #[test]
+    fn a_name_is_mentioned_only_as_a_whole_word() {
+        assert!(mentions("click open to start", "open"));
+        assert!(!mentions("it reopened the file", "open"));
+        assert!(mentions("点击全选按钮", "全选"));
+        assert!(!mentions("press a", "a"), "one character is never looked for");
     }
 
     #[test]
