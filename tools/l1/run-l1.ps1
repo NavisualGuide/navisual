@@ -126,6 +126,12 @@ function Get-TargetInfo([string]$work) {
     return (Get-Content $f -Raw | ConvertFrom-Json)
 }
 
+# Keys and text only while the task app (or its own dialog) is in front; see Get-PidAt in l1-lib.
+function Test-InputGoesToApp([uint32[]]$appPids, [uint32]$navPid) {
+    $fp = Get-ForegroundPid
+    return ($fp -ne 0 -and $fp -ne $navPid -and $appPids -contains $fp)
+}
+
 # The task's window: by title where the setup gave one (Explorer shares its process with the
 # shell and every other folder window), else the process's first titled window.
 function Get-TargetWindow($info) {
@@ -355,6 +361,9 @@ function Invoke-L1Run($task, [int]$rep) {
         $a = Get-StepActions $s
         $acted = $false
         $tw = Get-TargetWindow $tinfo
+        $appPids = @([uint32]$targetPid)
+        if ($tw) { $appPids += [uint32]$tw.Pid }
+        $blocked = $false
         $needsTarget = @($a.seq | Where-Object { $_.kind -in 'paste', 'text' }).Count -gt 0
         foreach ($sk in @($a.skipped)) { Write-L1 "skipped text $sk -- no pointer on that field" }
         if ($a.pointerOnly) { Write-L1 "pointer shown, but the step asks for no click" }
@@ -372,9 +381,12 @@ function Invoke-L1Run($task, [int]$rep) {
             if ($tw) {
                 $fgH = [L1W]::GetForegroundWindow(); $fgPid = 0
                 [L1W]::GetWindowThreadProcessId($fgH, [ref]$fgPid) | Out-Null
-                if ($fgH -ne $tw.Hwnd -and ($fgPid -ne $targetPid -or $fgPid -eq $navPid)) { Focus-ByTitleBar $tw.Hwnd | Out-Null; Write-L1 "refocused the app" }
+                if ($fgH -ne $tw.Hwnd -and ($fgPid -ne $targetPid -or $fgPid -eq $navPid)) {
+                    if (Focus-ByTitleBar $tw.Hwnd) { Write-L1 "refocused the app" }
+                    else { Write-L1 "could not bring the app to the front (in front: '$(Get-ForegroundTitle)')" }
+                }
             }
-            Send-Combo 'Esc' | Out-Null
+            if (Test-InputGoesToApp $appPids $navPid) { Send-Combo 'Esc' | Out-Null }
             Write-L1 "planted silent failure: Esc instead of acting on '$($s.target_text)'"
             $silentFired = $true; $acted = $true
         }
@@ -388,8 +400,9 @@ function Invoke-L1Run($task, [int]$rep) {
             }
             $b = $s.located.bbox
             $cy = [int]($b.y + $b.height / 2)
-            Drag-Between ([int]$b.x + 2) $cy ([int]($b.x + $b.width) - 2) $cy
-            Write-L1 "drag across '$($s.located.name)' ($($b.x)..$($b.x + $b.width), $cy)"; $acted = $true
+            if ((Get-PidAt ([int]$b.x + 2) $cy) -notin $appPids) { $blocked = $true; Write-L1 "drag not sent: another app's window is there" }
+            else { Drag-Between ([int]$b.x + 2) $cy ([int]($b.x + $b.width) - 2) $cy }
+            if (-not $blocked) { Write-L1 "drag across '$($s.located.name)' ($($b.x)..$($b.x + $b.width), $cy)"; $acted = $true }
         }
         elseif ($a.areaClick -and $tw) {
             # Inside the app window: its middle, or lower left for "an empty area" -- the spot the
@@ -398,11 +411,13 @@ function Invoke-L1Run($task, [int]$rep) {
             $fx = 0.5; $fy = 0.55
             if ($a.areaClick -eq 'empty') { $fx = 0.25; $fy = 0.75 }
             $ax = [int]($r.Left + ($r.Right - $r.Left) * $fx); $ay = [int]($r.Top + ($r.Bottom - $r.Top) * $fy)
-            Click-Point $ax $ay
-            $clicks++; $acted = $true
-            Write-L1 "click ($ax,$ay) in the app's $($a.areaClick) area -- the step names no control"
+            if ((Get-PidAt $ax $ay) -notin $appPids) { $blocked = $true; Write-L1 "click ($ax,$ay) not sent: another app's window is there" }
+            else { Click-Point $ax $ay; $clicks++; $acted = $true }
+            if (-not $blocked) { Write-L1 "click ($ax,$ay) in the app's $($a.areaClick) area -- the step names no control" }
             Start-Sleep -Milliseconds 400
             foreach ($t in @($a.seq)) {
+                if ($blocked) { break }
+                if (-not (Test-InputGoesToApp $appPids $navPid)) { $blocked = $true; Write-L1 "in front is '$(Get-ForegroundTitle)', not the task app: nothing more sent for this step"; break }
                 if ($t.kind -eq 'paste') { if (Paste-Text $t.value) { Write-L1 "paste '$($t.value)'" } else { Write-L1 "paste '$($t.value)' -- the clipboard would not take it" } }
                 elseif ($t.kind -eq 'text') { Send-Text $t.value; Write-L1 "type '$($t.value)'" }
                 elseif (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 "keys not understood: $($t.value)" }
@@ -429,7 +444,10 @@ function Invoke-L1Run($task, [int]$rep) {
                 $fgH = [L1W]::GetForegroundWindow()
                 $fgPid = [uint32]0
                 [L1W]::GetWindowThreadProcessId($fgH, [ref]$fgPid) | Out-Null
-                if ($fgH -ne $tw.Hwnd -and ($fgPid -ne $targetPid -or $fgPid -eq $navPid)) { Focus-ByTitleBar $tw.Hwnd | Out-Null; Write-L1 "refocused the app" }
+                if ($fgH -ne $tw.Hwnd -and ($fgPid -ne $targetPid -or $fgPid -eq $navPid)) {
+                    if (Focus-ByTitleBar $tw.Hwnd) { Write-L1 "refocused the app" }
+                    else { Write-L1 "could not bring the app to the front (in front: '$(Get-ForegroundTitle)')" }
+                }
                 elseif (-not $a.click) {
                     # Keys with no click: the hand rests over the middle of the app. Blender sends a
                     # key to the area under the mouse, and the last click may have left it elsewhere.
@@ -439,6 +457,8 @@ function Invoke-L1Run($task, [int]$rep) {
                 Start-Sleep -Milliseconds 300
             }
             foreach ($t in $before) {
+                if ($blocked) { break }
+                if (-not (Test-InputGoesToApp $appPids $navPid)) { $blocked = $true; Write-L1 "in front is '$(Get-ForegroundTitle)', not the task app: nothing more sent for this step"; break }
                 if ($t.kind -eq 'paste') { if (Paste-Text $t.value) { Write-L1 "paste '$($t.value)'" } else { Write-L1 "paste '$($t.value)' -- the clipboard would not take it" } }
                 elseif ($t.kind -eq 'text') { Send-Text $t.value; Write-L1 "type '$($t.value)'" }
                 elseif (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 "keys not understood: $($t.value)" }
@@ -466,18 +486,22 @@ function Invoke-L1Run($task, [int]$rep) {
                     # 2026-10-12). A person who missed types where focus is; the select-all goes.
                     $after = @($after | Where-Object { -not $_.before })
                 }
-                Click-Point $x $y -Button $a.button -Double:$a.double -Triple:([bool]$a.triple) -Modifier ([string]$a.clickMod)
-                $clicks++; $acted = $true
-                Write-L1 "click ($x,$y) $($a.button)$(if ($a.double) {' double'})$(if ($a.triple) {' triple'})$(if ($a.clickMod) {" with $($a.clickMod)"})"
+                if ($blocked -or (Get-PidAt $x $y) -notin $appPids) { $blocked = $true; Write-L1 "click ($x,$y) not sent: another app's window is there (in front: '$(Get-ForegroundTitle)')" }
+                else { Click-Point $x $y -Button $a.button -Double:$a.double -Triple:([bool]$a.triple) -Modifier ([string]$a.clickMod); $clicks++; $acted = $true }
+                if (-not $blocked) { Write-L1 "click ($x,$y) $($a.button)$(if ($a.double) {' double'})$(if ($a.triple) {' triple'})$(if ($a.clickMod) {" with $($a.clickMod)"})" }
                 Start-Sleep -Milliseconds 400
             }
             foreach ($t in $after) {
+                if ($blocked) { break }
+                if (-not (Test-InputGoesToApp $appPids $navPid)) { $blocked = $true; Write-L1 "in front is '$(Get-ForegroundTitle)', not the task app: nothing more sent for this step"; break }
                 if ($t.kind -eq 'paste') { if (Paste-Text $t.value) { Write-L1 "paste '$($t.value)'" } else { Write-L1 "paste '$($t.value)' -- the clipboard would not take it" } }
                 elseif ($t.kind -eq 'text') { Send-Text $t.value; Write-L1 "type '$($t.value)'" }
                 elseif (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 "keys not understood: $($t.value)" }
                 $acted = $true; Start-Sleep -Milliseconds 250
             }
         }
+        # Another app took the screen: end this run before anything more reaches it.
+        if ($blocked) { $outcome = 'interference'; Write-L1 "stopped: another app is in front of the task app"; break }
         # A step that only reports the task finished ("Done -- the smaller copy is saved as
         # small.png") is the model saying it is done. Answering "I can't find that" ended a finished
         # run as stuck (verification run, 2026-10-12).

@@ -22,6 +22,8 @@ public static class L1W {
     [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out L1Rect r);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(L1Point p);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);
@@ -114,12 +116,37 @@ function Get-PanelWindow([int]$NavPid) {
     Get-TopWindows { param($w) $w.Pid -eq $NavPid -and (($w.ExStyle -band 0x20) -eq 0) -and $w.Title -eq 'Navisual' } | Select-Object -First 1
 }
 
+# Input goes to the task app and to nothing else. On 2026-12-06 a Weixin window came up over both
+# screens in the middle of an overnight pass; the follower's focusing click on the task app's title
+# bar landed on Weixin instead, and two steps' text ("File Explorer", "Paint") was pasted there and
+# followed by Enter. Every click now checks which process owns the window under the point, and
+# every key checks which process owns the foreground window, before anything is sent.
+function Get-PidAt([int]$x, [int]$y) {
+    $p = New-Object L1Point
+    $p.X = $x; $p.Y = $y
+    $h = [L1W]::WindowFromPoint($p)
+    if ($h -eq [IntPtr]::Zero) { return [uint32]0 }
+    $root = [L1W]::GetAncestor($h, 2)   # GA_ROOT
+    $rp = [uint32]0
+    [L1W]::GetWindowThreadProcessId($root, [ref]$rp) | Out-Null
+    return $rp
+}
+function Get-ForegroundPid {
+    $fp = [uint32]0
+    [L1W]::GetWindowThreadProcessId([L1W]::GetForegroundWindow(), [ref]$fp) | Out-Null
+    return $fp
+}
+function Get-ForegroundTitle { return [L1W]::Title([L1W]::GetForegroundWindow()) }
+
 # Bring a window forward the way a person does: a real click on its title bar.
 function Focus-ByTitleBar([IntPtr]$h) {
     $r = Get-WindowRect $h
     $x = [int](($r.Left + $r.Right) / 2)
     $y = $r.Top + 12
-    Click-Point $x $y
+    $own = [uint32]0
+    [L1W]::GetWindowThreadProcessId($h, [ref]$own) | Out-Null
+    # Click the title bar only where it is this app's: something covering it would take the click.
+    if ((Get-PidAt $x $y) -eq $own) { Click-Point $x $y }
     Start-Sleep -Milliseconds 300
     if ([L1W]::GetForegroundWindow() -ne $h) {
         [L1W]::SetForegroundWindow($h) | Out-Null
