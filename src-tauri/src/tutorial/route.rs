@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::digest::Digest;
+use super::digest::{Digest, Kind};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Followed {
@@ -38,12 +38,21 @@ impl Followed {
         Self { url: super::for_log(url), digest, each_turn }
     }
 
-    /// What a turn after the first carries: the whole list with the rules the first request gave.
-    /// Empty when the switch is off or the digest has no steps.
+    /// What a turn after the first carries: the whole list with the rules the first request gave,
+    /// or a reference page's facts. Empty when the switch is off or there is nothing to carry.
     pub fn turn_block(&self) -> String {
         let d = &self.digest;
-        if !self.each_turn || d.steps.is_empty() {
+        if !self.each_turn || !d.usable() {
             return String::new();
+        }
+        if d.kind == Kind::Reference {
+            return format!(
+                "[Reference] Still at hand: the help page \"{}\" ({}), as in the first request. Use \
+these facts where they fit; the screen decides the route.\n{}[End of reference]",
+                d.title,
+                self.url,
+                d.list_text()
+            );
         }
         format!(
             "[Tutorial] Still following the tutorial \"{}\" ({}), as in the first request. Work out \
@@ -60,7 +69,7 @@ guide by the screen. Before a step marked RISK, say what it does and let the use
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tutorial::digest::{Kind, Section, Step};
+    use crate::tutorial::digest::{Section, Step};
 
     fn followed(n: usize, each_turn: bool) -> Followed {
         let steps = (1..=n)
@@ -93,6 +102,17 @@ mod tests {
     fn the_switch_off_carries_nothing() {
         assert_eq!(followed(3, false).turn_block(), "");
         assert_eq!(followed(0, true).turn_block(), "");
+    }
+
+    #[test]
+    fn a_help_page_carries_its_facts() {
+        let mut f = followed(0, true);
+        f.digest.kind = Kind::Reference;
+        assert_eq!(f.turn_block(), "", "no facts, nothing");
+        f.digest.facts = vec!["Tools > Options > Load/Save".into()];
+        let b = f.turn_block();
+        assert!(b.starts_with("[Reference] Still at hand: the help page \"Replace text\" (https://example.com/how-to)"), "{b}");
+        assert!(b.ends_with("- Tools > Options > Load/Save\n[End of reference]"), "{b}");
     }
 
     #[test]

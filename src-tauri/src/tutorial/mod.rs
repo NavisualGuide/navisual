@@ -133,8 +133,9 @@ impl ReadPage {
 }
 
 /// What goes in front of the first request for a page that was read: the digested step list,
-/// with the tutorial for the session to keep ([`route::Followed`], carried by later turns);
-/// nothing when the digest says the page is not a tutorial (the address stays in the request);
+/// with the tutorial for the session to keep ([`route::Followed`], carried by later turns); a help
+/// page's facts the same way, when the digest model judges the page worth keeping;
+/// nothing when the digest says nothing on the page would help (the address stays in the request);
 /// or the page text, as in phase 0, when no digest can be had -- a provider without the request
 /// yet, or no usable answer twice (plan 3.6: one retry). Only a digest is kept for later turns.
 pub async fn first_turn_block(
@@ -162,10 +163,11 @@ pub async fn first_turn_block(
             Ok((args, _, _)) => {
                 let d = digest::parse(&args);
                 log::info!(
-                    "[tutorial] digest {:?}: {} steps, {} sections, {} risky, {} pictures attached of {}, \
+                    "[tutorial] digest {:?}: {} steps, {} facts, {} sections, {} risky, {} pictures attached of {}, \
 platform {:?}, {} ms (attempt {attempt})",
                     d.kind,
                     d.steps.len(),
+                    d.facts.len(),
                     d.sections.len(),
                     d.steps.iter().filter(|s| !s.risk.is_empty()).count(),
                     attached,
