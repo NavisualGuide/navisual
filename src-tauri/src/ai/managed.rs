@@ -196,7 +196,8 @@ impl ManagedClient {
     /// (navisual-internal docs/tutorial-input-plan.md 3.2). The relay forwards the client's tool
     /// definition as it is and bills any parseable tool call as one request at the tier's
     /// price, so a new kind of request needs no relay change. Returns the tool's arguments.
-    /// `tier` overrides the session's paid tier (the Developer tab's digest check measures two).
+    /// `tier` overrides the session's paid tier, and the relay bills the tier named: a Smart
+    /// session digests on Regular (`tutorial::digest_tier`).
     pub async fn send_tool_call(
         &self,
         messages: Vec<Value>,

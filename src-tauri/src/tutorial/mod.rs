@@ -131,10 +131,14 @@ pub async fn first_turn_block(router: &mut crate::ai::router::AiRouter, page: &R
     }
     let pictures = page.picture_inputs();
     let attached = pictures.iter().filter(|p| p.jpeg.is_some()).count();
+    let tier = digest_tier(&router.config.managed_tier);
+    if let Some(t) = tier {
+        log::info!("[tutorial] digest on the {t} tier (session tier {})", router.config.managed_tier);
+    }
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
         let sent = router
-            .send_tool_request(digest::messages(&page.doc, &pictures), digest::tool(), digest::MAX_TOKENS, None)
+            .send_tool_request(digest::messages(&page.doc, &pictures), digest::tool(), digest::MAX_TOKENS, tier)
             .await;
         let ms = started.elapsed().as_millis();
         match sent {
@@ -165,6 +169,15 @@ platform {:?}, {} ms (attempt {attempt})",
     }
     log::warn!("[tutorial] no usable digest; the page text goes instead");
     stopgap_prompt(&page.doc)
+}
+
+/// The paid tier a digest is requested on, when not the session's own. Smart digests on Regular
+/// (founder, 2026-12-05): copying a page into steps needs no reasoning model, both tested models
+/// did it fully, and Smart's model costs more than Smart's price on a long page (GIMP, ~$0.22
+/// against $0.09). The request is billed at the tier it names, so the user pays Regular's price.
+/// Free users are routed by the relay whatever is sent.
+fn digest_tier(session_tier: &str) -> Option<&'static str> {
+    (session_tier == "smart").then_some("regular")
 }
 
 /// An address for a log line: scheme, host and path. The query is left out, since it can hold a
@@ -280,6 +293,13 @@ impl TutorialDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_digests_on_regular_and_the_others_on_their_own() {
+        assert_eq!(digest_tier("smart"), Some("regular"));
+        assert_eq!(digest_tier("regular"), None);
+        assert_eq!(digest_tier("speed"), None);
+    }
 
     #[test]
     fn text_form_keeps_order_numbers_and_image_placeholders() {
