@@ -7,11 +7,14 @@
 //!
 //! - [`entry`] decides whether an address is read at all, and whether the user is asked first.
 //! - [`web`] downloads a page on the user's machine and converts it.
+//! - [`images`] downloads its pictures and reads their text with Windows OCR.
 //!
 //! The document is never cut short here: what reaches a model is chosen later (outline first
 //! for a long guide), so a 40-step manual is not silently truncated at an arbitrary character.
 
 pub mod entry;
+#[cfg(windows)]
+pub mod images;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
