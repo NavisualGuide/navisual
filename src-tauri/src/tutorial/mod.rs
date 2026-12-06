@@ -14,6 +14,8 @@
 
 pub mod entry;
 #[cfg(windows)]
+// Called by the digest request, which lands next; until then only its tests use it.
+#[allow(dead_code)]
 pub mod images;
 pub mod web;
 
