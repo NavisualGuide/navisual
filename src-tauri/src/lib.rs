@@ -4655,6 +4655,13 @@ async fn guide_inner(
         .flatten()
         .and_then(|url| match tutorial::entry::classify(&url) {
             tutorial::entry::Entry::Read => Some(url),
+            // Measurement only, until the panel asks: NAVISUAL_TUTORIAL_ASK_YES=1 in the process
+            // environment answers the question "yes" for every page that would be asked about, so
+            // L1 can run the tutorial tasks on sites that are not on the known list.
+            tutorial::entry::Entry::Ask if std::env::var("NAVISUAL_TUTORIAL_ASK_YES").is_ok_and(|v| v == "1") => {
+                log::info!("[tutorial] {}: would ask; NAVISUAL_TUTORIAL_ASK_YES answers yes", tutorial::for_log(&url));
+                Some(url)
+            }
             other => {
                 log::info!("[tutorial] {}: {other:?}, not read in this build", tutorial::for_log(&url));
                 None
