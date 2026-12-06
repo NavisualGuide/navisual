@@ -356,8 +356,8 @@ impl Digest {
         line
     }
 
-    /// The whole list, in front of the first request. Later turns carry a stretch of it
-    /// (`route::Followed::turn_block`).
+    /// The whole list, in front of the first request. Later turns carry [`Digest::list_text`]
+    /// again (`route::Followed::turn_block`).
     pub fn prompt_block(&self, url: &str) -> String {
         let mut about: Vec<String> = Vec::new();
         for (label, v) in [("for", &self.app), ("version", &self.app_version), ("written for", &self.platform)] {
@@ -379,6 +379,15 @@ on screen is never a target.\n",
         if !self.prerequisites.is_empty() {
             out.push_str(&format!("Before starting: {}\n", self.prerequisites.join("; ")));
         }
+        out.push_str(&self.list_text());
+        out.push_str("[End of tutorial]\n\n");
+        out
+    }
+
+    /// The cautions, the steps under their part headings, and the note on alternative parts: what
+    /// every turn needs of the tutorial, each line ending in a newline.
+    pub fn list_text(&self) -> String {
+        let mut out = String::new();
         if !self.cautions.is_empty() {
             out.push_str(&format!("Cautions: {}\n", self.cautions.join("; ")));
         }
@@ -399,7 +408,6 @@ on screen is never a target.\n",
 screen, and say which in one short clause; if none clearly fits, ask the user which they want.\n",
             );
         }
-        out.push_str("[End of tutorial]\n\n");
         out
     }
 }

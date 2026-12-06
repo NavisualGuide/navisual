@@ -179,7 +179,9 @@ platform {:?}, {} ms (attempt {attempt})",
                 }
                 if d.usable() {
                     let block = d.prompt_block(url);
-                    return (block, Some(route::Followed::new(url, d)));
+                    let each_turn = router.config.tutorial_list_each_turn;
+                    log::info!("[tutorial] later turns carry the list: {each_turn}");
+                    return (block, Some(route::Followed::new(url, d, each_turn)));
                 }
             }
             Err(e) => log::warn!("[tutorial] digest failed after {ms} ms (attempt {attempt}): {e:#}"),

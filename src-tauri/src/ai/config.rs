@@ -234,6 +234,10 @@ pub struct Config {
     /// acts on it yet, so it exists for the replay harness to measure before anything decides
     /// whether it ships. Read once, by the router, which hands it to the active client.
     pub expected_result: bool,
+    /// Whether every turn after the first carries a followed tutorial's whole digested list again
+    /// (`tutorial::route`). On by default; `TUTORIAL_LIST_EACH_TURN=false` is the arm that
+    /// measures whether the list is needed after the first turn. A hand-set `.env` key only.
+    pub tutorial_list_each_turn: bool,
 
     /// H2, `inspect` (harness-plan.md): the model may zoom into the current capture at native
     /// resolution before answering, when the AI image was reduced below `inspect::MIN_SCALE`.
@@ -342,6 +346,7 @@ impl Default for Config {
             gemini_thinking_budget: None,
             reasoning_effort: None,
             expected_result: false,
+            tutorial_list_each_turn: true,
             inspect: crate::ai::inspect::Mode::Off,
             inspect_tools: crate::ai::inspect::Tools::Zoom,
             earlier_screens: true,
@@ -640,6 +645,9 @@ impl Config {
         }
         if let Ok(v) = env::var("EXPECTED_RESULT") {
             config.expected_result = truthy(&v);
+        }
+        if let Ok(v) = env::var("TUTORIAL_LIST_EACH_TURN") {
+            config.tutorial_list_each_turn = truthy(&v);
         }
         if let Ok(v) = env::var("INSPECT") {
             config.inspect = crate::ai::inspect::Mode::parse(&v);

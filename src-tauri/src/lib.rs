@@ -2502,13 +2502,15 @@ mod prompt_assembly_tests {
         s.tutorial = Some(crate::tutorial::route::Followed::new(
             "https://example.com/a",
             Digest { title: "Replace".into(), steps, ..Default::default() },
+            true,
         ));
         let answer: GuidanceStep =
             serde_json::from_value(serde_json::json!({"instruction": "Click Replace.", "target_text": "Replace"})).unwrap();
         record_exchange(&mut s, "Replace cat with dog", false, "", vec![], None, "S", &[answer], None, &[]);
         let ctx = with_session_memory("[CTX]".into(), Some(&s), false, false);
         assert!(ctx.starts_with("[CTX]\n[Tutorial] Still following the tutorial \"Replace\""), "{ctx}");
-        assert!(ctx.contains("2. Click Replace | on screen: \"Replace...\"  <- last guided"), "{ctx}");
+        assert!(ctx.contains("1. Open Edit | on screen: \"Edit\"
+2. Click Replace"), "the whole list: {ctx}");
         // Stored with the session, so a reopened session keeps following it.
         let back: crate::ai::session::Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.tutorial, s.tutorial);
@@ -3135,6 +3137,9 @@ fn with_session_memory(
 ) -> String {
     let Some(s) = session else { return window_context };
     let tutorial = s.tutorial.as_ref().map(|t| t.turn_block()).unwrap_or_default();
+    if !tutorial.is_empty() {
+        log::info!("[tutorial] this turn carries the list ({} chars)", tutorial.chars().count());
+    }
     let mut parts = vec![window_context, s.kept_notes(), tutorial, s.planned_route()];
     if list_on {
         parts.push(s.earlier_screens(offer_recall));
@@ -3204,19 +3209,6 @@ fn record_exchange(
     session.set_last_user_turn_title(window_title);
     // After the user turn, so a fact is numbered with the turn it was kept on.
     session.add_kept(keep);
-    if let Some(t) = session.tutorial.as_mut() {
-        // Every turn, moved or not, so a run can be read turn by turn from the log.
-        let moved = t.advance(steps).is_some();
-        match t.last_guided {
-            Some(i) => log::info!(
-                "[tutorial] last guided: step {} of {}{}",
-                i + 1,
-                t.digest.steps.len(),
-                if moved { " (moved)" } else { " (unchanged)" }
-            ),
-            None => log::info!("[tutorial] last guided: none yet of {}", t.digest.steps.len()),
-        }
-    }
     let content = steps
         .iter()
         .map(|s| s.instruction.clone())
