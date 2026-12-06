@@ -19,6 +19,7 @@ pub mod entry;
 mod eval;
 #[cfg(windows)]
 pub mod images;
+pub mod route;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
@@ -119,15 +120,19 @@ impl ReadPage {
     }
 }
 
-/// What goes in front of the first request for a page that was read: the digested step list;
+/// What goes in front of the first request for a page that was read: the digested step list,
+/// with the tutorial for the session to keep ([`route::Followed`], carried by later turns);
 /// nothing when the digest says the page is not a tutorial (the address stays in the request);
 /// or the page text, as in phase 0, when no digest can be had -- a provider without the request
-/// yet, or no usable answer twice (plan 3.6: one retry).
-pub async fn first_turn_block(router: &mut crate::ai::router::AiRouter, page: &ReadPage) -> String {
+/// yet, or no usable answer twice (plan 3.6: one retry). Only a digest is kept for later turns.
+pub async fn first_turn_block(
+    router: &mut crate::ai::router::AiRouter,
+    page: &ReadPage,
+) -> (String, Option<route::Followed>) {
     let url = &page.doc.source.url;
     if router.config.api_provider != "managed" {
         log::info!("[tutorial] no digest for provider '{}' yet; the page text goes instead", router.config.api_provider);
-        return stopgap_prompt(&page.doc);
+        return (stopgap_prompt(&page.doc), None);
     }
     let pictures = page.picture_inputs();
     let attached = pictures.iter().filter(|p| p.jpeg.is_some()).count();
@@ -158,17 +163,18 @@ platform {:?}, {} ms (attempt {attempt})",
                 );
                 if d.kind == digest::Kind::NotTutorial {
                     log::info!("[tutorial] not a tutorial: {}", d.not_tutorial_reason);
-                    return String::new();
+                    return (String::new(), None);
                 }
                 if d.usable() {
-                    return d.prompt_block(url);
+                    let block = d.prompt_block(url);
+                    return (block, Some(route::Followed::new(url, d)));
                 }
             }
             Err(e) => log::warn!("[tutorial] digest failed after {ms} ms (attempt {attempt}): {e:#}"),
         }
     }
     log::warn!("[tutorial] no usable digest; the page text goes instead");
-    stopgap_prompt(&page.doc)
+    (stopgap_prompt(&page.doc), None)
 }
 
 /// The paid tier a digest is requested on, when not the session's own. Smart digests on Regular

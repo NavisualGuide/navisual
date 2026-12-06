@@ -206,6 +206,11 @@ pub struct Session {
     /// the newest `MAX_RECALL_SCREENS`. Every one of them already went to the provider on its turn.
     #[serde(skip)]
     pub recall_screens: Vec<crate::ai::inspect::EarlierScreen>,
+    /// The tutorial this session follows, digested on the turn its address was given; later
+    /// turns carry a stretch of it (`tutorial::route`). `#[serde(default)]` so sessions saved
+    /// before this existed load with none.
+    #[serde(default)]
+    pub tutorial: Option<crate::tutorial::route::Followed>,
 }
 
 /// One kept fact and the turn it was kept on.
@@ -238,6 +243,7 @@ impl Session {
             last_active_at: now,
             kept: Vec::new(),
             recall_screens: Vec::new(),
+            tutorial: None,
         }
     }
 

@@ -356,8 +356,8 @@ impl Digest {
         line
     }
 
-    /// The whole list, in front of the first request -- until the session carries it and each
-    /// turn gets only the current step (plan 3.3).
+    /// The whole list, in front of the first request. Later turns carry a stretch of it
+    /// (`route::Followed::turn_block`).
     pub fn prompt_block(&self, url: &str) -> String {
         let mut about: Vec<String> = Vec::new();
         for (label, v) in [("for", &self.app), ("version", &self.app_version), ("written for", &self.platform)] {

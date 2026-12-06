@@ -2486,6 +2486,37 @@ mod prompt_assembly_tests {
         // No window context at all: no stray newline before the tail.
         assert_eq!(compose_turn1_prompt("Open Settings", "", None, "auto"), format!("{head}{tail}"));
     }
+
+    #[test]
+    fn a_followed_tutorial_rides_later_turns_and_survives_a_save() {
+        use crate::tutorial::digest::{Digest, Step};
+        let step = |action: &str, control: &str| Step {
+            action: action.into(),
+            controls: vec![control.into()],
+            ..Default::default()
+        };
+        let mut s = crate::ai::session::Session::new("Replace cat with dog".into());
+        assert_eq!(with_session_memory("[CTX]".into(), Some(&s), false, false), "[CTX]");
+        let steps = vec![step("Open Edit", "Edit"), step("Click Replace", "Replace..."), step("Click Replace All", "Replace All")];
+        let steps = steps.into_iter().enumerate().map(|(i, x)| Step { n: i as u32 + 1, ..x }).collect();
+        s.tutorial = Some(crate::tutorial::route::Followed::new(
+            "https://example.com/a",
+            Digest { title: "Replace".into(), steps, ..Default::default() },
+        ));
+        let answer: GuidanceStep =
+            serde_json::from_value(serde_json::json!({"instruction": "Click Replace.", "target_text": "Replace"})).unwrap();
+        record_exchange(&mut s, "Replace cat with dog", false, "", vec![], None, "S", &[answer], None, &[]);
+        let ctx = with_session_memory("[CTX]".into(), Some(&s), false, false);
+        assert!(ctx.starts_with("[CTX]\n[Tutorial] Still following the tutorial \"Replace\""), "{ctx}");
+        assert!(ctx.contains("2. Click Replace | on screen: \"Replace...\"  <- last guided"), "{ctx}");
+        // Stored with the session, so a reopened session keeps following it.
+        let back: crate::ai::session::Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.tutorial, s.tutorial);
+        // A session saved before the field existed loads with none.
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("tutorial");
+        assert!(serde_json::from_value::<crate::ai::session::Session>(old).unwrap().tutorial.is_none());
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -3093,8 +3124,8 @@ async fn set_look_sources(
     }
 }
 
-/// The window context with the session's memory after it: the kept notes, the planned route,
-/// then the list of earlier screens when that is on. Each only when it has anything in it. One
+/// The window context with the session's memory after it: the kept notes, the tutorial being
+/// followed, the planned route, then the list of earlier screens when that is on. Each only when it has anything in it. One
 /// function for `guide`, `send_correction` and the replay harness.
 fn with_session_memory(
     window_context: String,
@@ -3103,7 +3134,8 @@ fn with_session_memory(
     offer_recall: bool,
 ) -> String {
     let Some(s) = session else { return window_context };
-    let mut parts = vec![window_context, s.kept_notes(), s.planned_route()];
+    let tutorial = s.tutorial.as_ref().map(|t| t.turn_block()).unwrap_or_default();
+    let mut parts = vec![window_context, s.kept_notes(), tutorial, s.planned_route()];
     if list_on {
         parts.push(s.earlier_screens(offer_recall));
     }
@@ -3172,6 +3204,11 @@ fn record_exchange(
     session.set_last_user_turn_title(window_title);
     // After the user turn, so a fact is numbered with the turn it was kept on.
     session.add_kept(keep);
+    if let Some(t) = session.tutorial.as_mut() {
+        if let Some(i) = t.advance(steps) {
+            log::info!("[tutorial] last guided: step {} of {}", i + 1, t.digest.steps.len());
+        }
+    }
     let content = steps
         .iter()
         .map(|s| s.instruction.clone())
@@ -5335,7 +5372,11 @@ async fn guide_inner(
                         tutorial::for_log(&url),
                         page.doc.source.title
                     );
-                    tutorial::first_turn_block(&mut router, &page).await
+                    let (block, followed) = tutorial::first_turn_block(&mut router, &page).await;
+                    if let (Some(f), Some(session)) = (followed, router.session_manager.current_session.as_mut()) {
+                        session.tutorial = Some(f);
+                    }
+                    block
                 }
                 Ok((url, Err(e))) => {
                     log::warn!("[tutorial] could not read {}: {e} [{}]", tutorial::for_log(&url), e.code());
