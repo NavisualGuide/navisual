@@ -4625,7 +4625,7 @@ async fn guide_inner(
         })
         .map(|url| {
             tokio::spawn(async move {
-                let r = tutorial::web::read(&url).await;
+                let r = tutorial::read_page(&url).await;
                 (url, r)
             })
         });
@@ -5327,15 +5327,15 @@ async fn guide_inner(
         // A tutorial page goes in FRONT, so the request and the language anchors keep the tail.
         let page = match tutorial_fetch {
             Some(h) => match h.await {
-                Ok((url, Ok(doc))) => {
+                Ok((url, Ok(page))) => {
                     log::info!(
                         "[tutorial] read {} chars, {} images from {} (title {:?})",
-                        doc.text_len(),
-                        doc.images().count(),
+                        page.doc.text_len(),
+                        page.doc.images().count(),
                         tutorial::for_log(&url),
-                        doc.source.title
+                        page.doc.source.title
                     );
-                    tutorial::stopgap_prompt(&doc)
+                    tutorial::first_turn_block(&mut router, &page).await
                 }
                 Ok((url, Err(e))) => {
                     log::warn!("[tutorial] could not read {}: {e} [{}]", tutorial::for_log(&url), e.code());

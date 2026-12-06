@@ -8,14 +8,14 @@
 //! - [`entry`] decides whether an address is read at all, and whether the user is asked first.
 //! - [`web`] downloads a page on the user's machine and converts it.
 //! - [`images`] downloads its pictures and reads their text with Windows OCR.
+//! - [`digest`] turns the document into a step list, in one request of its own.
 //!
 //! The document is never cut short here: what reaches a model is chosen later (outline first
 //! for a long guide), so a 40-step manual is not silently truncated at an arbitrary character.
 
+pub mod digest;
 pub mod entry;
 #[cfg(windows)]
-// Called by the digest request, which lands next; until then only its tests use it.
-#[allow(dead_code)]
 pub mod images;
 pub mod web;
 
@@ -59,6 +59,112 @@ pub struct ImageRef {
     pub caption: Option<String>,
 }
 
+/// A page read for the guide: its document and the pictures read from it.
+pub struct ReadPage {
+    pub doc: TutorialDoc,
+    #[cfg(windows)]
+    pub pictures: images::Pictures,
+}
+
+/// Download the page, then its pictures (text read by OCR). Only the page itself can fail; a
+/// picture that cannot be read is skipped.
+pub async fn read_page(address: &str) -> Result<ReadPage, web::ReadError> {
+    let doc = web::read(address).await?;
+    #[cfg(windows)]
+    let pictures = {
+        let started = std::time::Instant::now();
+        let p = images::read_pictures(&doc).await;
+        log::info!(
+            "[tutorial] {} of {} pictures read in {} ms",
+            p.read.len(),
+            doc.images().count(),
+            started.elapsed().as_millis()
+        );
+        for pic in &p.read {
+            log::info!("[tutorial] picture {}: {}x{}, {} lines read", pic.n, pic.width, pic.height, pic.text.len());
+        }
+        for (n, why) in &p.skipped {
+            log::info!("[tutorial] picture {n} skipped: {why}");
+        }
+        p
+    };
+    Ok(ReadPage {
+        doc,
+        #[cfg(windows)]
+        pictures,
+    })
+}
+
+impl ReadPage {
+    /// The pictures as the digest takes them: every one's text, the first `MAX_ATTACHED` as
+    /// images too.
+    fn picture_inputs(&self) -> Vec<digest::PictureIn<'_>> {
+        #[cfg(windows)]
+        {
+            self.pictures
+                .read
+                .iter()
+                .enumerate()
+                .map(|(i, p)| digest::PictureIn {
+                    n: p.n,
+                    jpeg: (i < digest::MAX_ATTACHED).then_some(p.jpeg.as_slice()),
+                    text: &p.text,
+                })
+                .collect()
+        }
+        #[cfg(not(windows))]
+        Vec::new()
+    }
+}
+
+/// What goes in front of the first request for a page that was read: the digested step list;
+/// nothing when the digest says the page is not a tutorial (the address stays in the request);
+/// or the page text, as in phase 0, when no digest can be had -- a provider without the request
+/// yet, or no usable answer twice (plan 3.6: one retry).
+pub async fn first_turn_block(router: &mut crate::ai::router::AiRouter, page: &ReadPage) -> String {
+    let url = &page.doc.source.url;
+    if router.config.api_provider != "managed" {
+        log::info!("[tutorial] no digest for provider '{}' yet; the page text goes instead", router.config.api_provider);
+        return stopgap_prompt(&page.doc);
+    }
+    let pictures = page.picture_inputs();
+    let attached = pictures.iter().filter(|p| p.jpeg.is_some()).count();
+    for attempt in 1..=2 {
+        let started = std::time::Instant::now();
+        let sent = router
+            .send_tool_request(digest::messages(&page.doc, &pictures), digest::tool(), digest::MAX_TOKENS)
+            .await;
+        let ms = started.elapsed().as_millis();
+        match sent {
+            Ok(args) => {
+                let d = digest::parse(&args);
+                log::info!(
+                    "[tutorial] digest {:?}: {} steps, {} sections, {} risky, {} pictures attached of {}, \
+platform {:?}, {} ms (attempt {attempt})",
+                    d.kind,
+                    d.steps.len(),
+                    d.sections.len(),
+                    d.steps.iter().filter(|s| !s.risk.is_empty()).count(),
+                    attached,
+                    pictures.len(),
+                    d.platform,
+                    ms
+                );
+                if d.kind == digest::Kind::NotTutorial {
+                    log::info!("[tutorial] not a tutorial: {}", d.not_tutorial_reason);
+                    return String::new();
+                }
+                if d.usable() {
+                    return d.prompt_block(url);
+                }
+            }
+            Err(e) => log::warn!("[tutorial] digest failed after {ms} ms (attempt {attempt}): {e:#}"),
+        }
+    }
+    log::warn!("[tutorial] no usable digest; the page text goes instead");
+    stopgap_prompt(&page.doc)
+}
+
 /// An address for a log line: scheme, host and path. The query is left out, since it can hold a
 /// one-time token.
 pub fn for_log(address: &str) -> String {
@@ -68,8 +174,8 @@ pub fn for_log(address: &str) -> String {
     }
 }
 
-/// Phase-0 stopgap, until the digest request lands (plan 3.2): the whole page in front of the
-/// first request. Kept so the dev build still follows a guide while the pieces are built.
+/// The whole page in front of the first request, as in phase 0: what goes when no digest can be
+/// had (see [`first_turn_block`]).
 pub fn stopgap_prompt(doc: &TutorialDoc) -> String {
     const CAP: usize = 24_000;
     let text = doc.to_text();

@@ -165,12 +165,6 @@ impl ManagedClient {
         // (delta, steps_seen) — see streaming::count_streamed_steps.
         on_chunk: &mut impl FnMut(&str, usize),
     ) -> Result<(NavigateStepResponse, u64, u64)> {
-        let access_token = self
-            .session
-            .as_ref()
-            .map(|s| s.access_token.clone())
-            .ok_or_else(|| anyhow!("no active Supabase session"))?;
-
         let mut tool = navigate_step_tool();
         if self.expected_result {
             add_expected_result(&mut tool);
@@ -185,6 +179,52 @@ impl ManagedClient {
             "tools": [tool],
             "tool_choice": {"type": "function", "function": {"name": "navigate_step"}},
         });
+        let body = self.post_relay(&payload).await?;
+        let is_responses_shape = body.get("output").is_some();
+        let (in_tokens, out_tokens) = log_usage(&body, is_responses_shape);
+        let nav_response = navigate_response(&body, is_responses_shape)?;
+
+        // Emit the first instruction as a single chunk (managed tier is non-streaming).
+        if let Some(step) = nav_response.steps.first() {
+            on_chunk(&step.instruction, nav_response.steps.len().max(1));
+        }
+
+        Ok((nav_response, in_tokens, out_tokens))
+    }
+
+    /// One forced tool call that is not a guidance step -- the tutorial digest
+    /// (navisual-internal docs/tutorial-input-plan.md 3.2). The relay forwards the client's tool
+    /// definition as it is and bills any parseable tool call as one request at the tier's
+    /// price, so a new kind of request needs no relay change. Returns the tool's arguments.
+    pub async fn send_tool_call(&self, messages: Vec<Value>, tool: Value, max_tokens: u32) -> Result<(Value, u64, u64)> {
+        let name = tool["function"]["name"].as_str().unwrap_or_default().to_string();
+        let payload = json!({
+            "model": self.model,
+            "tier": self.tier,
+            "max_tokens": max_tokens,
+            "messages": messages,
+            "tools": [tool],
+            "tool_choice": {"type": "function", "function": {"name": name}},
+        });
+        let body = self.post_relay(&payload).await?;
+        let is_responses_shape = body.get("output").is_some();
+        let (in_tokens, out_tokens) = log_usage(&body, is_responses_shape);
+        let args = tool_arguments(&body, is_responses_shape).ok_or_else(|| {
+            log::warn!("[managed] {name}: no readable tool call: {}", body.to_string().chars().take(800).collect::<String>());
+            anyhow!("The model returned an unreadable response. Please try again.")
+        })?;
+        Ok((args, in_tokens, out_tokens))
+    }
+
+    /// Send a payload to the relay and return the answer's JSON body: the session token, the
+    /// device and version headers, the three kinds of 402, a relay or upstream failure turned
+    /// into a sentence a user can act on, and the balance headers read into the account.
+    async fn post_relay(&self, payload: &Value) -> Result<Value> {
+        let access_token = self
+            .session
+            .as_ref()
+            .map(|s| s.access_token.clone())
+            .ok_or_else(|| anyhow!("no active Supabase session"))?;
 
         let relay_url = format!("{}/functions/v1/relay", self.supabase_url);
         let mut req = self
@@ -222,7 +262,7 @@ impl ManagedClient {
         // and the only thing on screen is a DNS error. Naming the two ways out is
         // the whole point -- both work right now, and neither is discoverable from
         // an error string. The detail stays in the log, where it is diagnosable.
-        let resp = match req.json(&payload).send().await {
+        let resp = match req.json(payload).send().await {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("[managed] relay request failed to send: {e}");
@@ -361,170 +401,195 @@ impl ManagedClient {
         let routed = body["model"].as_str().map(str::to_string);
         log::info!("[managed] routed={routed:?}");
         self.account.lock().last_model = routed;
+        Ok(body)
+    }
+}
 
-        // Dual-provider (2026-08-19): the relay routes OpenAI calls to either
-        // /v1/chat/completions (old, unchanged) or /v1/responses (new — real
-        // reasoning + tool-calling) depending on whether THIS request carried
-        // X-App-Version — but Gemini/Qwen cross-provider fallback means either
-        // shape can legitimately answer any given call regardless of which
-        // path was requested, so detect the shape from the body itself rather
-        // than assuming. See relay/index.ts's callProviderForClient for the
-        // full reasoning (model-comparison.md, 2026-08-19).
-        let is_responses_shape = body.get("output").is_some();
-
-        // Token usage. The relay forwards the upstream body verbatim; field names
-        // differ by shape (Chat Completions: prompt_tokens/completion_tokens;
-        // Responses: input_tokens/output_tokens) — read the debug meta shows real
-        // counts instead of a misleading "0 in · 0 out". (Managed rows are still
-        // filtered out of the BYOK token table by provider name, so this never
-        // affects billing.)
-        let (in_tokens, out_tokens, cached) = if is_responses_shape {
-            let u = &body["usage"];
-            (
-                u["input_tokens"].as_u64().unwrap_or(0),
-                u["output_tokens"].as_u64().unwrap_or(0),
-                u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
-            )
-        } else {
-            let u = &body["usage"];
-            (
-                u["prompt_tokens"].as_u64().unwrap_or(0),
-                u["completion_tokens"].as_u64().unwrap_or(0),
-                u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
-            )
-        };
-        // Automatic prompt caching (OpenAI-compat providers discount an identical prefix —
-        // ours is the constant SYSTEM_PROMPT, which sits first). Nothing here *requests*
-        // caching; this only reveals whether we are already getting it for free, which is
-        // the question that decides whether explicit caching is worth wiring. Input
-        // dominates this workload (measured 6203 in / 167 out), so the answer matters.
-        //
-        // ABSENT AND ZERO ARE DIFFERENT ANSWERS, and this used to print both as `cached=0`.
-        // The raw dumps below (2026-09-08 through 09-11) show this upstream returning only
-        // {completion_tokens, prompt_tokens, total_tokens} -- no `prompt_tokens_details` at
-        // all -- so every `cached=0` was really "not reported". Reading 111 of those as "the
-        // cache is dead" is what sent a 2026-09-19 investigation after the conversation
-        // window, which turned out to be innocent.
-        let reported = body["usage"].get("prompt_tokens_details").is_some();
-        if let Some(pct) = (cached * 100).checked_div(in_tokens) {
-            log::info!(
-                "[tokens] in={in_tokens} out={out_tokens} cached={} ({pct}% of input)",
-                if reported {
-                    cached.to_string()
-                } else {
-                    "not reported".to_string()
-                },
-            );
-        }
-        // `cached == 0` is ambiguous: the upstream may not be caching, OR it may be caching and
-        // simply not reporting it under the field name this shape uses. Dump the raw usage
-        // object once per process so the real field names are on record; the answer decides
-        // whether a real chunk of request cost is already being discounted invisibly.
-        if !reported {
-            static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::info!("[tokens] raw usage object (once): {}", body["usage"]);
+/// The tool call's arguments, from either answer shape: `/v1/responses` (an `output` item of
+/// type `function_call`) or Chat Completions (`tool_calls`). A model that wrote the JSON as plain
+/// text instead (Gemini's OpenAI-compat shim, see `navigate_response`) is read from `content`,
+/// a markdown fence stripped.
+fn tool_arguments(body: &Value, is_responses_shape: bool) -> Option<Value> {
+    let text = if is_responses_shape {
+        body["output"]
+            .as_array()?
+            .iter()
+            .find(|item| item["type"] == "function_call")?["arguments"]
+            .as_str()?
+            .to_string()
+    } else {
+        let message = &body["choices"][0]["message"];
+        match message["tool_calls"][0]["function"]["arguments"].as_str() {
+            Some(a) => a.to_string(),
+            None => {
+                let c = message["content"].as_str()?.trim();
+                let c = c.strip_prefix("```json").or_else(|| c.strip_prefix("```")).unwrap_or(c);
+                c.strip_suffix("```").unwrap_or(c).trim().to_string()
             }
         }
+    };
+    serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
+}
 
-        let nav_response: NavigateStepResponse = if is_responses_shape {
-            // /v1/responses shape — output[] of typed items, one of which is
-            // the function_call (forced via tool_choice, so exactly one).
-            // No leaked-plain-text recovery path here: that failure mode
-            // (a model answering outside the tool-call channel) was specific
-            // to Gemini's OpenAI-compat tool_choice handling, not something
-            // observed on this native OpenAI endpoint.
-            let output = body["output"].as_array().cloned().unwrap_or_default();
-            let call = output.iter().find(|item| item["type"] == "function_call");
-            let arguments = call
-                .and_then(|c| c["arguments"].as_str())
-                .ok_or_else(|| anyhow!("Responses API returned no function_call in output"))?;
-            serde_json::from_str(arguments).map_err(|e| {
-                log::warn!("[managed] responses-api navigate_step parse error: {e}\njson: {arguments}");
-                anyhow!("The model returned an unreadable response. Please try again.")
-            })?
-        } else {
-            let message = &body["choices"][0]["message"];
-            match message["tool_calls"][0]["function"]["arguments"].as_str() {
-                // Free models occasionally emit malformed tool args (leaked </think>,
-                // whitespace runaway → truncated JSON). Surface a friendly retry, keep
-                // the detail in the log.
-                Some(json_str) => serde_json::from_str(json_str).map_err(|e| {
-                    log::warn!("[managed] navigate_step parse error: {e}\njson: {json_str}");
-                    anyhow!("The free model returned an unreadable response. Please try again.")
-                })?,
-                // No tool call at all. Two distinct causes share this branch: (a) weak free
-                // models answering a greeting/general question ("hi", "what can you do?") as
-                // plain text, and (b) a capable model (observed 2026-07-04: gemini-3.5-flash on
-                // the paid relay path) answering with a fully-formed navigate_step JSON blob —
-                // just never through the tool-call channel, because the relay forwards the
-                // client's OpenAI-style forced tool_choice unchanged to Gemini's OpenAI-compat
-                // endpoint, which doesn't reliably honour that specific "force this named
-                // function" shape (`navisual-internal/supabase/functions/relay/index.ts`
-                // `callProvider` — only `max_tokens` is translated per-provider, `tool_choice`
-                // is not). Try to recover (b) before falling back to (a)'s raw-text treatment.
-                None => {
-                    let content = message["content"].as_str().unwrap_or("").trim();
-                    if content.is_empty() {
-                        log::warn!(
-                            "[managed] no tool_calls and no content: {}",
-                            serde_json::to_string(&body).unwrap_or_default()
-                        );
-                        return Err(anyhow!(
-                            "The free model returned an unreadable response. Please try again."
-                        ));
-                    }
-                    if let Some(recovered) = try_recover_leaked_json(content) {
-                        log::info!(
-                            "[managed] no tool_call, but content parsed as valid navigate_step JSON ({} step(s)) — recovered",
-                            recovered.steps.len()
-                        );
-                        recovered
-                    } else if looks_like_leaked_pseudocall(content) {
-                        // It's a leaked tool call we couldn't parse — never dump the raw
-                        // `default_api:navigate_step{…}` blob at the user as an instruction.
-                        log::warn!(
-                            "[managed] leaked tool-call blob could not be recovered; asking for retry: {content}"
-                        );
-                        return Err(anyhow!(
-                            "The model returned a malformed response. Please try again."
-                        ));
-                    } else {
-                        log::info!("[managed] no tool_call; surfacing plain message as a reply");
-                        NavigateStepResponse {
-                            goal: String::new(),
-                            plan_outline: Vec::new(),
-            keep: Vec::new(),
-            app_note: String::new(),
-                            plan_completed_count: None,
-                            steps: vec![GuidanceStep {
-                                instruction: content.to_string(),
-                                target_text: None,
-                                target_role: None,
-                                target_region: None,
-                                target_nearby_text: None,
-                                clipboard: None,
-                                checkpoint: true,
-                                target_bbox: None,
-                                target_element_id: None,
-                                expected_result: None,
-                            }],
-                            state_summary: String::new(),
-                            needs_input: true,
-                            suggested_tasks: Vec::new(),
-                        }
+/// Token counts from either answer shape, logged with what the provider says it cached.
+fn log_usage(body: &Value, is_responses_shape: bool) -> (u64, u64) {
+    // Token usage. The relay forwards the upstream body verbatim; field names
+    // differ by shape (Chat Completions: prompt_tokens/completion_tokens;
+    // Responses: input_tokens/output_tokens) — read the debug meta shows real
+    // counts instead of a misleading "0 in · 0 out". (Managed rows are still
+    // filtered out of the BYOK token table by provider name, so this never
+    // affects billing.)
+    let (in_tokens, out_tokens, cached) = if is_responses_shape {
+        let u = &body["usage"];
+        (
+            u["input_tokens"].as_u64().unwrap_or(0),
+            u["output_tokens"].as_u64().unwrap_or(0),
+            u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+        )
+    } else {
+        let u = &body["usage"];
+        (
+            u["prompt_tokens"].as_u64().unwrap_or(0),
+            u["completion_tokens"].as_u64().unwrap_or(0),
+            u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+        )
+    };
+    // Automatic prompt caching (OpenAI-compat providers discount an identical prefix —
+    // ours is the constant SYSTEM_PROMPT, which sits first). Nothing here *requests*
+    // caching; this only reveals whether we are already getting it for free, which is
+    // the question that decides whether explicit caching is worth wiring. Input
+    // dominates this workload (measured 6203 in / 167 out), so the answer matters.
+    //
+    // ABSENT AND ZERO ARE DIFFERENT ANSWERS, and this used to print both as `cached=0`.
+    // The raw dumps below (2026-09-08 through 09-11) show this upstream returning only
+    // {completion_tokens, prompt_tokens, total_tokens} -- no `prompt_tokens_details` at
+    // all -- so every `cached=0` was really "not reported". Reading 111 of those as "the
+    // cache is dead" is what sent a 2026-09-19 investigation after the conversation
+    // window, which turned out to be innocent.
+    let reported = body["usage"].get("prompt_tokens_details").is_some();
+    if let Some(pct) = (cached * 100).checked_div(in_tokens) {
+        log::info!(
+            "[tokens] in={in_tokens} out={out_tokens} cached={} ({pct}% of input)",
+            if reported {
+                cached.to_string()
+            } else {
+                "not reported".to_string()
+            },
+        );
+    }
+    // `cached == 0` is ambiguous: the upstream may not be caching, OR it may be caching and
+    // simply not reporting it under the field name this shape uses. Dump the raw usage
+    // object once per process so the real field names are on record; the answer decides
+    // whether a real chunk of request cost is already being discounted invisibly.
+    if !reported {
+        static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::info!("[tokens] raw usage object (once): {}", body["usage"]);
+        }
+    }
+
+    (in_tokens, out_tokens)
+}
+
+/// The `navigate_step` answer. Dual-provider (2026-08-19): the relay routes OpenAI calls to
+/// either /v1/chat/completions (old, unchanged) or /v1/responses (new -- real reasoning +
+/// tool-calling) depending on whether THIS request carried X-App-Version -- but Gemini/Qwen
+/// cross-provider fallback means either shape can legitimately answer any given call regardless
+/// of which path was requested, so the callers detect the shape from the body itself rather than
+/// assuming. See relay/index.ts's callProviderForClient (model-comparison.md, 2026-08-19).
+fn navigate_response(body: &Value, is_responses_shape: bool) -> Result<NavigateStepResponse> {
+    let nav_response: NavigateStepResponse = if is_responses_shape {
+        // /v1/responses shape — output[] of typed items, one of which is
+        // the function_call (forced via tool_choice, so exactly one).
+        // No leaked-plain-text recovery path here: that failure mode
+        // (a model answering outside the tool-call channel) was specific
+        // to Gemini's OpenAI-compat tool_choice handling, not something
+        // observed on this native OpenAI endpoint.
+        let output = body["output"].as_array().cloned().unwrap_or_default();
+        let call = output.iter().find(|item| item["type"] == "function_call");
+        let arguments = call
+            .and_then(|c| c["arguments"].as_str())
+            .ok_or_else(|| anyhow!("Responses API returned no function_call in output"))?;
+        serde_json::from_str(arguments).map_err(|e| {
+            log::warn!("[managed] responses-api navigate_step parse error: {e}\njson: {arguments}");
+            anyhow!("The model returned an unreadable response. Please try again.")
+        })?
+    } else {
+        let message = &body["choices"][0]["message"];
+        match message["tool_calls"][0]["function"]["arguments"].as_str() {
+            // Free models occasionally emit malformed tool args (leaked </think>,
+            // whitespace runaway → truncated JSON). Surface a friendly retry, keep
+            // the detail in the log.
+            Some(json_str) => serde_json::from_str(json_str).map_err(|e| {
+                log::warn!("[managed] navigate_step parse error: {e}\njson: {json_str}");
+                anyhow!("The free model returned an unreadable response. Please try again.")
+            })?,
+            // No tool call at all. Two distinct causes share this branch: (a) weak free
+            // models answering a greeting/general question ("hi", "what can you do?") as
+            // plain text, and (b) a capable model (observed 2026-07-04: gemini-3.5-flash on
+            // the paid relay path) answering with a fully-formed navigate_step JSON blob —
+            // just never through the tool-call channel, because the relay forwards the
+            // client's OpenAI-style forced tool_choice unchanged to Gemini's OpenAI-compat
+            // endpoint, which doesn't reliably honour that specific "force this named
+            // function" shape (`navisual-internal/supabase/functions/relay/index.ts`
+            // `callProvider` — only `max_tokens` is translated per-provider, `tool_choice`
+            // is not). Try to recover (b) before falling back to (a)'s raw-text treatment.
+            None => {
+                let content = message["content"].as_str().unwrap_or("").trim();
+                if content.is_empty() {
+                    log::warn!(
+                        "[managed] no tool_calls and no content: {}",
+                        serde_json::to_string(&body).unwrap_or_default()
+                    );
+                    return Err(anyhow!(
+                        "The free model returned an unreadable response. Please try again."
+                    ));
+                }
+                if let Some(recovered) = try_recover_leaked_json(content) {
+                    log::info!(
+                        "[managed] no tool_call, but content parsed as valid navigate_step JSON ({} step(s)) — recovered",
+                        recovered.steps.len()
+                    );
+                    recovered
+                } else if looks_like_leaked_pseudocall(content) {
+                    // It's a leaked tool call we couldn't parse — never dump the raw
+                    // `default_api:navigate_step{…}` blob at the user as an instruction.
+                    log::warn!(
+                        "[managed] leaked tool-call blob could not be recovered; asking for retry: {content}"
+                    );
+                    return Err(anyhow!(
+                        "The model returned a malformed response. Please try again."
+                    ));
+                } else {
+                    log::info!("[managed] no tool_call; surfacing plain message as a reply");
+                    NavigateStepResponse {
+                        goal: String::new(),
+                        plan_outline: Vec::new(),
+        keep: Vec::new(),
+        app_note: String::new(),
+                        plan_completed_count: None,
+                        steps: vec![GuidanceStep {
+                            instruction: content.to_string(),
+                            target_text: None,
+                            target_role: None,
+                            target_region: None,
+                            target_nearby_text: None,
+                            clipboard: None,
+                            checkpoint: true,
+                            target_bbox: None,
+                            target_element_id: None,
+                            expected_result: None,
+                        }],
+                        state_summary: String::new(),
+                        needs_input: true,
+                        suggested_tasks: Vec::new(),
                     }
                 }
             }
-        };
-
-        // Emit the first instruction as a single chunk (managed tier is non-streaming).
-        if let Some(step) = nav_response.steps.first() {
-            on_chunk(&step.instruction, nav_response.steps.len().max(1));
         }
+    };
 
-        Ok((nav_response, in_tokens, out_tokens))
-    }
+    Ok(nav_response)
 }
 
 /// Recover a `navigate_step` response when the model answered with well-formed JSON as plain

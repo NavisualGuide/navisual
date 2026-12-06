@@ -607,4 +607,30 @@ impl AiRouter {
 
         Ok(response)
     }
+
+    /// One forced tool call outside the guidance loop -- the tutorial digest -- returning the
+    /// tool's arguments. Managed only for now; the other provider clients get it before the
+    /// feature ships (tutorial-input-plan.md 8, design decision 8), and until then the caller
+    /// falls back to the page text.
+    pub async fn send_tool_request(
+        &mut self,
+        messages: Vec<serde_json::Value>,
+        tool: serde_json::Value,
+        max_tokens: u32,
+    ) -> Result<serde_json::Value> {
+        let (args, in_tokens, out_tokens) = match &mut self.client {
+            Some(ApiClient::Managed(c)) => {
+                c.ensure_token().await.map_err(redact::request_urls)?;
+                c.send_tool_call(messages, tool, max_tokens).await.map_err(redact::request_urls)?
+            }
+            _ => bail!("no tool request for provider '{}' in this build", self.config.api_provider),
+        };
+        let provider = self.config.api_provider.clone();
+        let model = self.get_managed_routed_model().unwrap_or_else(|| self.active_model());
+        self.cost_tracker.record_usage(&provider, &model, in_tokens, out_tokens);
+        if let Some(session) = &mut self.session_manager.current_session {
+            session.record_tokens(in_tokens, out_tokens);
+        }
+        Ok(args)
+    }
 }
