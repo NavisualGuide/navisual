@@ -20,7 +20,7 @@ mod session_html;
 mod session_export;
 mod track;
 mod tts;
-mod tutorial_page;
+mod tutorial;
 // Replay harness for the reasoning-harness study. Test-only, and every entry point is
 // #[ignore]d: a run spends real money on BYOK keys.
 #[cfg(test)]
@@ -4610,14 +4610,22 @@ async fn guide_inner(
     resolve_pending_candidates(&app, &state, false).await;
     let is_next_requery = is_machine_continuation(&task);
     // A web address in a new task: read that page on this machine while the screen is
-    // captured, and put its text in front of the first request (tutorial_page.rs). Only the
-    // typed task is logged; the page travels with the AI request alone.
+    // captured, and put its text in front of the first request (tutorial/). Only the typed task
+    // is logged; the page travels with the AI request alone. Stopgap until the digest and the
+    // panel's "read it as a tutorial?" question land: only a known tutorial site is read.
     let tutorial_fetch = (!task.is_empty() && !is_reply && !is_next_requery)
-        .then(|| tutorial_page::first_url(&task))
+        .then(|| tutorial::entry::find_urls(&task).into_iter().next())
         .flatten()
+        .and_then(|url| match tutorial::entry::classify(&url) {
+            tutorial::entry::Entry::Read => Some(url),
+            other => {
+                log::info!("[tutorial] {}: {other:?}, not read in this build", tutorial::for_log(&url));
+                None
+            }
+        })
         .map(|url| {
             tokio::spawn(async move {
-                let r = tutorial_page::fetch(&url).await;
+                let r = tutorial::web::read(&url).await;
                 (url, r)
             })
         });
@@ -5319,18 +5327,19 @@ async fn guide_inner(
         // A tutorial page goes in FRONT, so the request and the language anchors keep the tail.
         let page = match tutorial_fetch {
             Some(h) => match h.await {
-                Ok((url, Ok(f))) => {
+                Ok((url, Ok(doc))) => {
                     log::info!(
-                        "[tutorial] read {} chars{} from {url} (title {:?})",
-                        f.text.chars().count(),
-                        if f.truncated { ", cut to the cap" } else { "" },
-                        f.title
+                        "[tutorial] read {} chars, {} images from {} (title {:?})",
+                        doc.text_len(),
+                        doc.images().count(),
+                        tutorial::for_log(&url),
+                        doc.source.title
                     );
-                    tutorial_page::prompt_block(&f)
+                    tutorial::stopgap_prompt(&doc)
                 }
                 Ok((url, Err(e))) => {
-                    log::warn!("[tutorial] could not read {url}: {e}");
-                    tutorial_page::failure_block(&url, &e.to_string())
+                    log::warn!("[tutorial] could not read {}: {e} [{}]", tutorial::for_log(&url), e.code());
+                    tutorial::stopgap_failure(&url, &e.to_string())
                 }
                 Err(e) => {
                     log::warn!("[tutorial] fetch task failed: {e}");
