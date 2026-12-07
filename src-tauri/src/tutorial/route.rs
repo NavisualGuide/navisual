@@ -16,7 +16,32 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::digest::{Digest, Kind};
+use super::digest::{Digest, Kind, Risk};
+
+/// What the panel's tutorial card shows (plan 3.6): the tutorial's own words, never a guess at
+/// which step the user is on -- that is the model's to judge. Risky steps carry their marks so the
+/// card can show them whatever the model remembers to say (plan 3.3: risk is local code's job).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Card {
+    /// `tutorial`, `sections` or `reference`.
+    pub kind: &'static str,
+    pub title: String,
+    pub url: String,
+    pub host: String,
+    pub platform: String,
+    pub steps: Vec<CardStep>,
+    pub sections: Vec<String>,
+    /// How many facts a help page gave (a reference has no steps).
+    pub facts: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardStep {
+    pub n: u32,
+    pub section: Option<u32>,
+    pub action: String,
+    pub risk: Vec<Risk>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Followed {
@@ -36,6 +61,31 @@ fn yes() -> bool {
 impl Followed {
     pub fn new(url: &str, digest: Digest, each_turn: bool) -> Self {
         Self { url: super::for_log(url), digest, each_turn }
+    }
+
+    pub fn card(&self) -> Card {
+        let d = &self.digest;
+        Card {
+            kind: match d.kind {
+                Kind::Reference => "reference",
+                Kind::Sections => "sections",
+                _ => "tutorial",
+            },
+            title: d.title.clone(),
+            url: self.url.clone(),
+            host: url::Url::parse(&self.url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+                .unwrap_or_default(),
+            platform: d.platform.clone(),
+            steps: d
+                .steps
+                .iter()
+                .map(|s| CardStep { n: s.n, section: s.section, action: s.action.clone(), risk: s.risk.clone() })
+                .collect(),
+            sections: d.sections.iter().map(|s| s.title.clone()).collect(),
+            facts: d.facts.len(),
+        }
     }
 
     /// What a turn after the first carries: the whole list with the rules the first request gave,
@@ -120,5 +170,19 @@ mod tests {
         let v = serde_json::json!({"url": "https://example.com/a", "digest": followed(2, true).digest, "last_guided": 1});
         let f: Followed = serde_json::from_value(v).unwrap();
         assert!(f.each_turn);
+    }
+
+    #[test]
+    fn the_card_shows_the_tutorials_own_steps_and_their_risks() {
+        let mut f = followed(3, true);
+        f.url = "https://www.example.com/how-to".into();
+        f.digest.steps[1].risk = vec![Risk::Install];
+        let c = f.card();
+        assert_eq!((c.kind, c.title.as_str(), c.host.as_str()), ("tutorial", "Replace text", "example.com"));
+        assert_eq!(c.steps.iter().map(|s| (s.n, s.action.as_str())).collect::<Vec<_>>(), [(1, "Do 1"), (2, "Do 2"), (3, "Do 3")]);
+        assert_eq!(c.steps[1].risk, [Risk::Install]);
+        assert!(c.steps[0].risk.is_empty());
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["steps"][1]["risk"][0], "install", "the panel reads snake_case risk names");
     }
 }

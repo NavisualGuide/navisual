@@ -141,11 +141,11 @@ impl ReadPage {
 pub async fn first_turn_block(
     router: &mut crate::ai::router::AiRouter,
     page: &ReadPage,
-) -> (String, Option<route::Followed>) {
+) -> (String, Option<route::Followed>, Outcome) {
     let url = &page.doc.source.url;
     if router.config.api_provider != "managed" {
         log::info!("[tutorial] no digest for provider '{}' yet; the page text goes instead", router.config.api_provider);
-        return (stopgap_prompt(&page.doc), None);
+        return (stopgap_prompt(&page.doc), None, Outcome::NotDigested);
     }
     let pictures = page.picture_inputs();
     let attached = pictures.iter().filter(|p| p.jpeg.is_some()).count();
@@ -177,20 +177,43 @@ platform {:?}, {} ms (attempt {attempt})",
                 );
                 if d.kind == digest::Kind::NotTutorial {
                     log::info!("[tutorial] not a tutorial: {}", d.not_tutorial_reason);
-                    return (String::new(), None);
+                    return (String::new(), None, Outcome::NotTutorial);
                 }
                 if d.usable() {
                     let block = d.prompt_block(url);
                     let each_turn = router.config.tutorial_list_each_turn;
                     log::info!("[tutorial] later turns carry the list: {each_turn}");
-                    return (block, Some(route::Followed::new(url, d, each_turn)));
+                    return (block, Some(route::Followed::new(url, d, each_turn)), Outcome::Ready);
                 }
             }
             Err(e) => log::warn!("[tutorial] digest failed after {ms} ms (attempt {attempt}): {e:#}"),
         }
     }
     log::warn!("[tutorial] no usable digest; the page text goes instead");
-    (stopgap_prompt(&page.doc), None)
+    (stopgap_prompt(&page.doc), None, Outcome::NotDigested)
+}
+
+/// How reading a tutorial ended, for the panel: a card ([`route::Card`]) when it is ready, a
+/// one-line note otherwise. The codes are translated in the panel (`ERROR_CODES` style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Digested; the session follows it.
+    Ready,
+    /// The digest judged the page not worth following: guided as an ordinary task.
+    NotTutorial,
+    /// No digest (a provider without the request yet, or no usable answer twice): the page text
+    /// went with the first request only.
+    NotDigested,
+}
+
+impl Outcome {
+    pub fn code(self) -> &'static str {
+        match self {
+            Outcome::Ready => "tutorial_ready",
+            Outcome::NotTutorial => "tutorial_not_tutorial",
+            Outcome::NotDigested => "tutorial_not_digested",
+        }
+    }
 }
 
 /// The paid tier a digest is requested on, when not the session's own. Smart digests on Regular
@@ -236,12 +259,15 @@ each one stands, and a picture inside the page shown on screen is never a target
     )
 }
 
-/// What to say when the page could not be read, so the model does not guess its content.
+/// What to say when the page could not be read, so the model does not guess its content. The panel
+/// has already said why and how to paste the steps (`tutorial_stage`); the model repeating it gave
+/// the user the same sentence twice and a turn with no step (live check, 2026-12-07). The way out
+/// is the ordinary task (plan 3.6).
 pub fn stopgap_failure(address: &str, why: &str) -> String {
     format!(
         "[Tutorial page] The user named {}, but it could not be read ({why}). You have not seen its \
-content: do not guess what it says. Tell the user in one sentence that the page could not be opened, \
-and ask them to paste its steps into the task box.\n\n",
+content: do not guess what it says. The user has already been told it could not be read and how to \
+paste its steps; do not repeat that. Guide the task from the screen as an ordinary task.\n\n",
         for_log(address)
     )
 }

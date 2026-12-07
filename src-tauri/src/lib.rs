@@ -3576,6 +3576,14 @@ fn session_plan_outline(state: &AppState) -> Vec<String> {
 /// The session's current progress into `plan_outline`, for `GuideResponse.plan_completed_count`.
 /// Already clamped in-bounds by `Session::set_plan_completed_count` — safe to use directly as
 /// an array index / highlight cutoff with no further range-checking.
+fn session_tutorial_card(state: &AppState) -> Option<tutorial::route::Card> {
+    state
+        .ai_router
+        .try_lock()
+        .ok()
+        .and_then(|r| r.session_manager.current_session.as_ref().and_then(|s| s.tutorial.as_ref().map(|f| f.card())))
+}
+
 fn session_plan_completed_count(state: &AppState) -> usize {
     state
         .ai_router
@@ -4182,6 +4190,9 @@ struct GuideResponse {
     /// so no step is shown: the panel says it has no other suggestion and asks what the user
     /// sees (its own words, translated there).
     no_new_step: bool,
+    /// The tutorial this session follows, for the panel's card (`tutorial::route::Card`). Carried
+    /// on every response, so the card follows the session -- a reopened one, or a dropped one.
+    tutorial: Option<tutorial::route::Card>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -4813,8 +4824,11 @@ async fn guide(
     task: String,
     is_reply: bool,
     advance: Option<String>,
+    // The user's answer to the panel's "read this page as a tutorial?" (`read` / `skip`), asked
+    // before the first request (plan 3.5). None when nothing was asked.
+    tutorial: Option<String>,
 ) -> Result<GuideResponse, String> {
-    let r = guide_inner(app, state, task, is_reply, advance).await;
+    let r = guide_inner(app, state, task, is_reply, advance, tutorial).await;
     step_feed("guide", &r);
     r
 }
@@ -4854,6 +4868,7 @@ async fn guide_inner(
     // was already done. Stored on the turn purely so a reopened row says what actually
     // happened instead of crediting the user with an action they never took.
     advance: Option<String>,
+    tutorial_choice: Option<String>,
 ) -> Result<GuideResponse, String> {
     // Flow A: any candidate boxes on screen are resolved by the state the user's
     // click left behind — read it before this request changes anything.
@@ -4861,26 +4876,37 @@ async fn guide_inner(
     let is_next_requery = is_machine_continuation(&task);
     // A web address in a new task: read that page on this machine while the screen is
     // captured, and put its text in front of the first request (tutorial/). Only the typed task
-    // is logged; the page travels with the AI request alone. Stopgap until the digest and the
-    // panel's "read it as a tutorial?" question land: only a known tutorial site is read.
+    // is logged; the page travels with the AI request alone. A known tutorial site is read; any
+    // other public page only when the user answered the panel's question with "read it"
+    // (`tutorial_entry`, plan 3.5); the user's own network never.
     let tutorial_fetch = (!task.is_empty() && !is_reply && !is_next_requery)
         .then(|| tutorial::entry::find_urls(&task).into_iter().next())
         .flatten()
-        .and_then(|url| match tutorial::entry::classify(&url) {
-            tutorial::entry::Entry::Read => Some(url),
-            // Measurement only, until the panel asks: NAVISUAL_TUTORIAL_ASK_YES=1 in the process
-            // environment answers the question "yes" for every page that would be asked about, so
-            // L1 can run the tutorial tasks on sites that are not on the known list.
-            tutorial::entry::Entry::Ask if std::env::var("NAVISUAL_TUTORIAL_ASK_YES").is_ok_and(|v| v == "1") => {
-                log::info!("[tutorial] {}: would ask; NAVISUAL_TUTORIAL_ASK_YES answers yes", tutorial::for_log(&url));
-                Some(url)
-            }
-            other => {
-                log::info!("[tutorial] {}: {other:?}, not read in this build", tutorial::for_log(&url));
-                None
+        .and_then(|url| {
+            let entry = tutorial::entry::classify(&url);
+            let shown = tutorial::for_log(&url);
+            match (entry, tutorial_choice.as_deref()) {
+                (_, Some("skip")) => {
+                    log::info!("[tutorial] {shown}: the user said it is only an address to go to");
+                    None
+                }
+                (tutorial::entry::Entry::Read, _) => Some(url),
+                (tutorial::entry::Entry::Ask, Some("read")) => {
+                    log::info!("[tutorial] {shown}: the user chose to read it as a tutorial");
+                    Some(url)
+                }
+                (tutorial::entry::Entry::Ask, _) if ask_answers_yes() => {
+                    log::info!("[tutorial] {shown}: would ask; NAVISUAL_TUTORIAL_ASK_YES answers yes");
+                    Some(url)
+                }
+                (other, _) => {
+                    log::info!("[tutorial] {shown}: {other:?}, not read");
+                    None
+                }
             }
         })
         .map(|url| {
+            let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "reading" }));
             tutorial::Reading(tokio::spawn(async move {
                 let r = tutorial::read_page(&url).await;
                 (url, r)
@@ -5055,6 +5081,7 @@ async fn guide_inner(
         hint_shown: false,
         candidates: Vec::new(),
         no_target: false,
+        tutorial: session_tutorial_card(&state),
         no_new_step: false,
                 });
             }
@@ -5298,6 +5325,7 @@ async fn guide_inner(
         hint_shown: false,
         candidates: Vec::new(),
         no_target,
+        tutorial: session_tutorial_card(&state),
         no_new_step: false,
             });
         }
@@ -5598,18 +5626,21 @@ async fn guide_inner(
                         tutorial::for_log(&url),
                         page.doc.source.title
                     );
-                    let (block, followed) = tutorial::first_turn_block(&mut router, &page).await;
+                    let (block, followed, outcome) = tutorial::first_turn_block(&mut router, &page).await;
                     if let (Some(f), Some(session)) = (followed, router.session_manager.current_session.as_mut()) {
                         session.tutorial = Some(f);
                     }
+                    tutorial_stage_done(&app, outcome.code());
                     block
                 }
                 Ok((url, Err(e))) => {
                     log::warn!("[tutorial] could not read {}: {e} [{}]", tutorial::for_log(&url), e.code());
+                    tutorial_stage_done(&app, e.code());
                     tutorial::stopgap_failure(&url, &e.to_string())
                 }
                 Err(e) => {
                     log::warn!("[tutorial] fetch task failed: {e}");
+                    tutorial_stage_done(&app, "tutorial_unreachable");
                     String::new()
                 }
             },
@@ -5788,6 +5819,7 @@ async fn guide_inner(
         hint_shown: false,
         candidates: Vec::new(),
         no_target: false,
+        tutorial: session_tutorial_card(&state),
         no_new_step: false,
             });
         }
@@ -5924,6 +5956,7 @@ async fn guide_inner(
             hint_shown: false,
             candidates: Vec::new(),
             no_target: false,
+            tutorial: session_tutorial_card(&state),
             no_new_step: false,
         });
     }
@@ -6083,6 +6116,7 @@ async fn guide_inner(
         hint_shown,
         candidates: shown_candidates,
         no_target: false,
+        tutorial: session_tutorial_card(&state),
         no_new_step: false,
     })
 }
@@ -6240,6 +6274,7 @@ async fn next_step_inner(
         hint_shown,
         candidates: shown_candidates,
         no_target: false,
+        tutorial: session_tutorial_card(&state),
         no_new_step: false,
     })
 }
@@ -6448,6 +6483,7 @@ async fn retry_locate(
         hint_shown,
         candidates: shown_candidates,
         no_target: false,
+        tutorial: session_tutorial_card(&state),
         no_new_step: false,
     })
 }
@@ -7152,6 +7188,7 @@ was asked what they see.)"
             hint_shown: false,
             candidates: Vec::new(),
             no_target: false,
+            tutorial: session_tutorial_card(&state),
             no_new_step,
         });
     }
@@ -7277,6 +7314,7 @@ was asked what they see.)"
         hint_shown,
         candidates: shown_candidates,
         no_target: false,
+        tutorial: session_tutorial_card(&state),
         no_new_step: false,
     })
 }
@@ -7679,6 +7717,56 @@ fn dock_fill(hwnd: usize, side: String) -> Option<capture::Rect> {
     } else {
         None
     }
+}
+
+/// Measurement only: `NAVISUAL_TUTORIAL_ASK_YES=1` in the process environment answers the
+/// panel's question "read it" for every page that would be asked about, so L1 can run the
+/// tutorial tasks on sites that are not on the known list without clicking the question.
+fn ask_answers_yes() -> bool {
+    std::env::var("NAVISUAL_TUTORIAL_ASK_YES").is_ok_and(|v| v == "1")
+}
+
+/// The end of reading a tutorial, for the panel: it stops saying "reading the tutorial" and,
+/// unless the code is `tutorial_ready`, says in one line what happened (codes translated there).
+fn tutorial_stage_done(app: &AppHandle, code: &str) {
+    let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "done", "code": code }));
+}
+
+#[derive(serde::Serialize)]
+struct TutorialEntry {
+    /// `read` (a known tutorial site), `ask` (the panel asks first) or `skip` (never read: the
+    /// user's own network, a download, a document file).
+    entry: &'static str,
+    host: String,
+}
+
+/// What a new task's first web address will get, so the panel can ask before anything is sent
+/// (plan 3.5: asking first saves a request, and the first step never comes before the tutorial).
+/// None when the task names no address.
+#[tauri::command]
+fn tutorial_entry(task: String) -> Option<TutorialEntry> {
+    let url = tutorial::entry::find_urls(&task).into_iter().next()?;
+    let host = url::Url::parse(&url).ok()?.host_str()?.trim_start_matches("www.").to_string();
+    let entry = match tutorial::entry::classify(&url) {
+        tutorial::entry::Entry::Read => "read",
+        tutorial::entry::Entry::Ask if ask_answers_yes() => "read",
+        tutorial::entry::Entry::Ask => "ask",
+        tutorial::entry::Entry::Skip(_) => "skip",
+    };
+    Some(TutorialEntry { entry, host })
+}
+
+/// The card's "Not a tutorial": the session stops carrying the list and is guided as an
+/// ordinary task from the next turn (plan 3.5, the user's correction).
+#[tauri::command]
+async fn drop_tutorial(state: State<'_, AppState>) -> Result<(), String> {
+    let mut router = state.ai_router.lock().await;
+    if let Some(session) = router.session_manager.current_session.as_mut() {
+        if let Some(f) = session.tutorial.take() {
+            log::info!("[tutorial] the user said {} is not a tutorial to follow; dropped", f.url);
+        }
+    }
+    Ok(())
 }
 
 /// Reset target_hwnd (and session state) when the user explicitly starts a new task.
@@ -9778,6 +9866,8 @@ pub fn run() {
             locate_a11y,
             locate_element,
             guide,
+            tutorial_entry,
+            drop_tutorial,
             next_step,
             retry_locate,
             send_correction,

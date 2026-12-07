@@ -50,6 +50,9 @@ impl ReadError {
     /// translated in the frontend rather than built here.
     pub fn code(&self) -> &'static str {
         match self {
+            // A missing page is not a refusal: the live check of 2026-12-07 told a user "the site
+            // refused" for a 404 (rule 8).
+            ReadError::Http(404 | 410) => "tutorial_not_found",
             ReadError::Http(_) => "tutorial_refused",
             ReadError::NotWebPage(_) => "tutorial_not_page",
             ReadError::TooLarge => "tutorial_too_large",
@@ -818,6 +821,8 @@ hundred characters that separates an article element from a stray card somewhere
             assert!(!e.to_string().contains("http"), "{e}");
             assert!(e.code().starts_with("tutorial_"));
         }
+        assert_eq!(ReadError::Http(404).code(), "tutorial_not_found");
+        assert_eq!(ReadError::Http(403).code(), "tutorial_refused");
     }
 
     /// Reads every saved page in NAVISUAL_TUTORIAL_PAGES (a folder of `.html` files, e.g. the
