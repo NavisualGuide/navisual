@@ -14,6 +14,7 @@
 //!   view is never shown to have them pass the check in Navisual;
 //! - is destroyed when the read ends, whichever way it ends.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,8 @@ const POLL: Duration = Duration::from_millis(700);
 const EVAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// The same cap as a download, in UTF-16 units rather than bytes; close enough for a cap.
 const MAX_CHARS: usize = 4_000_000;
+/// How long the page may take to hand its pictures back; most come from its own cache.
+const PICTURE_WAIT: Duration = Duration::from_secs(10);
 /// Text a page has once it has rendered something worth waiting for; below this it is still a
 /// challenge or a spinner.
 const SOME_TEXT: usize = 200;
@@ -72,7 +75,8 @@ impl Drop for Closing {
     }
 }
 
-pub async fn read(app: &AppHandle, address: &str) -> Result<TutorialDoc, ReadError> {
+/// The page as a document, and the pictures the view could hand back, by address.
+pub async fn read(app: &AppHandle, address: &str) -> Result<(TutorialDoc, HashMap<String, Vec<u8>>), ReadError> {
     let url = url::Url::parse(address).map_err(|_| ReadError::NotWebPage("not an address".into()))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(ReadError::NotWebPage(url.scheme().to_string()));
@@ -156,7 +160,77 @@ pub async fn read(app: &AppHandle, address: &str) -> Result<TutorialDoc, ReadErr
         probes,
         started.elapsed().as_millis()
     );
-    web::from_html(&html, address, &final_url)
+    let doc = web::from_html(&html, address, &final_url)?;
+    let pictures = take_pictures(&view.0, &doc).await;
+    Ok((doc, pictures))
+}
+
+/// The page's pictures, from the view that already shows them, by address. The page fetches
+/// each one itself (`fetch`, usually from the cache the page just filled) and hands it back as a
+/// data URL; a picture the page may not read (another site's, without CORS) is left out, and
+/// `images::read_pictures` downloads it as before. ExecuteScript does not wait for a promise, so
+/// the fetches start, then are waited on, then are collected one at a time.
+async fn take_pictures(view: &WebviewWindow, doc: &TutorialDoc) -> HashMap<String, Vec<u8>> {
+    let mut out = HashMap::new();
+    let urls: Vec<String> = doc
+        .images()
+        .take(super::images::MAX_PICTURES)
+        .map(|i| i.url.clone())
+        .filter(|u| u.starts_with("http"))
+        .collect();
+    if urls.is_empty() {
+        return out;
+    }
+    let started = Instant::now();
+    let list = serde_json::to_string(&urls).unwrap_or_else(|_| "[]".into());
+    let start = format!(
+        "(() => {{ const urls = {list}; const max = {max}; window.__nvPics = {{}}; \
+         for (const u of urls) {{ \
+           fetch(u, {{ credentials: 'include' }}) \
+             .then(r => r.ok ? r.blob() : Promise.reject('HTTP ' + r.status)) \
+             .then(b => b.size > max ? Promise.reject('too large') : new Promise((res, rej) => {{ \
+               const f = new FileReader(); f.onload = () => res(f.result); f.onerror = () => rej('unreadable'); f.readAsDataURL(b); }})) \
+             .then(d => {{ window.__nvPics[u] = d; }}, e => {{ window.__nvPics[u] = 'ERR ' + e; }}); \
+         }} return urls.length; }})()",
+        max = super::images::MAX_PICTURE_BYTES
+    );
+    if let Err(e) = run_js::<usize>(view, &start).await {
+        log::info!("[tutorial] hidden reader: pictures not taken ({e})");
+        return out;
+    }
+    let deadline = Instant::now() + PICTURE_WAIT;
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let done = run_js::<usize>(view, "Object.keys(window.__nvPics || {}).length").await.unwrap_or(0);
+        if done >= urls.len() || Instant::now() > deadline {
+            break;
+        }
+    }
+    let mut refused = Vec::new();
+    for u in &urls {
+        let key = serde_json::to_string(u).unwrap_or_default();
+        let got: String = run_js(view, &format!("(window.__nvPics || {{}})[{key}] || ''")).await.unwrap_or_default();
+        match got.split_once(";base64,") {
+            Some((head, data)) if head.starts_with("data:") => {
+                use base64::Engine as _;
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                    out.insert(u.clone(), bytes);
+                }
+            }
+            _ if got.starts_with("ERR ") => refused.push(got[4..].to_string()),
+            _ => refused.push("not finished".into()),
+        }
+    }
+    refused.sort();
+    refused.dedup();
+    log::info!(
+        "[tutorial] hidden reader: {} of {} pictures taken from the page in {} ms{}",
+        out.len(),
+        urls.len(),
+        started.elapsed().as_millis(),
+        if refused.is_empty() { String::new() } else { format!(" (the rest: {})", refused.join(", ")) }
+    );
+    out
 }
 
 /// Run `js` in the view and read back its JSON-encoded result.

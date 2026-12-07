@@ -81,6 +81,8 @@ pub struct ReadPage {
 /// read once more in a browser view nobody sees (`hidden`), when `app` is given. The tests and
 /// the eval read without one.
 pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<ReadPage, web::ReadError> {
+    #[allow(unused_mut)]
+    let mut taken = std::collections::HashMap::new();
     let doc = match web::read(address).await {
         Ok(doc) => doc,
         #[cfg(all(windows, not(test)))]
@@ -88,8 +90,9 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
             let shown = for_log(address);
             log::info!("[tutorial] {shown}: {e} from the download; reading it in a hidden browser view");
             match hidden::read(app.expect("checked"), address).await {
-                Ok(doc) => {
+                Ok((doc, pictures)) => {
                     log::info!("[tutorial] {shown}: the hidden browser view read it");
+                    taken = pictures;
                     doc
                 }
                 // A sign-in, a verification page or a missing page is news; anything else, report
@@ -107,11 +110,11 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
         Err(e) => return Err(e),
     };
     #[cfg(any(not(windows), test))]
-    let _ = app;
+    let _ = (app, &taken);
     #[cfg(windows)]
     let pictures = {
         let started = std::time::Instant::now();
-        let p = images::read_pictures(&doc).await;
+        let p = images::read_pictures(&doc, &taken).await;
         log::info!(
             "[tutorial] {} of {} pictures read in {} ms",
             p.read.len(),

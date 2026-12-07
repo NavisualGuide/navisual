@@ -22,8 +22,8 @@ use super::TutorialDoc;
 
 /// More pictures than this are left unread: past it a page is a gallery, not a guide, and the
 /// digest reads the outline first anyway.
-const MAX_PICTURES: usize = 40;
-const MAX_PICTURE_BYTES: usize = 6_000_000;
+pub(crate) const MAX_PICTURES: usize = 40;
+pub(crate) const MAX_PICTURE_BYTES: usize = 6_000_000;
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(10);
 /// At once: enough to read a 20-picture guide in a few seconds without hammering one site.
 const PARALLEL: usize = 4;
@@ -59,7 +59,11 @@ pub struct Pictures {
 
 /// Download, decode and read every picture of `doc`, in parallel. Never fails as a whole: a
 /// picture that will not download or decode is skipped (plan 5).
-pub async fn read_pictures(doc: &TutorialDoc) -> Pictures {
+///
+/// `taken` holds pictures already in hand by address: the ones a page read in the hidden browser
+/// view gave back (`hidden::read`), because a site that refuses the download of its page refuses
+/// the download of its pictures too (Windows Report, 2026-12-07: HTTP 403 on all five).
+pub async fn read_pictures(doc: &TutorialDoc, taken: &std::collections::HashMap<String, Vec<u8>>) -> Pictures {
     let client = match reqwest::Client::builder().timeout(PICTURE_TIMEOUT).user_agent(USER_AGENT).build() {
         Ok(c) => c,
         Err(e) => {
@@ -80,9 +84,13 @@ pub async fn read_pictures(doc: &TutorialDoc) -> Pictures {
             let client = client.clone();
             let referer = referer.clone();
             let hint = hint.clone();
+            let have = taken.get(&url).cloned();
             async move {
                 let r = async {
-                    let bytes = download(&client, &url, &referer).await?;
+                    let bytes = match have {
+                        Some(b) => b,
+                        None => download(&client, &url, &referer).await?,
+                    };
                     tokio::task::spawn_blocking(move || prepare(n, &bytes, hint.as_deref()))
                         .await
                         .map_err(|e| anyhow!("decode task: {e}"))?
@@ -265,7 +273,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let doc = rt.block_on(super::super::web::read(&url)).expect("read");
         let t0 = std::time::Instant::now();
-        let pics = rt.block_on(read_pictures(&doc));
+        let pics = rt.block_on(read_pictures(&doc, &Default::default()));
         println!("{} read, {} skipped in {} ms", pics.read.len(), pics.skipped.len(), t0.elapsed().as_millis());
         for p in &pics.read {
             println!("--- Image {} ({}x{}, jpeg {} KB): {} lines", p.n, p.width, p.height, p.jpeg.len() / 1024, p.text.len());
