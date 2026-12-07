@@ -32,7 +32,7 @@ use windows::Win32::Foundation::{FALSE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow,
     GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint,
-    GA_ROOT, GA_ROOTOWNER,
+    GA_ROOT,
     GWL_STYLE, GW_CHILD, GW_HWNDNEXT, GW_OWNER, WS_CAPTION, WS_POPUP,
 };
 
@@ -1765,6 +1765,21 @@ fn element_to_result_cached(el: &UIElement) -> Option<LocateResult> {
     })
 }
 
+/// The end of `hwnd`'s owner chain, by `GW_OWNER`. `GetAncestor(GA_ROOTOWNER)` walks `GetParent`,
+/// which returns the owner of a POPUP window only: GIMP's dialogs are overlapped windows owned by
+/// the image window, so it answered with the dialog itself, and the dialog was taken for a window
+/// of its own -- never searched, never the window in front (live 2026-12-07, Export Image).
+unsafe fn root_owner_of(hwnd: HWND) -> HWND {
+    let mut h = hwnd;
+    for _ in 0..16 {
+        match GetWindow(h, GW_OWNER) {
+            Ok(o) if !o.0.is_null() => h = o,
+            _ => break,
+        }
+    }
+    h
+}
+
 /// Collect visible, non-minimised top-level windows that are OWNED by another
 /// window and belong to the same process as `target` — i.e. modal dialogs and
 /// popups (Excel's "PivotTable from table or range", Word's Find/Font/Save As,
@@ -1820,7 +1835,7 @@ fn collect_owned_popups(target: HWND) -> Vec<HWND> {
         let owned = GetWindow(hwnd, GW_OWNER)
             .map(|o| !o.0.is_null())
             .unwrap_or(false);
-        let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
+        let root_owner = root_owner_of(hwnd);
         let owned_by_target = root_owner.0 as isize == state.target;
         let owner_visible = owned && IsWindowVisible(root_owner).as_bool();
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
@@ -1841,6 +1856,90 @@ fn collect_owned_popups(target: HWND) -> Vec<HWND> {
         let _ = EnumWindows(Some(callback), LPARAM(&mut state as *mut State as isize));
     }
     state.hwnds
+}
+
+/// The target and its own windows (`is_targets_popup`, the set `find_element` searches), top of
+/// the z-order first, with where each is and whether it is a dialog -- for `front::AppWindows`.
+/// `None` when the target is gone or hidden.
+pub(crate) fn app_windows(target_raw: usize) -> Option<super::front::AppWindows> {
+    use super::front::{AppWindow, AppWindows};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    let target = HWND(target_raw as *mut _);
+    let mut target_pid: u32 = 0;
+    unsafe {
+        if target.0.is_null() || !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
+            return None;
+        }
+        GetWindowThreadProcessId(target, Some(&mut target_pid));
+    }
+    if target_pid == 0 {
+        return None;
+    }
+    struct State {
+        pid: u32,
+        target: isize,
+        stack: Vec<AppWindow>,
+    }
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let state = &mut *(lparam.0 as *mut State);
+        let is_target = hwnd.0 as isize == state.target;
+        if !is_target {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return TRUE;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != state.pid || is_shell_window(hwnd) || crate::capture::is_cloaked(hwnd) {
+                return TRUE;
+            }
+        }
+        let owner = GetWindow(hwnd, GW_OWNER).ok().filter(|o| !o.0.is_null());
+        let owned = owner.is_some();
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
+        if !is_target {
+            let root_owner = root_owner_of(hwnd);
+            let owned_by_target = root_owner.0 as isize == state.target;
+            let owner_visible = owned && IsWindowVisible(root_owner).as_bool();
+            let is_popup = style & WS_POPUP.0 != 0;
+            if !is_targets_popup(owned, owned_by_target, owner_visible, is_popup, has_caption) {
+                return TRUE;
+            }
+        }
+        let Some(rect) = crate::capture::frame_rect_of(hwnd) else {
+            return TRUE;
+        };
+        // A shadow or a border strip: nothing to work in, nothing that covers.
+        if !is_target && (rect.width < 24 || rect.height < 24) {
+            return TRUE;
+        }
+        state.stack.push(AppWindow {
+            hwnd: hwnd.0 as usize,
+            rect,
+            caption: has_caption,
+            owned,
+            enabled: IsWindowEnabled(hwnd).as_bool(),
+        });
+        TRUE
+    }
+    let mut state = State {
+        pid: target_pid,
+        target: target.0 as isize,
+        stack: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(callback), LPARAM(&mut state as *mut State as isize));
+    }
+    let main_disabled = state
+        .stack
+        .iter()
+        .find(|w| w.hwnd == target_raw)
+        .map(|w| !w.enabled)?;
+    Some(AppWindows {
+        stack: state.stack,
+        main: target_raw,
+        main_disabled,
+    })
 }
 
 /// Whether a visible top-level window of the target's process is one of the target's own popups.
@@ -1915,6 +2014,26 @@ unsafe fn popup_root_elements(automation: &UIAutomation, popup: HWND) -> Vec<UIE
     roots
 }
 
+/// The bbox probe's element under `front`'s rules. It is read at a point, so it is whatever is on
+/// top there; a dialog in front can still rule it out (the model's box beside a modal dialog).
+fn probe_in_front(opts: &super::orchestrator::LocateOptions, hit: &LocateResult, target_text: &str) -> bool {
+    let Some(aw) = opts.app_windows.as_ref() else {
+        return true;
+    };
+    let ai = if opts.bbox_decisive { opts.ai_bbox } else { None };
+    let verdict = aw.judge(super::front::centre(&hit.bbox), super::front::Own::Unknown, ai);
+    if verdict != super::front::Verdict::Keep {
+        log::info!(
+            "[front] a11y {target_text:?}: bbox probe {:?} at {:?} dropped, {}; {}",
+            hit.name,
+            hit.bbox,
+            verdict.reason(),
+            aw.describe(ai)
+        );
+    }
+    verdict == super::front::Verdict::Keep
+}
+
 /// Public entry point. Returns the first element whose accessible name
 /// satisfies the anchored regex and whose role matches (when specified),
 /// plus a trace recording every candidate considered.
@@ -1982,6 +2101,8 @@ pub fn find_element(
     // searched — for Excel that trailing walk is a 22-26s pathological scan for a name ("OK")
     // that isn't in its tree at all (live 2026-07-23), while the dialog find itself is ~1s.
     let mut popup_root_count = 0usize;
+    // The top-level window each root belongs to (0 = not known), for `front::AppWindows::judge`.
+    let mut root_hwnds: Vec<usize> = Vec::new();
     let search_roots: Vec<UIElement> = if let Some(hwnd_raw) = opts.target_hwnd {
         let hwnd = HWND(hwnd_raw as *mut _);
         let mut roots = Vec::new();
@@ -1994,11 +2115,13 @@ pub fn find_element(
             for popup in collect_owned_popups(hwnd) {
                 let els = popup_root_elements(&automation, popup);
                 popup_root_count += els.len();
+                root_hwnds.extend(std::iter::repeat_n(popup.0 as usize, els.len()));
                 roots.extend(els);
             }
             if !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
                 if let Ok(el) = automation.element_from_handle(hwnd.into()) {
                     roots.push(el);
+                    root_hwnds.push(hwnd_raw);
                 }
             }
         }
@@ -2027,6 +2150,7 @@ pub fn find_element(
         }
     };
     trace.search_roots_count = search_roots.len();
+    root_hwnds.resize(search_roots.len(), 0);
 
     if search_roots.is_empty() {
         trace.elapsed_ms = started.elapsed().as_millis() as u32;
@@ -2041,6 +2165,9 @@ pub fn find_element(
     let per_root_ms = ((timeout_ms / search_roots.len() as u64).max(250)).min(timeout_ms);
 
     let mut candidates: Vec<LocateResult> = Vec::new();
+    // The window each candidate came from (its root's), kept beside `candidates` until ranking.
+    let mut cand_own: Vec<usize> = Vec::new();
+    let mut cur_root_hwnd = 0usize;
     // Up to two attempts: Chromium/Electron apps build their UIA tree lazily, so the
     // first find can return 0 while the tree is still materialising — the query itself
     // wakes it. On a Chrome miss, wait briefly and find once more.
@@ -2053,12 +2180,14 @@ pub fn find_element(
             trace.retried = true;
         }
         candidates.clear();
+        cand_own.clear();
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         for (root_idx, root) in search_roots.iter().enumerate() {
             if Instant::now() > deadline {
                 trace.timed_out = true;
                 break;
             }
+            cur_root_hwnd = root_hwnds[root_idx];
             // For the off-window filter below: everything this root's passes add is
             // checked against the root's own on-screen rect.
             let candidates_before_root = candidates.len();
@@ -2207,6 +2336,7 @@ pub fn find_element(
                     }
                 }
             }
+            cand_own.resize(candidates.len(), cur_root_hwnd);
             // Short-circuit: this root is an owned popup/dialog and it produced a surviving
             // candidate — that IS the target (the user is being guided within the dialog). Stop
             // before searching the main window behind it, whose tree is irrelevant here and, for
@@ -2216,6 +2346,8 @@ pub fn find_element(
                 break;
             }
         }
+        // A deadline break mid-root leaves that root's candidates unrecorded.
+        cand_own.resize(candidates.len(), cur_root_hwnd);
         if !candidates.is_empty() {
             break;
         }
@@ -2229,9 +2361,10 @@ pub fn find_element(
     // Skipped for known icon-only targets: a 2.5 s raw-view walk can't find a nameless glyph,
     // and template matching covers it — this is the bulk of the A11y-shorten win on sparse apps.
     if candidates.is_empty() && !is_chrome && !opts.icon_target {
-        for root in &search_roots {
+        for (root, &root_hwnd) in search_roots.iter().zip(&root_hwnds) {
             let mut n = 0;
             candidates.extend(pane_fallback_match(&automation, root, &name_re, &mut n));
+            cand_own.resize(candidates.len(), root_hwnd);
             trace.element_count = Some(trace.element_count.unwrap_or(0).max(n));
             if !candidates.is_empty() {
                 break; // first root with a hit wins — don't pay for the rest
@@ -2240,6 +2373,40 @@ pub fn find_element(
         if !candidates.is_empty() {
             trace.pane_fallback = true;
         }
+    }
+
+    // A dialog of the target app in front (`front`): drop what lies outside it while it is the
+    // window being worked in, and what it covers.
+    if let Some(aw) = opts.app_windows.as_ref().filter(|aw| aw.front().is_some()) {
+        let ai = if opts.bbox_decisive { opts.ai_bbox } else { None };
+        let known = cand_own.len() == candidates.len();
+        let before = candidates.len();
+        let mut kept = Vec::with_capacity(before);
+        for (i, c) in candidates.into_iter().enumerate() {
+            let own = match if known { cand_own[i] } else { 0 } {
+                0 => super::front::Own::Unknown,
+                h if h == aw.main => super::front::Own::Main,
+                h => super::front::Own::Window(h),
+            };
+            let verdict = aw.judge(super::front::centre(&c.bbox), own, ai);
+            if verdict == super::front::Verdict::Keep {
+                kept.push(c);
+            } else {
+                trace.candidates.push(A11yCandidate {
+                    name: c.name,
+                    role: c.role,
+                    bbox: (c.bbox.x, c.bbox.y, c.bbox.width, c.bbox.height),
+                    selected: false,
+                    reject_reason: Some(verdict.reason().to_string()),
+                });
+            }
+        }
+        candidates = kept;
+        log::info!(
+            "[front] a11y {target_text:?}: {}; kept {} of {before} candidates",
+            aw.describe(ai),
+            candidates.len()
+        );
     }
 
     // "Wrong spot" memory: drop candidates centred inside any bbox the user has
@@ -2308,6 +2475,7 @@ pub fn find_element(
                             && cy < av.y + av.height as i32
                     })
                 });
+                let probe_hit = probe_hit.filter(|hit| probe_in_front(opts, hit, target_text));
                 if let Some(hit) = probe_hit {
                     trace.candidates.push(A11yCandidate {
                         name: hit.name.clone(),
@@ -2402,6 +2570,7 @@ pub fn find_element(
                 // with the target at all (rule 14).
                 let probe_hit = probe_by_name(probe_hit, &mut probe, target_text);
                 trace.bbox_probe = Some(probe);
+                let probe_hit = probe_hit.filter(|hit| probe_in_front(opts, hit, target_text));
                 if let Some(hit) = probe_hit {
                     for c in &candidates {
                         trace.candidates.push(A11yCandidate {

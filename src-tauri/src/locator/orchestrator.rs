@@ -98,6 +98,9 @@ pub struct LocateOptions {
     /// are the only thing a person can click; and roots are restricted to windows that
     /// overlap this rect, so the screen the user did NOT share contributes nothing.
     pub screen_scope: Option<Rect>,
+    /// The target app's windows at locate time (`front`), filled by `locate` when a window is
+    /// pinned. Decides which candidates a dialog in front rules out.
+    pub app_windows: Option<super::front::AppWindows>,
 }
 
 /// B5 "wrong spot" veto for the deterministic passes: a result whose centre sits
@@ -117,8 +120,61 @@ pub fn locate(
     opts: &LocateOptions,
     pre_ocr: Option<(&[u8], Rect)>,
 ) -> Result<(Option<LocateResult>, LocateTrace)> {
+    // The target app's windows, read once: every pass is judged against the same picture.
+    let filled;
+    let opts = match opts.target_hwnd {
+        Some(h) if opts.app_windows.is_none() && opts.screen_scope.is_none() => {
+            let mut o = opts.clone();
+            o.app_windows = a11y::app_windows(h);
+            filled = o;
+            &filled
+        }
+        _ => opts,
+    };
     let (hit, mut trace) = locate_passes(target_text, opts, pre_ocr)?;
     if let Some(h) = &hit {
+        // A dialog of the target app in front (`front`). A11y judged its own candidates by the
+        // window each came from; the other passes are judged here: an adapter reads the main
+        // window, a popup element of the capture-time list and anything read from pixels is
+        // whatever is on top at its point.
+        if let Some(aw) = opts.app_windows.as_ref().filter(|aw| aw.front().is_some()) {
+            let own = match trace.final_decision {
+                FinalDecision::HitAdapter => Some(super::front::Own::Main),
+                FinalDecision::HitSelection => {
+                    let in_popup = opts
+                        .context_elements
+                        .as_ref()
+                        .zip(opts.selected_element_id)
+                        .and_then(|(els, id)| els.iter().find(|e| e.id == id))
+                        .is_some_and(|e| e.in_popup);
+                    Some(if in_popup {
+                        super::front::Own::Unknown
+                    } else {
+                        super::front::Own::Main
+                    })
+                }
+                FinalDecision::HitOcr | FinalDecision::HitTemplate => Some(super::front::Own::Unknown),
+                _ => None,
+            };
+            if let Some(own) = own {
+                let ai = if opts.bbox_decisive { opts.ai_bbox } else { None };
+                let verdict = aw.judge(super::front::centre(&h.bbox), own, ai);
+                log::info!(
+                    "[front] {target_text:?}: {:?} at {:?} {}; {}",
+                    trace.final_decision,
+                    h.bbox,
+                    verdict.reason(),
+                    aw.describe(ai)
+                );
+                if verdict != super::front::Verdict::Keep {
+                    trace.final_decision = FinalDecision::RejectedUncorroborated {
+                        detail: format!("front window: {}", verdict.reason()),
+                    };
+                    trace.final_bbox = None;
+                    return Ok((None, trace));
+                }
+            }
+        }
         let text_hit = match trace.final_decision {
             FinalDecision::HitA11y => h.role == "Text",
             FinalDecision::HitOcr => !trace
@@ -1693,15 +1749,22 @@ mod tests {
     #[test]
     #[ignore = "reads a live window; run by name"]
     fn live_locate_in_a_window() {
-        let title = std::env::var("NAVISUAL_LIVE_TITLE").expect("NAVISUAL_LIVE_TITLE");
         let target = std::env::var("NAVISUAL_LIVE_TARGET").expect("NAVISUAL_LIVE_TARGET");
-        let hwnd = crate::capture::find_window_by_title(&title, "").expect("no window with that title");
+        // NAVISUAL_LIVE_HWND (decimal) names the window outright; a title can match another app's.
+        let hwnd = match std::env::var("NAVISUAL_LIVE_HWND").ok().and_then(|h| h.trim().parse::<usize>().ok()) {
+            Some(h) => h,
+            None => {
+                let title = std::env::var("NAVISUAL_LIVE_TITLE").expect("NAVISUAL_LIVE_TITLE or _HWND");
+                crate::capture::find_window_by_title(&title, "").expect("no window with that title")
+            }
+        };
         let ai_bbox = std::env::var("NAVISUAL_LIVE_BBOX").ok().map(|b| {
             let p: Vec<i32> = b.split(',').map(|s| s.trim().parse().unwrap()).collect();
             Rect { x: p[0], y: p[1], width: p[2] as u32, height: p[3] as u32 }
         });
         let opts = LocateOptions {
             role: std::env::var("NAVISUAL_LIVE_ROLE").ok().filter(|r| !r.is_empty()),
+            nearby_text: std::env::var("NAVISUAL_LIVE_NEARBY").ok().filter(|r| !r.is_empty()),
             ai_bbox,
             bbox_decisive: true,
             a11y_timeout_ms: 500,
@@ -1709,9 +1772,16 @@ mod tests {
             target_hwnd: Some(hwnd),
             ..Default::default()
         };
+        if let Some(aw) = a11y::app_windows(hwnd) {
+            println!("\n[live] {}", aw.describe(ai_bbox));
+            for w in &aw.stack {
+                println!("[live]   {:#x} {:?} caption={} owned={} enabled={}", w.hwnd, w.rect, w.caption, w.owned, w.enabled);
+            }
+        }
         let t = std::time::Instant::now();
         let (hit, trace) = locate(&target, &opts, None).expect("locate");
         println!("\n[live] '{target}' -> {:?} in {} ms", hit.map(|h| (h.bbox, h.role)), t.elapsed().as_millis());
+        println!("[live] final {:?}", trace.final_decision);
         println!("[live] {}", serde_json::to_string(&trace).unwrap_or_default());
     }
 

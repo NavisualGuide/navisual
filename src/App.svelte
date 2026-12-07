@@ -4938,6 +4938,12 @@ See the LICENSE file in the root of this repository for complete details.
           </div>
         {/if}
 
+        <!-- A located pointer under this panel (the target app's own windows are the locator's
+             business). The panel is never moved for the user; it asks to be dragged aside. -->
+        {#if locateResult && behindPanel && phase === "guiding"}
+          <p class="miss-note">{t("status.pointerBehindPanel")}</p>
+        {/if}
+
         <!-- D6: subtle miss note — only when a target was expected but genuinely not
              found. Suppressed when Flow-B candidate boxes are on screen (boxes ARE
              the pointer's answer; "unavailable" would contradict them). -->

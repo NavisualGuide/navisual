@@ -1033,6 +1033,7 @@ fn locate_for_step(
                 icon_authoring_scale,
                 context_elements: context_elements.clone(),
                 selected_element_id,
+                app_windows: None,
             };
             let text_owned = text.clone();
             match locator::orchestrator::locate(&text_owned, &opts, pre_ocr) {
@@ -1308,6 +1309,16 @@ fn execute_step(
             if behind {
                 let _ = app.emit("pointer_behind_panel", ());
             }
+        }
+    }
+    // A located pointer under the panel: the accessibility tree reads through it, a person does
+    // not (OrcaSlicer's long dialog put its Cancel under the panel, 2026-12). The pointer stays,
+    // the panel is never moved (rule 15), and the panel asks to be dragged aside. A dialog of the
+    // target app covering it is the locator's business (`locator::front`), not this.
+    if let Some(r) = located.as_ref() {
+        if locator::front::panel_covers(&r.bbox, &capture::get_panel_rects()) {
+            log::info!("[front] the pointer at {:?} is under the Navisual panel; asking to drag it aside", r.bbox);
+            let _ = app.emit("pointer_behind_panel", ());
         }
     }
 
@@ -8321,6 +8332,7 @@ async fn locate_a11y(
             context_elements: None,
             selected_element_id: None,
             screen_scope: None,
+            app_windows: None,
         };
         let (result, _trace) =
             tokio::task::spawn_blocking(move || locator::a11y::find_element(&text, &opts))
@@ -8366,6 +8378,7 @@ async fn locate_element(
             context_elements: None,
             selected_element_id: None,
             screen_scope: None,
+            app_windows: None,
         };
         let (result, _trace) =
             tokio::task::spawn_blocking(move || locator::orchestrator::locate(&text, &opts, None))

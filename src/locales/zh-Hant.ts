@@ -246,6 +246,7 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "status.planEmpty": "還沒有規劃出路線 —— 等 Navisual 對後面的步驟看得更清楚時，就會出現在這裡。",
   "status.copiedNote": "（已複製「{text}」，按 Ctrl+V 貼上）",
   "status.behindPanel": "\u25ce 這個位置好像被本面板擋住了 —— 把面板拖開就能看到標出的位置。",
+  "status.pointerBehindPanel": "◎ 指標被本面板擋住了 —— 把面板拖開就能看到。",
   "status.noPointer": "\u2298 無法給出指標 —— 請照上面的說明操作",
   "status.targetGone": "\u2298 它已經不在螢幕上了，可能已經關閉。如果你還能看到它，請照上面的說明操作。",
   "status.needsInput": "💬 AI 需要你的輸入 —— 請在下面寫下你的回答",

@@ -85,7 +85,7 @@ pub fn pinned_window_state(hwnd_raw: usize) -> super::PinnedWindow {
 }
 
 /// DWM-cloaked: WS_VISIBLE but not drawn -- on another virtual desktop, or a suspended UWP frame.
-fn is_cloaked(hwnd: HWND) -> bool {
+pub fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     let res = unsafe {
         DwmGetWindowAttribute(
@@ -1683,7 +1683,7 @@ pub fn blank_outside_rects(
 
 /// Returns the DWM extended frame bounds of `hwnd`, or GetWindowRect as a
 /// fallback for classic/non-DWM windows. None if both fail.
-fn frame_rect_of(hwnd: HWND) -> Option<Rect> {
+pub fn frame_rect_of(hwnd: HWND) -> Option<Rect> {
     unsafe {
         let mut rect = RECT::default();
         let res = DwmGetWindowAttribute(

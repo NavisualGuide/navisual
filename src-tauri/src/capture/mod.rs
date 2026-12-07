@@ -603,6 +603,8 @@ pub use win::pid_for_hwnd;
 pub use win::window_is_hung;
 #[cfg(windows)]
 pub use win::restore_window;
+#[cfg(windows)]
+pub use win::{frame_rect_of, is_cloaked};
 
 /// Item 1: enumerate all candidate windows for the target-picker dropdown.
 #[cfg(windows)]
