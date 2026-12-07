@@ -111,6 +111,20 @@ impl Drop for Reading {
 }
 
 impl ReadPage {
+    /// The JPEG of picture `n` as it was read (at most `images::SEND_SIDE` on the long side),
+    /// for keeping with the session.
+    pub fn picture_jpeg(&self, n: u32) -> Option<&[u8]> {
+        #[cfg(windows)]
+        {
+            self.pictures.read.iter().find(|p| p.n as u32 == n).map(|p| p.jpeg.as_slice())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = n;
+            None
+        }
+    }
+
     /// The pictures as the digest takes them: every one's text, the first `MAX_ATTACHED` as
     /// images too.
     pub(crate) fn picture_inputs(&self) -> Vec<digest::PictureIn<'_>> {

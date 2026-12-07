@@ -7716,6 +7716,51 @@ fn tutorial_stage_done(app: &AppHandle, code: &str) {
     let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "done", "code": code }));
 }
 
+/// Keep the tutorial's pictures its steps show with the session, beside its frames, so the
+/// card can show a step's own picture (plan 3.3) after a restart or a reopen, with no second
+/// download; they go when the session is pruned. Returns the numbers kept.
+fn keep_tutorial_pictures(router: &ai::router::AiRouter, page: &tutorial::ReadPage, wanted: &[u32]) -> Vec<u32> {
+    let Some(id) = router.session_manager.current_session.as_ref().map(|s| s.id.to_string()) else {
+        return Vec::new();
+    };
+    let kept: Vec<u32> = wanted
+        .iter()
+        .copied()
+        .filter(|&n| {
+            page.picture_jpeg(n).is_some_and(|jpeg| {
+                let name = tutorial::route::Followed::picture_file(n);
+                router.session_manager.save_frame_named(&id, &name, jpeg).is_some()
+            })
+        })
+        .collect();
+    if !wanted.is_empty() {
+        log::info!("[tutorial] kept {} of the {} pictures its steps show", kept.len(), wanted.len());
+    }
+    kept
+}
+
+/// The tutorial's own picture `n`, kept with the current session ([`keep_tutorial_pictures`]),
+/// as base64 JPEG for the panel's lightbox; None when it was not kept.
+#[tauri::command]
+async fn tutorial_picture(state: State<'_, AppState>, n: u32) -> Result<Option<String>, String> {
+    use base64::Engine as _;
+    let path = {
+        let router = state.ai_router.lock().await;
+        let Some(s) = router.session_manager.current_session.as_ref() else { return Ok(None) };
+        if !s.tutorial.as_ref().is_some_and(|f| f.pictures.contains(&n)) {
+            return Ok(None);
+        }
+        router.session_manager.frames_dir(&s.id.to_string()).join(tutorial::route::Followed::picture_file(n))
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(base64::engine::general_purpose::STANDARD.encode(bytes))),
+        Err(e) => {
+            log::warn!("[tutorial] picture {n} not readable: {e}");
+            Ok(None)
+        }
+    }
+}
+
 /// The page read alongside the capture, made into what goes in front of this request
 /// (`tutorial::first_turn_block`), with the panel told how it ended. Turn 1 and a typed reply
 /// mid-task (plan 3.4) both come here. A page that was read and meant to be followed -- digested,
@@ -7749,6 +7794,10 @@ async fn tutorial_for_turn(
                     "The user sent this page in the middle of the task, so some of it may already be \
 done: work out from the screen and the conversation where they are.\n\n",
                 );
+            }
+            let mut followed = followed;
+            if let Some(f) = followed.as_mut() {
+                f.pictures = keep_tutorial_pictures(router, &page, &f.step_pictures());
             }
             let Some(session) = router.session_manager.current_session.as_mut() else { return (block, None) };
             let old = std::mem::replace(&mut session.tutorial, followed);
@@ -9925,6 +9974,7 @@ pub fn run() {
             tutorial_entry,
             drop_tutorial,
             choose_tutorial_part,
+            tutorial_picture,
             next_step,
             retry_locate,
             send_correction,

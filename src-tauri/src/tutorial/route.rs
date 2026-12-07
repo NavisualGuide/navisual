@@ -107,6 +107,10 @@ pub struct CardStep {
     pub section: Option<u32>,
     pub action: String,
     pub risk: Vec<Risk>,
+    /// The tutorial's own picture of this step, when it was kept with the session
+    /// (`tutorial_picture` reads it), and where in it the control is.
+    pub image: Option<u32>,
+    pub where_in_image: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,6 +126,10 @@ pub struct Followed {
     /// from the screen. Later turns carry only that part.
     #[serde(default)]
     pub chosen: Option<u32>,
+    /// The tutorial's pictures kept with the session (`tutorial-<n>.jpg` beside its frames), by
+    /// their number in the page: the ones a step shows (plan 3.3).
+    #[serde(default)]
+    pub pictures: Vec<u32>,
 }
 
 fn yes() -> bool {
@@ -130,7 +138,7 @@ fn yes() -> bool {
 
 impl Followed {
     pub fn new(url: &str, digest: Digest, each_turn: bool) -> Self {
-        Self { url: super::for_log(url), digest, each_turn, chosen: None }
+        Self { url: super::for_log(url), digest, each_turn, chosen: None, pictures: Vec::new() }
     }
 
     pub fn card(&self) -> Card {
@@ -151,7 +159,14 @@ impl Followed {
             steps: d
                 .steps
                 .iter()
-                .map(|s| CardStep { n: s.n, section: s.section, action: s.action.clone(), risk: s.risk.clone() })
+                .map(|s| CardStep {
+                    n: s.n,
+                    section: s.section,
+                    action: s.action.clone(),
+                    risk: s.risk.clone(),
+                    image: s.image.filter(|n| self.pictures.contains(n)),
+                    where_in_image: s.where_in_image.clone(),
+                })
                 .collect(),
             sections: d.sections.iter().map(|s| CardSection { n: s.n, title: s.title.clone() }).collect(),
             chosen: self.chosen,
@@ -160,6 +175,19 @@ impl Followed {
             // Unreadable: the system is still known to be Windows.
             this_os: if this_os().is_empty() { "Windows".into() } else { this_os().to_string() },
         }
+    }
+
+    /// The pictures the steps show, by number, each once: the ones worth keeping.
+    pub fn step_pictures(&self) -> Vec<u32> {
+        let mut n: Vec<u32> = self.digest.steps.iter().filter_map(|s| s.image).collect();
+        n.sort_unstable();
+        n.dedup();
+        n
+    }
+
+    /// The file a kept picture is stored under, beside the session's frames.
+    pub fn picture_file(n: u32) -> String {
+        format!("tutorial-{n}.jpg")
     }
 
     /// Follow one of the alternative parts (`Some(n)`, one the digest has), or let the model pick
@@ -288,6 +316,26 @@ mod tests {
         let mut v = serde_json::to_value(&f).unwrap();
         v.as_object_mut().unwrap().remove("chosen");
         assert_eq!(serde_json::from_value::<Followed>(v).unwrap().chosen, None);
+    }
+
+    #[test]
+    fn the_card_offers_a_steps_picture_only_when_it_was_kept() {
+        let mut f = followed(3, true);
+        f.digest.steps[0].image = Some(4);
+        f.digest.steps[0].where_in_image = "top right".into();
+        f.digest.steps[1].image = Some(2);
+        f.digest.steps[2].image = Some(4);
+        assert_eq!(f.step_pictures(), [2, 4], "each picture once, in order");
+        assert_eq!(Followed::picture_file(4), "tutorial-4.jpg");
+        assert!(crate::ai::session::safe_frame_name(&Followed::picture_file(4)));
+        f.pictures = vec![4];
+        let c = f.card();
+        assert_eq!((c.steps[0].image, c.steps[0].where_in_image.as_str()), (Some(4), "top right"));
+        assert_eq!(c.steps[1].image, None, "picture 2 was not kept");
+        // A session saved before pictures were kept loads with none.
+        let mut v = serde_json::to_value(&f).unwrap();
+        v.as_object_mut().unwrap().remove("pictures");
+        assert!(serde_json::from_value::<Followed>(v).unwrap().pictures.is_empty());
     }
 
     #[test]

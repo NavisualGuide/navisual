@@ -89,7 +89,8 @@ See the LICENSE file in the root of this repository for complete details.
     url: string;
     host: string;
     platform: string;
-    steps: { n: number; section: number | null; action: string; risk: TutorialRisk[] }[];
+    /** `image`: the tutorial's own picture of the step, when kept (`tutorial_picture`). */
+    steps: { n: number; section: number | null; action: string; risk: TutorialRisk[]; image: number | null; where_in_image: string }[];
     sections: { n: number; title: string }[];
     /** The part the user chose to follow; null while the model picks from the screen. */
     chosen: number | null;
@@ -1670,20 +1671,27 @@ See the LICENSE file in the root of this repository for complete details.
   let lightboxHoldsWindow = false;
   let lightboxHoldTimer: ReturnType<typeof setTimeout> | null = null;
   let lightboxSrc = $state<string | null>(null);
+  // What the lightbox shows, when it is not a screenshot (a tutorial's picture).
+  let lightboxAlt = $state<string | null>(null);
   let lightboxLoading = $state(false);
   let _lightboxPrevSize: { w: number; h: number } | null = null;
   let _lightboxPrevPos: { x: number; y: number } | null = null;
 
   // `stored` is set on a row that has a picture on disk; without it this is the live
   // session's own screenshot. Both come back as base64 JPEG and render the same way.
-  async function openLightbox(entry?: HistoryEntry) {
+  async function openLightbox(entry?: HistoryEntry, tutorialPicture?: number) {
     lightboxLoading = true;
     lightboxSrc = null;
+    lightboxAlt = null;
     try {
-      // Three sources, in the order they can be answered: a picture that came out of a file
-      // is already here, one in the store is a read away, and otherwise this is the live
-      // session's own screenshot.
-      if (entry?.inlineFrame) {
+      // A tutorial's own picture of a step, kept with the session (plan 3.3). Otherwise a
+      // screenshot, from three sources in the order they can be answered: a picture that came
+      // out of a file is already here, one in the store is a read away, and otherwise this is
+      // the live session's own screenshot.
+      if (tutorialPicture != null) {
+        lightboxSrc = await invoke<string | null>("tutorial_picture", { n: tutorialPicture });
+        lightboxAlt = t("tut.pictureAlt");
+      } else if (entry?.inlineFrame) {
         lightboxSrc = entry.inlineFrame;
       } else if (entry?.storedFrame) {
         lightboxSrc = await invoke<string | null>("session_frame", {
@@ -4793,6 +4801,14 @@ See the LICENSE file in the root of this repository for complete details.
                       {#if s.risk.length > 0}
                         <span class="tut-risk">⚠ {s.risk.map((r) => t(TUTORIAL_RISKS[r])).join(t("tut.riskJoin"))}</span>
                       {/if}
+                      {#if s.image != null}
+                        {@const pic = s.image}
+                        <button
+                          class="tut-pic"
+                          onclick={() => openLightbox(undefined, pic)}
+                          title={s.where_in_image ? t("tut.pictureWhere", { where: s.where_in_image }) : t("tut.pictureAlt")}
+                        >🖼 {t("tut.picture")}</button>
+                      {/if}
                     </span>
                   </li>
                 {/each}
@@ -5732,7 +5748,7 @@ See the LICENSE file in the root of this repository for complete details.
         <img
           class="lightbox-img"
           src="data:image/jpeg;base64,{lightboxSrc}"
-          alt={t("panel.fullShotAlt")}
+          alt={lightboxAlt ?? t("panel.fullShotAlt")}
         />
         <span class="lightbox-hint">{t("lightbox.close")}</span>
       {/if}
@@ -7883,6 +7899,21 @@ See the LICENSE file in the root of this repository for complete details.
   .tut-risky,
   .tut-risk {
     color: var(--warning);
+  }
+  .tut-pic {
+    display: inline-block;
+    margin-left: 6px;
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 0 6px;
+    cursor: pointer;
+  }
+  .tut-pic:hover {
+    color: var(--text-primary);
+    border-color: var(--text-secondary);
   }
   .tut-part {
     display: flex;
