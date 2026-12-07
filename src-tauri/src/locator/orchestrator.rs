@@ -147,8 +147,78 @@ pub fn locate(
             trace.final_bbox = None;
             return Ok((None, trace));
         }
+        let toggle = matches!(opts.role.as_deref(), Some("checkbox" | "radio"));
+        // A toggle found by name, away from the model's box: in a dialog that names each toggle
+        // after the text before it, the name search lands on the neighbouring toggle (the second
+        // radio for "Create Based on Current Filament"). Toggles sit in tight rows, so a hit
+        // wholly outside the box is the wrong one far more often than the model's box is off by
+        // a whole row. Only small controls: a big element found by name is not a neighbour.
+        if toggle
+            && matches!(trace.final_decision, FinalDecision::HitA11y)
+            && h.role != "Text"
+            && h.bbox.width <= 40
+            && h.bbox.height <= 40
+            && ai.is_some_and(|a| wholly_apart(&h.bbox, &a))
+        {
+            log::info!(
+                "[locate] {target_text:?}: {} {:?} lies outside the model's box {:?} for a {:?}; a neighbouring toggle -- left to the hint",
+                h.role,
+                h.bbox,
+                ai,
+                opts.role
+            );
+            trace.final_decision = FinalDecision::RejectedUncorroborated {
+                detail: format!(
+                    "neighbouring toggle: {} outside the model's box for a {}",
+                    h.role,
+                    opts.role.as_deref().unwrap_or("toggle")
+                ),
+            };
+            trace.final_bbox = None;
+            return Ok((None, trace));
+        }
+        // The text of a checkbox or radio is often its own element, the box another (OrcaSlicer's
+        // web dialogs; the accessibility tree names the box after something else entirely), so
+        // the pointer framed the words and a click there did nothing. Frame the box as well: the
+        // box sits to the left of its text in nearly every UI, and where it does not the frame
+        // only takes in a little empty space.
+        if toggle && text_hit {
+            let wide = include_toggle_box(h.bbox, ai);
+            if wide != h.bbox {
+                log::info!("[locate] {target_text:?}: toggle text {:?} widened to {:?} to take in its box", h.bbox, wide);
+                let mut h = h.clone();
+                h.bbox = wide;
+                trace.final_bbox = Some(wide);
+                return Ok((Some(h), trace));
+            }
+        }
     }
     Ok((hit, trace))
+}
+
+/// No pixel in common.
+fn wholly_apart(a: &Rect, b: &Rect) -> bool {
+    a.x + a.width as i32 <= b.x
+        || b.x + b.width as i32 <= a.x
+        || a.y + a.height as i32 <= b.y
+        || b.y + b.height as i32 <= a.y
+}
+
+/// The text of a checkbox or radio, widened leftward to take in the box: by about a box's width
+/// (1.6x the text height, the box being roughly as tall as the text), and further when the
+/// model's own box on the same row starts further left. Never moves the right edge.
+fn include_toggle_box(text: Rect, ai: Option<Rect>) -> Rect {
+    let reach = (text.height as f32 * 1.6).round() as i32;
+    let mut left = text.x - reach;
+    if let Some(a) = ai {
+        let same_row = a.y < text.y + text.height as i32 && text.y < a.y + a.height as i32;
+        if same_row && a.x < left && text.x - a.x <= reach * 3 {
+            left = a.x;
+        }
+    }
+    let right = text.x + text.width as i32;
+    // A box is often a couple of pixels taller than the text beside it.
+    Rect { x: left, y: text.y - 2, width: (right - left) as u32, height: text.height + 4 }
 }
 
 /// Whether a text match is the LABEL of the thing the model asked for rather than the thing: its
@@ -243,9 +313,25 @@ fn locate_passes(
         // B5: a re-locate must not re-accept a spot the user already rejected —
         // selection is deterministic, so without this veto a retry would resolve
         // the same element again. Falls through to the four-pass pipeline.
+        let trusted_box = if opts.bbox_decisive { opts.ai_bbox } else { None };
         let sel_hit = match sel_hit {
             Some(r) if rejected_by_avoid(&r.bbox, &opts.avoid_bboxes) => {
                 sel_trace.detail = format!("{} — vetoed: user rejected this spot", sel_trace.detail);
+                None
+            }
+            // The model's id and its own box disagree outright. OrcaSlicer's Create Filament
+            // dialog names each checkbox and radio after the text BEFORE it (the checkbox under
+            // Vendor is "Vendor", the first radio "Filament Preset", the second "Create Based on
+            // Current Filament"), so a name-checked id put the pointer on the checkbox for "type
+            // into Vendor" and on the wrong radio for the radios: 54 such pointers in the logs,
+            // and the L1 follower toggled the two radios for twenty turns. The box is the
+            // independent witness; the passes below get the step instead.
+            Some(r) if trusted_box.is_some_and(|ai| wholly_apart(&r.bbox, &ai)) => {
+                sel_trace.detail = format!(
+                    "{} — vetoed: element {:?} lies wholly outside the model's box {:?}",
+                    sel_trace.detail, r.bbox, trusted_box
+                );
+                log::info!("[locate] selection {target_text:?}: {}", sel_trace.detail);
                 None
             }
             other => other,
@@ -1411,6 +1497,34 @@ fn uia_snap_plausible(er: &Rect, ocr: &Rect, crop: &Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OrcaSlicer's Create Filament dialog, founder's test 2026-12-07: the checkbox named
+    /// "Vendor" against the model's box on the Vendor input, and the radio named "Filament
+    /// Preset" against its box on the preset dropdown. Both wholly apart.
+    #[test]
+    fn a_pick_away_from_the_models_box_is_apart() {
+        assert!(wholly_apart(&r(648, 497, 19, 19), &r(647, 463, 202, 30)));
+        assert!(wholly_apart(&r(663, 663, 19, 19), &r(655, 697, 310, 34)));
+        // A sloppy box that still touches the right element is not apart (Calc's Data menu).
+        assert!(!wholly_apart(&r(368, 91, 41, 21), &r(339, 96, 37, 20)));
+    }
+
+    #[test]
+    fn a_toggles_text_is_widened_to_take_in_its_box() {
+        // Label "Can't find vendor I want" at (671,498) 150x17; its box is at 648..667.
+        let w = include_toggle_box(r(671, 498, 150, 17), None);
+        assert!(w.x <= 648, "{w:?}");
+        assert_eq!(w.x + w.width as i32, 671 + 150);
+        assert!(w.y <= 497 && w.y + w.height as i32 >= 516, "{w:?}");
+        // The model's box on the same row reaching further left is followed.
+        let w = include_toggle_box(r(671, 498, 150, 17), Some(r(630, 495, 32, 22)));
+        assert_eq!(w.x, 630);
+        // ...but not a box on another row, nor one far off to the left.
+        let w = include_toggle_box(r(671, 498, 150, 17), Some(r(600, 440, 32, 22)));
+        assert_eq!(w.x, 671 - 27);
+        let w = include_toggle_box(r(671, 498, 150, 17), Some(r(400, 495, 32, 22)));
+        assert_eq!(w.x, 671 - 27);
+    }
 
     /// The 2026-10-25 trace: #44 "全部更改" picked from the list, nothing at its point, no
     /// element of that name among the 96 the live search enumerated, the probe empty.

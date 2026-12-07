@@ -1203,6 +1203,12 @@ See the LICENSE file in the root of this repository for complete details.
   $effect(() => {
     i18n.apply(settingsForm.ui_language, navigator.language || "en-US");
   });
+  // The caption's clipboard sentence is appended by the backend, which has no dictionary:
+  // hand it the template in the current language, again on every change. `t` reads
+  // i18n.locale, which is what makes this re-run.
+  $effect(() => {
+    invoke("set_clipboard_note", { template: t("status.copiedNote") }).catch(() => {});
+  });
   let settingsSaving = $state(false);
   let settingsError = $state<string | null>(null);
   let settingsSaved = $state(false);
@@ -1590,7 +1596,15 @@ See the LICENSE file in the root of this repository for complete details.
   }
 
   // Screenshot thumbnail lightbox.
+  // Must equal FULL_SHOTS_KEPT in lib.rs; only the "no longer kept" message reads it.
+  const FULL_SHOTS_KEPT = 40;
   let lightboxOpen = $state(false);
+  // True from the lightbox's own resize until shortly after it puts the panel back. Those
+  // moves are not the user's: while docked, the resize was read as a divider drag (the
+  // partner app was squeezed) and the move as leaving the dock, which undocked the panel for
+  // good (founder's test, 2026-12-07). Plain, not $state: only the event handlers read it.
+  let lightboxHoldsWindow = false;
+  let lightboxHoldTimer: ReturnType<typeof setTimeout> | null = null;
   let lightboxSrc = $state<string | null>(null);
   let lightboxLoading = $state(false);
   let _lightboxPrevSize: { w: number; h: number } | null = null;
@@ -1613,6 +1627,12 @@ See the LICENSE file in the root of this repository for complete details.
         });
       } else {
         lightboxSrc = await invoke<string | null>("get_chat_full_screenshot", { requestId: entry?.requestId ?? null });
+        // A row whose picture has been dropped from memory gets nothing back, and is told
+        // so: the backend used to answer with the newest screenshot instead, which showed
+        // the wrong screen with full confidence (founder's test, 2026-12-07, 28 requests).
+        if (!lightboxSrc && entry?.requestId) {
+          await addToHistory("system", t("msg.shotNotKept", { n: FULL_SHOTS_KEPT }));
+        }
       }
     } catch (_) {}
     lightboxLoading = false;
@@ -1621,6 +1641,8 @@ See the LICENSE file in the root of this repository for complete details.
     // Expand the panel window to comfortably display the screenshot,
     // then restore it when the lightbox closes.
     const win = getCurrentWindow();
+    if (lightboxHoldTimer) { clearTimeout(lightboxHoldTimer); lightboxHoldTimer = null; }
+    lightboxHoldsWindow = true;
     try {
       const outer = await win.outerSize();      // physical pixels
       const pos   = await win.outerPosition();
@@ -1661,6 +1683,14 @@ See the LICENSE file in the root of this repository for complete details.
     } catch (_) {}
     _lightboxPrevSize = null;
     _lightboxPrevPos  = null;
+    // Resize and move events arrive after the awaits above return; let them pass first.
+    if (lightboxHoldTimer) clearTimeout(lightboxHoldTimer);
+    lightboxHoldTimer = setTimeout(() => {
+      lightboxHoldsWindow = false;
+      lightboxHoldTimer = null;
+      // Put the partner back against the restored edge, in case anything moved it meanwhile.
+      if (dockSide) scheduleDockSync();
+    }, 600);
   }
 
   // Attach a new thumbnail to a history entry, fading out all previous thumbnails.
@@ -3140,8 +3170,18 @@ See the LICENSE file in the root of this repository for complete details.
     // prior request here). Server kinds are constraint-pinned — migration
     // 20260716000000_feedback_task_complete.sql must be applied first; the local
     // training mirror banks the row regardless.
-    if (res.ok && res.steps.length === 0 && !res.needs_input && steps.length > 0 && lastRequestId) {
+    const looksDone = res.ok && res.steps.length === 0 && !res.needs_input && steps.length > 0;
+    if (looksDone && lastRequestId) {
       logFeedback("task_complete", "");
+    }
+    // The same reply said nothing to the user: no step means no caption, no panel line and no
+    // speech, so the session simply went quiet at the end (founder's test, 2026-12-07, where
+    // the last two turns were exactly this). Some models write a closing no-target step and
+    // some return none; say it either way, here, rather than ask every model to.
+    if (looksDone && !res.instruction) {
+      const done = t("msg.taskLooksDone");
+      addToHistory("ai", done);
+      if (!isMuted) invoke("speak", { text: done, lang: settingsForm.voice_language, requestHint: lastRequestHint, fallbackLocale: navigator.language }).catch(() => {});
     }
     steps = res.steps;
     stepIndex = idx;
@@ -3991,12 +4031,12 @@ See the LICENSE file in the root of this repository for complete details.
     // synchronously before those setSize() calls, so this always sees the
     // correct mode for the resize it's reacting to).
     getCurrentWindow().onMoved(() => {
-      if (iconMode) return;
+      if (iconMode || lightboxHoldsWindow) return;
       verifyDockSoon();
     }).catch(() => {});
 
     getCurrentWindow().onResized(async ({ payload }) => {
-      if (iconMode) return;
+      if (iconMode || lightboxHoldsWindow) return;
       try {
         const scale = await getCurrentWindow().scaleFactor();
         const logical = payload.toLogical(scale);
@@ -4624,9 +4664,6 @@ See the LICENSE file in the root of this repository for complete details.
           {:else}
             <span class="step-counter">{t("st.stepCounter", { n: stepIndex + 1, total: steps.length })}</span>
           {/if}
-          {#if steps[stepIndex]?.clipboard}
-            <span class="badge badge-clip" title={t("status.copiedTitle")}>{t("status.copied")}</span>
-          {/if}
           <!-- Promoted out of the ··· quick-menu (2026-08-20): a real test user never
                found "Clear" hidden behind ···, and the pointer/caption covering the
                screen was exactly what she wanted to dismiss. Always visible here
@@ -4652,6 +4689,11 @@ See the LICENSE file in the root of this repository for complete details.
           </div>
         {/if}
         <p class="latest-text">{currentInstruction}</p>
+        <!-- Was a small "copied" badge in the header, which the founder's own test did not
+             notice (2026-12-06). The caption carries the same sentence (`set_clipboard_note`). -->
+        {#if !isThinking && steps[stepIndex]?.clipboard?.trim()}
+          <p class="clip-note">{t("status.copiedNote", { text: steps[stepIndex].clipboard ?? "" })}</p>
+        {/if}
 
         <!-- A key this step names that another program holds: said here, while the step is on
              screen, because the history line sat under this card (live check, 2026-10-13). -->
@@ -7648,6 +7690,14 @@ See the LICENSE file in the root of this repository for complete details.
     overflow-y: auto;
   }
 
+  .clip-note {
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--info);
+    margin: 6px 0 0;
+    overflow-wrap: anywhere;
+  }
+
   .miss-note {
     font-size: 11px;
     color: var(--text-muted, #6b7280);
@@ -8040,16 +8090,6 @@ See the LICENSE file in the root of this repository for complete details.
   /* ── Task input ──────────────────────────────────── */
 
   /* ── Badge variants ──────────────────────────────── */
-  .badge-clip {
-    background: rgba(14, 165, 233, 0.14);
-    color: var(--info);
-    border: none;
-    font-size: 10.5px;
-    padding: 2px 8px;
-    border-radius: var(--r-pill);
-    font-weight: 500;
-    flex-shrink: 0;
-  }
 
   .task-section {
     padding: 8px 12px 6px;

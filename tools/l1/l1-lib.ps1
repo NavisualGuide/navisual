@@ -842,7 +842,18 @@ function Get-StepActions($step) {
     # the label the pointer sits on. OrcaSlicer's checkboxes do not toggle from their label, and the
     # follower clicked "Can't find vendor I want" ten times running while the model asked for the box
     # (2026-12-06). The box sits just left of the label's first letter; a radio button's circle too.
-    if ($a.click -and $step.located -and $step.located.bbox -and [double]$step.located.bbox.height -lt 40 -and
+    # Since 2026-12-07 the app frames a toggle's text TOGETHER with its box (the box at the frame's
+    # left end), so a checkbox or radio step is clicked in the frame's leftmost square, where a
+    # person sees the box. The rule below it was for a frame on the text alone, and clicked 11 px
+    # left of the frame: on the widened frame that is empty space (seen live, founder, 2026-12-07).
+    $toggleRole = [string]$step.target_role -in 'Checkbox', 'Radio'
+    if ($a.click -and $toggleRole -and $step.located -and $step.located.bbox -and
+        [double]$step.located.bbox.height -lt 40 -and [double]$step.located.bbox.width -gt [double]$step.located.bbox.height * 1.5) {
+        $b = $step.located.bbox
+        $a.click = @([int]([double]$b.x + [double]$b.height / 2), [int]([double]$b.y + [double]$b.height / 2))
+        $a.boxLeft = $true
+    }
+    elseif ($a.click -and -not $toggleRole -and $step.located -and $step.located.bbox -and [double]$step.located.bbox.height -lt 40 -and
         $ins -match '(?i)\b(?:check ?box|box|circle|radio(?: button)?)\b[^.]{0,30}?\bleft of\b|\bleft of\b[^.]{0,30}?\b(?:check ?box|box|circle|radio(?: button)?)\b|\u5DE6(?:\u4FA7|\u8FB9)[^\u3002]{0,8}?(?:\u65B9\u6846|\u590D\u9009\u6846|\u52FE\u9009\u6846|\u5C0F\u6846|\u5706\u5708|\u5706\u5F62|\u5355\u9009)') {
         $a.click = @([int]([double]$step.located.bbox.x - 11), $a.click[1])
         $a.boxLeft = $true

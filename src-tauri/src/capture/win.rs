@@ -31,7 +31,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
     IsZoomed,
     SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GA_ROOTOWNER,
     GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -344,6 +344,12 @@ fn exe_path_of_pid(pid: u32) -> String {
 
 /// PID owning `hwnd_raw`, or `None` if the window is gone. Used to scope the click hook to
 /// the app being guided (clicks elsewhere are dropped in the hook, never stored).
+/// Whether Windows marks the window "Not Responding" (its message queue has not been serviced
+/// for about five seconds): a busy app, often one that is loading.
+pub fn window_is_hung(hwnd_raw: usize) -> bool {
+    hwnd_raw != 0 && unsafe { IsHungAppWindow(HWND(hwnd_raw as *mut core::ffi::c_void)).as_bool() }
+}
+
 pub fn pid_for_hwnd(hwnd_raw: usize) -> Option<u32> {
     if hwnd_raw == 0 {
         return None;
@@ -2200,6 +2206,30 @@ fn keep_rects_inner(
         return (fallback, Vec::new());
     }
 
+    /// The window Windows puts in place of a hung one: class `Ghost`, owned by the desktop
+    /// window manager's process, titled "<title> (Not Responding)", showing the app's last frame.
+    /// It is the target's own picture, so it counts as the target -- counting it as another app
+    /// greyed the whole capture and told the user OrcaSlicer was "hidden behind another window"
+    /// while it was merely busy loading (founder's test, 2026-12-07). A Windows mechanism, not an
+    /// app identity (rule 16): checked only while the target itself is hung, and only over it.
+    unsafe fn is_ghost_of_hung_target(hwnd: HWND, target: HWND) -> bool {
+        if !IsHungAppWindow(target).as_bool() {
+            return false;
+        }
+        let mut buf = [0u16; 16];
+        let n = GetClassNameW(hwnd, &mut buf);
+        if String::from_utf16_lossy(&buf[..n.max(0) as usize]) != "Ghost" {
+            return false;
+        }
+        match (frame_rect_of(hwnd), frame_rect_of(target)) {
+            (Some(g), Some(t)) => {
+                let hit = rect_intersect(&g, &t);
+                hit.width as i64 * hit.height as i64 * 2 >= t.width as i64 * t.height as i64
+            }
+            _ => false,
+        }
+    }
+
     struct State {
         bbox: Rect,
         our_pid: u32,
@@ -2334,7 +2364,9 @@ fn keep_rects_inner(
         // question, so the diagnostic can show what was EXCLUDED as well as what
         // covered the target. A filter that hides its own reasoning is the same
         // shape as the bug this whole path exists to explain.
-        let same_app = hwnd == state.target || state.app.matches(hwnd, pid);
+        let same_app = hwnd == state.target
+            || state.app.matches(hwnd, pid)
+            || is_ghost_of_hung_target(hwnd, state.target);
         if !same_app && state.occluders.len() < 8 {
             if let Some(r_probe) = frame_rect_of(hwnd) {
                 let hit = rect_intersect(&r_probe, &state.bbox);

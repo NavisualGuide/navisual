@@ -195,6 +195,15 @@ pub fn sanitize_steps(steps: &mut [GuidanceStep]) {
         // (and would be read aloud). Recover the inner instruction (and any target
         // fields the outer step left empty) before the normal cleaning below.
         recover_fenced_json_instruction(step);
+        // A clipboard value that is a key combination is never written (pasting "Ctrl+A" does
+        // nothing), so it must not reach the panel either, which now says what was copied.
+        if step
+            .clipboard
+            .as_deref()
+            .is_some_and(|c| c.trim().is_empty() || crate::looks_like_shortcut(c))
+        {
+            step.clipboard = None;
+        }
         let (cleaned, ids) = sanitize_instruction_text(&step.instruction);
         if cleaned != step.instruction {
             log::info!("[sanitize] instruction cleaned (leaked ids: {ids:?})");

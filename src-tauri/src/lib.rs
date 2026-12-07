@@ -831,9 +831,41 @@ struct LastOverlay {
     target_hwnd: Option<usize>,
 }
 
+/// The caption's clipboard sentence, with a `{text}` slot, in the interface language. The
+/// dictionary lives in the frontend, so the panel hands it over (`set_clipboard_note`) at start
+/// and on every language change; empty until then, and an empty template adds nothing.
+static CLIPBOARD_NOTE: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+
+#[tauri::command]
+fn set_clipboard_note(template: String) {
+    *CLIPBOARD_NOTE.lock() = template;
+}
+
+/// Longest clipboard value quoted in full in the caption; a longer one is cut with an ellipsis
+/// (a URL or a paragraph would otherwise crowd out the instruction under the 3-line clamp).
+const CLIP_NOTE_MAX_CHARS: usize = 32;
+
+fn clipboard_caption_note(clip: &str) -> Option<String> {
+    clipboard_note_from(&CLIPBOARD_NOTE.lock(), clip)
+}
+
+fn clipboard_note_from(template: &str, clip: &str) -> Option<String> {
+    if template.trim().is_empty() || !template.contains("{text}") {
+        return None;
+    }
+    let one_line = clip.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = if one_line.chars().count() > CLIP_NOTE_MAX_CHARS {
+        let cut: String = one_line.chars().take(CLIP_NOTE_MAX_CHARS - 1).collect();
+        format!("{}\u{2026}", cut.trim_end())
+    } else {
+        one_line
+    };
+    Some(template.replace("{text}", &shown))
+}
+
 /// Return true when `text` looks like a keyboard shortcut (e.g. "Ctrl+A",
 /// "Alt+Tab", "Win+D"). These are button combos — pasting them does nothing.
-fn looks_like_shortcut(text: &str) -> bool {
+pub(crate) fn looks_like_shortcut(text: &str) -> bool {
     let t = text.trim();
     // Any token sequence joined by '+' where at least one token is a known
     // modifier key is almost certainly a keyboard shortcut.
@@ -847,6 +879,30 @@ fn looks_like_shortcut(text: &str) -> bool {
     parts
         .iter()
         .any(|p| modifier_keys.contains(&p.to_ascii_lowercase().as_str()))
+}
+
+/// Whether a step that names no target may still get the hint ring at the model's box. An
+/// icon with no text gets no `target_text` from some models (gpt-6-luna on OrcaSlicer's
+/// Filament icons, 2026-12-06: eight steps, a box on every one, nothing drawn; one run asked
+/// for the same click three times). The ring is drawn only for a control (`target_role` names
+/// one) at a box of control size: a wait or scroll step says `other` and gives no box or an
+/// empty one, and a box a quarter of the window wide marks a region, not a thing to click.
+fn nameless_hint_allowed(
+    role: Option<&ai::types::TargetRole>,
+    ai: capture::Rect,
+    capture_rect: Option<capture::Rect>,
+) -> bool {
+    use ai::types::TargetRole;
+    if matches!(role, None | Some(TargetRole::Other | TargetRole::Heading)) {
+        return false;
+    }
+    if ai.width < 4 || ai.height < 4 {
+        return false;
+    }
+    match capture_rect {
+        Some(c) => ai.width <= c.width / 4 && ai.height <= c.height / 4,
+        None => false,
+    }
 }
 
 /// Slightly enlarge the AI bbox so the hint pointer reads as a thin collar
@@ -1211,14 +1267,25 @@ fn execute_step(
         .as_ref()
         .is_some_and(|t| matches!(t.final_decision, locator::trace::FinalDecision::Gone));
     let mut hint_shown = false;
+    let named = step
+        .target_text
+        .as_ref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let nameless_control = !named
+        && ai_bbox.is_some_and(|ai| {
+            nameless_hint_allowed(step.target_role.as_ref(), ai, capture_rect)
+        });
+    if nameless_control {
+        log::info!(
+            "[hint] no target_text; hint ring from the model's box for a {:?}",
+            step.target_role
+        );
+    }
     if !candidate_mode
         && !target_gone
         && located.is_none()
         && bbox_decisive
-        && step
-            .target_text
-            .as_ref()
-            .is_some_and(|t| !t.trim().is_empty())
+        && (named || nameless_control)
     {
         if let Some(ai) = ai_bbox {
             if let Some(hint) = inflate_hint_bbox(ai, capture_rect) {
@@ -1244,7 +1311,18 @@ fn execute_step(
         }
     }
 
-    let text_for_overlay = Some(step.instruction.clone());
+    // The caption says what is on the clipboard: the panel's small "copied" badge went unseen
+    // in the founder's own test (2026-12-06), and a user who misses it types the value by hand
+    // or never pastes. Appended, not left to the model, so it is there on every step that
+    // carries one.
+    let clip_for_step = step
+        .clipboard
+        .as_deref()
+        .filter(|c| !c.trim().is_empty() && !looks_like_shortcut(c));
+    let text_for_overlay = Some(match clip_for_step.and_then(clipboard_caption_note) {
+        Some(note) => format!("{} {note}", step.instruction.trim_end()),
+        None => step.instruction.clone(),
+    });
 
     // Is the target area visible right now? Drives the initial draw; the window tracker
     // (started below) then keeps it in sync — auto-hiding the pointer if the target gets
@@ -1308,9 +1386,9 @@ fn execute_step(
     // it's in the clipboard before the user acts on the instruction.
     // Guard: skip values that look like keyboard shortcuts (e.g. "Ctrl+A",
     // "Alt+Tab") — pressing a shortcut cannot be assisted by clipboard paste.
-    if let Some(ref clip_text) = step.clipboard {
+    if let Some(clip_text) = step.clipboard.as_deref().filter(|c| !c.trim().is_empty()) {
         if !looks_like_shortcut(clip_text) {
-            match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(clip_text.clone())) {
+            match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(clip_text.to_string())) {
                 Ok(()) => log::info!("clipboard: wrote {} chars", clip_text.len()),
                 Err(e) => log::warn!("clipboard write failed: {e}"),
             }
@@ -2416,6 +2494,64 @@ mod prompt_assembly_tests {
     }
 
     #[test]
+    fn timing_states_the_gap_and_the_last_click() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now() + Duration::from_secs(1000);
+        let prev = now - Duration::from_secs(6);
+        // First turn of a task: nothing to measure from.
+        assert_eq!(timing_text(now, None, None), None);
+        // Clicked before the previous screenshot: the user has been waiting since.
+        let s = timing_text(now, Some(prev), Some(now - Duration::from_secs(75))).unwrap();
+        assert!(s.contains("[Timing] This screenshot was taken 6 s after"), "{s}");
+        assert!(s.contains("has not clicked in this app since the previous screenshot"), "{s}");
+        assert!(s.contains("their last click there was 75 s ago"), "{s}");
+        // Clicked since: how long ago.
+        let s = timing_text(now, Some(prev), Some(now - Duration::from_secs(2))).unwrap();
+        assert!(s.contains("last click in this app was 2 s ago"), "{s}");
+        // No click recorded at all.
+        let s = timing_text(now, Some(now - Duration::from_secs(125)), None).unwrap();
+        assert!(s.contains("2 min 5 s after"), "{s}");
+        assert!(s.contains("No click in this app"), "{s}");
+    }
+
+    #[test]
+    fn a_nameless_icon_gets_the_hint_and_a_wait_step_does_not() {
+        use crate::ai::types::TargetRole;
+        let win = capture::Rect { x: 0, y: 0, width: 1300, height: 880 };
+        let icon = capture::Rect { x: 300, y: 248, width: 31, height: 18 };
+        assert!(nameless_hint_allowed(Some(&TargetRole::Button), icon, Some(win)));
+        assert!(nameless_hint_allowed(Some(&TargetRole::Checkbox), icon, Some(win)));
+        // A wait or scroll step: no role worth pointing at.
+        assert!(!nameless_hint_allowed(Some(&TargetRole::Other), icon, Some(win)));
+        assert!(!nameless_hint_allowed(None, icon, Some(win)));
+        // An empty box, a region-sized box, or no capture to measure against.
+        let empty = capture::Rect { x: 0, y: 0, width: 0, height: 0 };
+        assert!(!nameless_hint_allowed(Some(&TargetRole::Button), empty, Some(win)));
+        let region = capture::Rect { x: 0, y: 0, width: 600, height: 100 };
+        assert!(!nameless_hint_allowed(Some(&TargetRole::Button), region, Some(win)));
+        assert!(!nameless_hint_allowed(Some(&TargetRole::Button), icon, None));
+    }
+
+    #[test]
+    fn the_caption_names_what_was_copied() {
+        let tpl = "(Copied \u{201c}{text}\u{201d} \u{2014} press Ctrl+V to paste it.)";
+        assert_eq!(
+            clipboard_note_from(tpl, "Silk Aurora").as_deref(),
+            Some("(Copied \u{201c}Silk Aurora\u{201d} \u{2014} press Ctrl+V to paste it.)")
+        );
+        // No template yet (the panel has not handed one over), or a broken one: nothing added.
+        assert_eq!(clipboard_note_from("", "x"), None);
+        assert_eq!(clipboard_note_from("copied", "x"), None);
+        // A long value is cut so the instruction keeps its room under the caption's clamp.
+        let long = "https://example.com/a/very/long/path/that/goes/on/and/on";
+        let note = clipboard_note_from("{text}", long).unwrap();
+        assert_eq!(note.chars().count(), CLIP_NOTE_MAX_CHARS);
+        assert!(note.ends_with('\u{2026}'));
+        // Line breaks in the value do not break the caption.
+        assert_eq!(clipboard_note_from("{text}", "a\nb").as_deref(), Some("a b"));
+    }
+
+    #[test]
     fn next_past_an_unanswered_question_continues_the_session() {
         assert!(is_machine_continuation("[User completed: \"Click File.\"]"));
         assert!(is_machine_continuation(
@@ -3282,6 +3418,79 @@ fn app_state_snapshot(hwnd: Option<usize>) -> Option<String> {
         block.len()
     );
     Some(block)
+}
+
+/// When the screenshot the model last saw was taken. Not keyed by session: a new task's first
+/// turn resets it (it may still run under the previous session's id), and every later turn
+/// measures from the one before.
+static LAST_AI_SHOT: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+
+/// "6 s", "2 min 5 s".
+fn fmt_secs(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s < 120 {
+        format!("{s} s")
+    } else {
+        format!("{} min {} s", s / 60, s % 60)
+    }
+}
+
+/// The `[Timing]` line: how long since the screenshot the model saw last, and since the user's
+/// last click in the guided app. A model sees each screenshot as a still, so two frames of a
+/// loading screen read the same whether five seconds or a minute separate them; it closed a
+/// dialog that was still loading and quit OrcaSlicer over it (L1, 2026-12-06). How long to wait
+/// stays the model's judgement, and the user's -- local code only states the times. Mouse
+/// clicks only, from `last_click`: keyboard input is deliberately never observed (privacy), and
+/// the system-wide last-input time would only report the user pressing Next.
+fn timing_line(now: std::time::Instant, opens_task: bool, last_click: Option<std::time::Instant>) -> Option<String> {
+    let prev = LAST_AI_SHOT.lock().replace(now);
+    timing_text(now, if opens_task { None } else { prev }, last_click)
+}
+
+fn timing_text(
+    now: std::time::Instant,
+    prev: Option<std::time::Instant>,
+    last_click: Option<std::time::Instant>,
+) -> Option<String> {
+    let prev = prev?;
+    let since_prev = now.saturating_duration_since(prev);
+    let mut s = format!(
+        "\n[Timing] This screenshot was taken {} after the previous one you saw.",
+        fmt_secs(since_prev)
+    );
+    match last_click {
+        Some(c) if c > prev => s.push_str(&format!(
+            " The user's last click in this app was {} ago.",
+            fmt_secs(now.saturating_duration_since(c))
+        )),
+        Some(c) => s.push_str(&format!(
+            " The user has not clicked in this app since the previous screenshot; their last click \
+             there was {} ago.",
+            fmt_secs(now.saturating_duration_since(c))
+        )),
+        None => s.push_str(" No click in this app has been recorded since then."),
+    }
+    s.push('\n');
+    Some(s)
+}
+
+/// A line when Windows marks the guided app "Not Responding". The screenshot then shows the
+/// frozen frame Windows keeps in its place, which looks like any other screen; this is the only
+/// way the model learns the app is busy rather than idle.
+fn hung_line(hwnd: Option<usize>) -> Option<String> {
+    #[cfg(windows)]
+    {
+        if hwnd.is_some_and(capture::window_is_hung) {
+            return Some(format!(
+                "{nl}[App status] Windows reports this app as \"Not Responding\" right now: it is \
+                 busy (often loading) and does not react to input until it finishes.{nl}",
+                nl = '\n'
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+    None
 }
 
 /// Two optional prompt lines as one, either or both absent.
@@ -4383,9 +4592,10 @@ fn adopt_session_state(state: &State<'_, AppState>, session: &Session) {
     last_click::clear();
 }
 
-/// Full-size screenshots kept for the panel's thumbnails: about 20 steps back, a few
-/// hundred KB each, memory only.
-const FULL_SHOTS_KEPT: usize = 20;
+/// Full-size screenshots kept for the panel's thumbnails: 40 requests back, a few hundred KB
+/// each, memory only. Was 20, which a 28-request OrcaSlicer tutorial outran (2026-12-07). The
+/// panel names the same number (`FULL_SHOTS_KEPT` in App.svelte) when one is gone.
+const FULL_SHOTS_KEPT: usize = 40;
 
 /// Keep this request's AI-image JPEG for its thumbnail, dropping the oldest past the cap.
 fn keep_full_shot(state: &AppState, request_id: &str, bytes: Vec<u8>) {
@@ -4398,14 +4608,17 @@ fn keep_full_shot(state: &AppState, request_id: &str, bytes: Vec<u8>) {
 }
 
 /// The full-resolution screenshot of one request as base64 (for the lightbox): the one
-/// `request_id` names, or the newest when it is absent or no longer kept. Read from memory —
-/// never touched disk. None if nothing has been captured in this task.
+/// `request_id` names, or the newest when the row carries no id. Read from memory — never
+/// touched disk. None if nothing has been captured in this task, and None for a named request
+/// that is no longer kept: answering with the newest instead showed a thumbnail's click the
+/// wrong screen (founder's test, 2026-12-07).
 #[tauri::command]
 fn get_chat_full_screenshot(state: State<'_, AppState>, request_id: Option<String>) -> Option<String> {
     let shots = state.chat_full_jpegs.lock();
-    let bytes = request_id
-        .and_then(|id| shots.iter().find(|(k, _)| *k == id).map(|(_, b)| b))
-        .or_else(|| shots.back().map(|(_, b)| b))?;
+    let bytes = match request_id {
+        Some(id) => shots.iter().find(|(k, _)| *k == id).map(|(_, b)| b),
+        None => shots.back().map(|(_, b)| b),
+    }?;
     Some(capture::to_base64(bytes))
 }
 
@@ -5181,6 +5394,12 @@ async fn guide_inner(
     // belonged to the last task.
     let held_note = held_keys::take_note().filter(|_| !opens_task);
     let click_line = join_lines(click_line, held_note);
+    let timing = timing_line(std::time::Instant::now(), opens_task, last_click::last_click_at());
+    let timing = join_lines(timing, hung_line(new_hwnd_opt));
+    if let Some(t) = &timing {
+        log::info!("[timing] {}", t.trim());
+    }
+    let click_line = join_lines(click_line, timing);
     let window_context = window_context_text(
         info.as_deref(),
         &pack_context,
@@ -6555,6 +6774,12 @@ async fn send_correction_inner(
     // L1 app state — same as guide()'s capture path.
     let app_state_text = app_state_snapshot(new_hwnd);
     let keys_line = held_keys::take_note();
+    let timing = timing_line(std::time::Instant::now(), false, last_click::last_click_at());
+    let timing = join_lines(timing, hung_line(new_hwnd));
+    if let Some(t) = &timing {
+        log::info!("[timing] {}", t.trim());
+    }
+    let keys_line = join_lines(keys_line, timing);
     let window_context = window_context_text(
         info.as_deref(),
         &pack_context,
@@ -9607,6 +9832,7 @@ pub fn run() {
             flash_monitor,
             unpin_target_window,
             set_panel_border,
+            set_clipboard_note,
             dock_panel,
             dock_fill,
             dock_is_intact,
