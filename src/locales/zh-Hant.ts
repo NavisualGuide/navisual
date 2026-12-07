@@ -676,6 +676,8 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "tut.stepCount": "共 {n} 步",
   "tut.factCount": "{n} 條要點",
   "tut.riskyCount": "{n} 步有風險",
+  "tut.mismatchSystem": "這篇是寫給 {theirs} 的，這台電腦是 {ours}，按鈕和快捷鍵可能不一樣。",
+  "tut.mismatchVersion": "這篇寫的是 {theirs}，這台電腦是 {ours}，有些選單的位置可能變了。",
   "tut.showSteps": "展開教學的步驟",
   "tut.hideSteps": "收起步驟",
   "tut.drop": "不是教學",

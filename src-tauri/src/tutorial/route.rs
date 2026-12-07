@@ -33,6 +33,64 @@ pub struct Card {
     pub sections: Vec<String>,
     /// How many facts a help page gave (a reference has no steps).
     pub facts: usize,
+    /// `system` or `windows_version` when the tutorial may not match this computer
+    /// ([`platform_mismatch`]); the card says so with `platform` and `this_os`.
+    pub mismatch: Option<&'static str>,
+    /// This computer's Windows, as a person names it ("Windows 11").
+    pub this_os: String,
+}
+
+/// This computer's Windows as a person names it ("Windows 11"), read once; empty when unreadable.
+fn this_os() -> &'static str {
+    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS.get_or_init(|| {
+        crate::capture::os_version()
+            .map(|v| v.split(" (").next().unwrap_or_default().to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// Whether a tutorial written for `written_for` (the digest's words: "macOS", "Windows 10",
+/// "Windows, macOS") may not match this computer (`this_os`, "Windows 11"), judged by local code
+/// so the card says it every time (plan 3.6, "这篇是写给 Mac 的"):
+/// - `system`: it names another system and not Windows;
+/// - `windows_version`: it names exactly one Windows version, and this computer runs another.
+///
+/// Nothing when it names no system, the web, or Windows among others.
+pub fn platform_mismatch(written_for: &str, this_os: &str) -> Option<&'static str> {
+    let lower = written_for.to_lowercase();
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let has = |names: &[&str]| tokens.iter().any(|t| names.contains(t));
+    if !has(&["windows", "win", "win10", "win11"]) {
+        let other = has(&[
+            "mac", "macos", "osx", "macbook", "imac", "linux", "ubuntu", "debian", "fedora", "android", "ios", "ipados",
+            "iphone", "ipad", "chromeos", "chromebook",
+        ]) || lower.contains("os x")
+            || lower.contains("chrome os");
+        return other.then_some("system");
+    }
+    let version = |t: &str| match t {
+        "win10" => Some("10"),
+        "win11" => Some("11"),
+        "7" | "8" | "10" | "11" | "xp" | "vista" => Some(match t {
+            "7" => "7",
+            "8" => "8",
+            "10" => "10",
+            "11" => "11",
+            "xp" => "xp",
+            _ => "vista",
+        }),
+        _ => None,
+    };
+    let mut named: Vec<&str> = tokens.iter().filter_map(|t| version(t)).collect();
+    named.sort_unstable();
+    named.dedup();
+    let ours = this_os.to_lowercase();
+    let ours = ours.split_whitespace().nth(1).and_then(version);
+    match (named.as_slice(), ours) {
+        ([theirs], Some(ours)) if *theirs != ours => Some("windows_version"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -85,7 +143,18 @@ impl Followed {
                 .collect(),
             sections: d.sections.iter().map(|s| s.title.clone()).collect(),
             facts: d.facts.len(),
+            mismatch: platform_mismatch(&d.platform, this_os()),
+            // Unreadable: the system is still known to be Windows.
+            this_os: if this_os().is_empty() { "Windows".into() } else { this_os().to_string() },
         }
+    }
+
+    /// What a prompt says when the tutorial was written for another system: carry it over, say
+    /// so once. Judged here against this computer, not left to the model to notice. Empty
+    /// otherwise; another Windows version needs nothing, since every turn names this one
+    /// (`[System]`) and the screen decides.
+    pub fn system_line(&self, first: bool) -> String {
+        system_line(&self.digest.platform, this_os(), first)
     }
 
     /// What a turn after the first carries: the whole list with the rules the first request gave,
@@ -108,12 +177,27 @@ these facts where they fit; the screen decides the route.\n{}[End of reference]"
             "[Tutorial] Still following the tutorial \"{}\" ({}), as in the first request. Work out \
 from the screen and the conversation which step the user is on, and guide from there in order, using \
 the names exactly as written; when the tutorial and the screen disagree, say so in one short clause and \
-guide by the screen. Before a step marked RISK, say what it does and let the user decide.\n{}[End of tutorial]",
+guide by the screen. Before a step marked RISK, say what it does and let the user decide.\n{}{}[End of tutorial]",
             d.title,
             self.url,
+            self.system_line(false),
             d.list_text()
         )
     }
+}
+
+/// [`Followed::system_line`] for a given computer. The first request asks the model to say it
+/// once; later turns only to keep carrying the steps over, so it is not said every turn.
+fn system_line(written_for: &str, this_os: &str, first: bool) -> String {
+    if platform_mismatch(written_for, this_os) != Some("system") {
+        return String::new();
+    }
+    let os = if this_os.is_empty() { "Windows" } else { this_os };
+    let say = if first { "Say so once, then carry" } else { "Keep carrying" };
+    format!(
+        "This computer runs {os}, and the tutorial is written for {written_for}. {say} each step over to how \
+it is done on {os}, its keys and menu names included; where {os} has no counterpart, say so.\n"
+    )
 }
 
 #[cfg(test)]
@@ -184,5 +268,39 @@ mod tests {
         assert!(c.steps[0].risk.is_empty());
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(v["steps"][1]["risk"][0], "install", "the panel reads snake_case risk names");
+        assert_eq!(c.mismatch, None, "no platform named, nothing flagged");
+    }
+
+    #[test]
+    fn a_tutorial_for_another_system_is_flagged_by_local_code() {
+        let w11 = "Windows 11";
+        for other in ["macOS", "Mac", "Mac OS X", "macOS Sonoma", "Linux (Ubuntu)", "Android", "iOS", "iPhone", "ChromeOS"] {
+            assert_eq!(platform_mismatch(other, w11), Some("system"), "{other}");
+        }
+        // Windows among others, the web, or nothing named: no flag.
+        for fine in ["Windows", "Windows, macOS", "Windows and Mac", "web", "", "Windows 11", "Windows 10 and 11"] {
+            assert_eq!(platform_mismatch(fine, w11), None, "{fine}");
+        }
+        // One other Windows version named.
+        assert_eq!(platform_mismatch("Windows 10", w11), Some("windows_version"));
+        assert_eq!(platform_mismatch("Win10", w11), Some("windows_version"));
+        assert_eq!(platform_mismatch("Windows 11 (24H2)", "Windows 10"), Some("windows_version"));
+        assert_eq!(platform_mismatch("Windows 7", "Windows 11"), Some("windows_version"));
+        // This computer's version unreadable: no version flag, a system flag still.
+        assert_eq!(platform_mismatch("Windows 10", ""), None);
+        assert_eq!(platform_mismatch("macOS", ""), Some("system"));
+        // "ios" is a word, not a substring of "Windows" or "studios".
+        assert_eq!(platform_mismatch("Adobe studios", w11), None);
+    }
+
+    #[test]
+    fn the_prompt_says_to_carry_a_mac_tutorial_over_once() {
+        let first = system_line("macOS", "Windows 11", true);
+        assert!(first.starts_with("This computer runs Windows 11, and the tutorial is written for macOS. Say so once"), "{first}");
+        let later = system_line("macOS", "Windows 11", false);
+        assert!(later.contains("Keep carrying") && !later.contains("Say so"), "{later}");
+        assert_eq!(system_line("Windows 10", "Windows 11", true), "", "a Windows version needs no line");
+        assert_eq!(system_line("", "Windows 11", true), "");
+        assert_eq!(system_line("macOS", "", true).matches("Windows").count(), 3, "unreadable: plain Windows");
     }
 }

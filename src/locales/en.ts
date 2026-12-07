@@ -699,6 +699,8 @@ export const en = {
   "tut.stepCount": "Steps: {n}",
   "tut.factCount": "Facts: {n}",
   "tut.riskyCount": "Risky steps: {n}",
+  "tut.mismatchSystem": "Written for {theirs}; this computer runs {ours}. Buttons and shortcuts may differ.",
+  "tut.mismatchVersion": "Written for {theirs}; this computer runs {ours}. Some menus may have moved.",
   "tut.showSteps": "Show the tutorial's steps",
   "tut.hideSteps": "Hide the steps",
   "tut.drop": "Not a tutorial",

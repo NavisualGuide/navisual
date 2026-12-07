@@ -181,10 +181,21 @@ platform {:?}, {} ms (attempt {attempt})",
                     return (String::new(), None, Outcome::NotTutorial);
                 }
                 if d.usable() {
-                    let block = d.prompt_block(url);
+                    let mut block = d.prompt_block(url);
                     let each_turn = router.config.tutorial_list_each_turn;
                     log::info!("[tutorial] later turns carry the list: {each_turn}");
-                    return (block, Some(route::Followed::new(url, d, each_turn)), Outcome::Ready);
+                    let followed = route::Followed::new(url, d, each_turn);
+                    let card = followed.card();
+                    if let Some(m) = card.mismatch {
+                        // Says the card and the prompt flagged it: the comparison is local code's.
+                        log::info!("[tutorial] written for {:?}, this computer {:?}: {m}", card.platform, card.this_os);
+                    }
+                    let line = followed.system_line(true);
+                    if !line.is_empty() {
+                        block.push_str(&line);
+                        block.push('\n');
+                    }
+                    return (block, Some(followed), Outcome::Ready);
                 }
             }
             Err(e) => log::warn!("[tutorial] digest failed after {ms} ms (attempt {attempt}): {e:#}"),

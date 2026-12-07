@@ -92,6 +92,9 @@ See the LICENSE file in the root of this repository for complete details.
     steps: { n: number; section: number | null; action: string; risk: TutorialRisk[] }[];
     sections: string[];
     facts: number;
+    /** `system` / `windows_version` when the tutorial may not match this computer. */
+    mismatch: "system" | "windows_version" | null;
+    this_os: string;
   };
   type AppPhase = "idle" | "thinking" | "guiding" | "needs_input" | "error";
   // "completed" is the user's own action -- the machine-built `[User completed: "..."]`
@@ -4723,6 +4726,15 @@ See the LICENSE file in the root of this repository for complete details.
                 {tutorialCard.kind === "reference" ? t("tut.factCount", { n: tutorialCard.facts }) : t("tut.stepCount", { n: tutorialCard.steps.length })}
                 {#if tutorialRiskyCount > 0}<span class="tut-risky"> · ⚠ {t("tut.riskyCount", { n: tutorialRiskyCount })}</span>{/if}
               </span>
+              {#if tutorialCard.mismatch}
+                <!-- Judged by local code (tutorial::route::platform_mismatch), not the model. -->
+                <span class="tut-mismatch">
+                  ⚠ {t(tutorialCard.mismatch === "system" ? "tut.mismatchSystem" : "tut.mismatchVersion", {
+                    theirs: tutorialCard.platform,
+                    ours: tutorialCard.this_os,
+                  })}
+                </span>
+              {/if}
             </span>
             <span class="goal-card-chevron" class:goal-card-chevron-open={tutorialExpanded}>›</span>
           </button>
@@ -7830,6 +7842,13 @@ See the LICENSE file in the root of this repository for complete details.
   .tut-risky,
   .tut-risk {
     color: var(--warning);
+  }
+  .tut-mismatch {
+    display: block;
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--warning);
+    overflow-wrap: anywhere;
   }
   .tut-drop {
     flex-shrink: 0;
