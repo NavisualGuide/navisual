@@ -7808,6 +7808,23 @@ async fn drop_tutorial(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// The part of a tutorial with alternative parts the user chose on the card (plan 3.6), or
+/// `None` to let the model pick from the screen again. Later turns carry only that part. Returns
+/// the card as it now stands, or None when nothing changed.
+#[tauri::command]
+async fn choose_tutorial_part(state: State<'_, AppState>, part: Option<u32>) -> Result<Option<tutorial::route::Card>, String> {
+    let mut router = state.ai_router.lock().await;
+    let Some(f) = router.session_manager.current_session.as_mut().and_then(|s| s.tutorial.as_mut()) else {
+        return Ok(None);
+    };
+    if !f.choose(part) {
+        log::warn!("[tutorial] no part {part:?} in {}", f.url);
+        return Ok(None);
+    }
+    log::info!("[tutorial] the user chose part {part:?} of {}", f.url);
+    Ok(Some(f.card()))
+}
+
 /// Reset target_hwnd (and session state) when the user explicitly starts a new task.
 /// Called by the "＋ New task" button in the panel. Preserves pinned_hwnd — the user
 /// explicitly chose that window and it should survive a session reset.
@@ -9907,6 +9924,7 @@ pub fn run() {
             guide,
             tutorial_entry,
             drop_tutorial,
+            choose_tutorial_part,
             next_step,
             retry_locate,
             send_correction,

@@ -30,7 +30,9 @@ pub struct Card {
     pub host: String,
     pub platform: String,
     pub steps: Vec<CardStep>,
-    pub sections: Vec<String>,
+    pub sections: Vec<CardSection>,
+    /// The part the user chose to follow on the card; None while the model picks.
+    pub chosen: Option<u32>,
     /// How many facts a help page gave (a reference has no steps).
     pub facts: usize,
     /// `system` or `windows_version` when the tutorial may not match this computer
@@ -94,6 +96,12 @@ pub fn platform_mismatch(written_for: &str, this_os: &str) -> Option<&'static st
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardSection {
+    pub n: u32,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CardStep {
     pub n: u32,
     pub section: Option<u32>,
@@ -110,6 +118,10 @@ pub struct Followed {
     /// tutorial was digested, so a session keeps the setting it started with).
     #[serde(default = "yes")]
     pub each_turn: bool,
+    /// The alternative part the user chose on the card (plan 3.6); None while the model picks
+    /// from the screen. Later turns carry only that part.
+    #[serde(default)]
+    pub chosen: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -118,7 +130,7 @@ fn yes() -> bool {
 
 impl Followed {
     pub fn new(url: &str, digest: Digest, each_turn: bool) -> Self {
-        Self { url: super::for_log(url), digest, each_turn }
+        Self { url: super::for_log(url), digest, each_turn, chosen: None }
     }
 
     pub fn card(&self) -> Card {
@@ -141,11 +153,24 @@ impl Followed {
                 .iter()
                 .map(|s| CardStep { n: s.n, section: s.section, action: s.action.clone(), risk: s.risk.clone() })
                 .collect(),
-            sections: d.sections.iter().map(|s| s.title.clone()).collect(),
+            sections: d.sections.iter().map(|s| CardSection { n: s.n, title: s.title.clone() }).collect(),
+            chosen: self.chosen,
             facts: d.facts.len(),
             mismatch: platform_mismatch(&d.platform, this_os()),
             // Unreadable: the system is still known to be Windows.
             this_os: if this_os().is_empty() { "Windows".into() } else { this_os().to_string() },
+        }
+    }
+
+    /// Follow one of the alternative parts (`Some(n)`, one the digest has), or let the model pick
+    /// again (`None`). False when there is no such part.
+    pub fn choose(&mut self, part: Option<u32>) -> bool {
+        match part {
+            Some(n) if self.digest.kind != Kind::Sections || !self.digest.sections.iter().any(|s| s.n == n) => false,
+            _ => {
+                self.chosen = part;
+                true
+            }
         }
     }
 
@@ -181,7 +206,7 @@ guide by the screen. Before a step marked RISK, say what it does and let the use
             d.title,
             self.url,
             self.system_line(false),
-            d.list_text()
+            d.list_text_for(self.chosen)
         )
     }
 }
@@ -230,6 +255,39 @@ mod tests {
         assert!(block.contains("## Part 2: Windows 11\n10. Do 10"), "{block}");
         assert!(block.contains("17. Do 17") && block.contains("alternative parts"), "{block}");
         assert!(block.ends_with("[End of tutorial]"), "{block}");
+    }
+
+    #[test]
+    fn a_part_chosen_on_the_card_is_the_only_part_carried() {
+        let mut f = followed(4, true);
+        f.digest.kind = Kind::Sections;
+        f.digest.sections = vec![Section { n: 1, title: "Zip".into() }, Section { n: 2, title: "Unzip".into() }];
+        f.digest.steps[0].section = None; // before every part
+        f.digest.steps[1].section = Some(1);
+        f.digest.steps[2].section = Some(2);
+        f.digest.steps[3].section = Some(2);
+        assert!(!f.choose(Some(3)), "no such part");
+        assert_eq!(f.chosen, None);
+        assert!(f.choose(Some(2)));
+        let b = f.turn_block();
+        assert!(b.contains("1. Do 1") && !b.contains("2. Do 2"), "the other part is left out: {b}");
+        assert!(b.contains("## Part 2: Unzip\n3. Do 3") && b.contains("4. Do 4"), "{b}");
+        assert!(b.contains("the user chose Part 2: Unzip. Guide by that part."), "{b}");
+        assert!(!b.contains("Pick the one"), "{b}");
+        let c = f.card();
+        assert_eq!(c.chosen, Some(2));
+        assert_eq!(c.sections[1].title, "Unzip");
+        // Back to the model's pick: every part again.
+        assert!(f.choose(None));
+        let b = f.turn_block();
+        assert!(b.contains("2. Do 2") && b.contains("Pick the one"), "{b}");
+        // A tutorial without alternative parts has nothing to choose.
+        let mut plain = followed(2, true);
+        assert!(!plain.choose(Some(1)));
+        // A session saved before the choice existed loads with none.
+        let mut v = serde_json::to_value(&f).unwrap();
+        v.as_object_mut().unwrap().remove("chosen");
+        assert_eq!(serde_json::from_value::<Followed>(v).unwrap().chosen, None);
     }
 
     #[test]

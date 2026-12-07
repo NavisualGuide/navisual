@@ -90,7 +90,9 @@ See the LICENSE file in the root of this repository for complete details.
     host: string;
     platform: string;
     steps: { n: number; section: number | null; action: string; risk: TutorialRisk[] }[];
-    sections: string[];
+    sections: { n: number; title: string }[];
+    /** The part the user chose to follow; null while the model picks from the screen. */
+    chosen: number | null;
     facts: number;
     /** `system` / `windows_version` when the tutorial may not match this computer. */
     mismatch: "system" | "windows_version" | null;
@@ -368,6 +370,20 @@ See the LICENSE file in the root of this repository for complete details.
   let tutorialAsk = $state<{ host: string; task: string; isReply: boolean; userEntryId: number; prevPhase: AppPhase } | null>(null);
   // From the page being fetched until its digest is back: the thinking line says so.
   let tutorialReading = $state(false);
+  // The card's steps, under their parts when the tutorial has alternative ones (plan 3.6).
+  let tutorialGroups = $derived.by(() => {
+    const c = tutorialCard;
+    if (!c) return [];
+    if (c.kind !== "sections" || c.sections.length < 2) return [{ part: null, steps: c.steps }];
+    const groups: { part: { n: number; title: string } | null; steps: TutorialCard["steps"] }[] = [
+      { part: null, steps: c.steps.filter((s) => s.section == null) },
+      ...c.sections.map((p) => ({ part: p, steps: c.steps.filter((s) => s.section === p.n) })),
+    ];
+    return groups.filter((g) => g.part || g.steps.length > 0);
+  });
+  let tutorialChosenTitle = $derived(
+    tutorialCard?.chosen != null ? (tutorialCard.sections.find((p) => p.n === tutorialCard?.chosen)?.title ?? null) : null,
+  );
   let tutorialRiskyCount = $derived(tutorialCard ? tutorialCard.steps.filter((s) => s.risk.length > 0).length : 0);
   // The backend's codes for how reading a tutorial ended (`tutorial_stage`), as one line in
   // the history. Literal keys, so a typo is a compile error (the ERROR_CODES rule).
@@ -3423,6 +3439,16 @@ See the LICENSE file in the root of this repository for complete details.
     addToHistory("system", "📖 " + t("tut.dropped"));
   }
 
+  // A part of the tutorial chosen on the card (or null: let Navisual pick from the screen).
+  // Takes effect from the next turn; the card comes back as it now stands.
+  async function chooseTutorialPart(part: number | null) {
+    const card = await invoke<TutorialCard | null>("choose_tutorial_part", { part }).catch(() => null);
+    if (!card) return;
+    tutorialCard = card;
+    const title = card.sections.find((p) => p.n === card.chosen)?.title;
+    addToHistory("system", "📖 " + (title ? t("tut.partChosen", { title }) : t("tut.partAutoNote")));
+  }
+
   async function sendGuide(
     taskText: string,
     isReply: boolean,
@@ -4724,6 +4750,7 @@ See the LICENSE file in the root of this repository for complete details.
               <span class="tut-meta">
                 {tutorialCard.host} ·
                 {tutorialCard.kind === "reference" ? t("tut.factCount", { n: tutorialCard.facts }) : t("tut.stepCount", { n: tutorialCard.steps.length })}
+                {#if tutorialChosenTitle} · {t("tut.partMeta", { title: tutorialChosenTitle })}{/if}
                 {#if tutorialRiskyCount > 0}<span class="tut-risky"> · ⚠ {t("tut.riskyCount", { n: tutorialRiskyCount })}</span>{/if}
               </span>
               {#if tutorialCard.mismatch}
@@ -4745,8 +4772,20 @@ See the LICENSE file in the root of this repository for complete details.
             {#if tutorialCard.kind === "reference"}
               <p class="tut-note">{t("tut.referenceNote")}</p>
             {:else}
+              <div class="tut-scroll">
+              {#each tutorialGroups as g, gi (g.part ? `part${g.part.n}` : `pre${gi}`)}
+                {#if g.part}
+                  {@const part = g.part}
+                  {@const isChosen = tutorialCard.chosen === part.n}
+                  <div class="tut-part" class:tut-part-chosen={isChosen}>
+                    <span class="tut-part-title">{isChosen ? "✓ " : ""}{part.title}</span>
+                    <button class="tut-part-btn" onclick={() => chooseTutorialPart(isChosen ? null : part.n)}>
+                      {isChosen ? t("tut.partAuto") : t("tut.followPart")}
+                    </button>
+                  </div>
+                {/if}
               <ol class="tut-steps">
-                {#each tutorialCard.steps as s (s.n)}
+                {#each g.steps as s (s.n)}
                   <li>
                     <span class="tut-n">{s.n}</span>
                     <span class="tut-action">
@@ -4758,6 +4797,8 @@ See the LICENSE file in the root of this repository for complete details.
                   </li>
                 {/each}
               </ol>
+              {/each}
+              </div>
             {/if}
             <button class="tut-source" onclick={() => tutorialCard && openUrl(tutorialCard.url)}>{t("tut.openSource")}</button>
           </div>
@@ -7843,6 +7884,37 @@ See the LICENSE file in the root of this repository for complete details.
   .tut-risk {
     color: var(--warning);
   }
+  .tut-part {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0 2px;
+  }
+  .tut-part-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+  .tut-part-chosen .tut-part-title {
+    color: var(--text-primary);
+  }
+  .tut-part-btn {
+    flex-shrink: 0;
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  .tut-part-btn:hover {
+    color: var(--text-primary);
+    border-color: var(--text-secondary);
+  }
   .tut-mismatch {
     display: block;
     margin-top: 2px;
@@ -7870,12 +7942,15 @@ See the LICENSE file in the root of this repository for complete details.
   .tut-body {
     padding: 0 14px 12px;
   }
+  /* One scroll area for every part's steps, not one per part. */
+  .tut-scroll {
+    max-height: 32vh;
+    overflow-y: auto;
+  }
   .tut-steps {
     list-style: none;
     margin: 0;
     padding: 0;
-    max-height: 32vh;
-    overflow-y: auto;
   }
   .tut-steps li {
     display: flex;

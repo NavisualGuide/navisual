@@ -428,6 +428,17 @@ on screen is never a target.\n",
     /// The cautions, the steps under their part headings, and the note on alternative parts: what
     /// every turn needs of the tutorial, each line ending in a newline.
     pub fn list_text(&self) -> String {
+        self.list_text_for(None)
+    }
+
+    /// [`Digest::list_text`] once the user has chosen one of the alternative parts on the panel's
+    /// card (plan 3.6): only that part's steps (and any outside every part), and the choice
+    /// stated in place of the note asking the model to pick. A part that does not exist is no
+    /// choice.
+    pub fn list_text_for(&self, chosen: Option<u32>) -> String {
+        let chosen = chosen
+            .filter(|_| self.kind == Kind::Sections)
+            .and_then(|c| self.sections.iter().find(|x| x.n == c));
         let mut out = String::new();
         if !self.cautions.is_empty() {
             out.push_str(&format!("Cautions: {}\n", self.cautions.join("; ")));
@@ -436,7 +447,7 @@ on screen is never a target.\n",
             out.push_str(&format!("- {f}\n"));
         }
         let mut section = None;
-        for s in &self.steps {
+        for s in self.steps.iter().filter(|s| chosen.is_none_or(|c| s.section.is_none_or(|n| n == c.n))) {
             if s.section != section {
                 if let Some(t) = s.section.and_then(|n| self.sections.iter().find(|x| x.n == n)) {
                     out.push_str(&format!("## Part {}: {}\n", t.n, t.title));
@@ -446,7 +457,12 @@ on screen is never a target.\n",
             out.push_str(&self.step_line(s));
             out.push('\n');
         }
-        if self.kind == Kind::Sections && self.sections.len() > 1 {
+        if let Some(c) = chosen {
+            out.push_str(&format!(
+                "The tutorial has alternative parts; the user chose Part {}: {}. Guide by that part.\n",
+                c.n, c.title
+            ));
+        } else if self.kind == Kind::Sections && self.sections.len() > 1 {
             out.push_str(
                 "The tutorial has alternative parts. Pick the one that fits the user's request and the \
 screen, and say which in one short clause; if none clearly fits, ask the user which they want.\n",
