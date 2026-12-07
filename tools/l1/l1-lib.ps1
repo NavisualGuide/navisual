@@ -572,6 +572,9 @@ function ConvertFrom-ZhStep([string]$ins) {
     $s = $s -replace '\uFF0C', ', ' -replace '\u3002', '. ' -replace '\uFF1B', '; ' -replace '\u3001', ', ' -replace '\uFF1A', ': '
     # Arrow keys by name: "Alt+xiang-xia-jian" (Alt+Down), "an xiang-xia-jian".
     $s = $s -replace '(?:\u5411\u4E0B|\u4E0B\u65B9\u5411|\u4E0B)(?:\u7BAD\u5934)?\u952E(?!\u76D8)', 'Down' -replace '(?:\u5411\u4E0A|\u4E0A\u65B9\u5411|\u4E0A)(?:\u7BAD\u5934)?\u952E(?!\u76D8)', 'Up'
+    # Left and right only with xiang or fang-xiang: bare zuo-jian / you-jian are the mouse buttons.
+    $s = $s -replace '(?:\u5411\u5DE6|\u5DE6\u65B9\u5411)(?:\u7BAD\u5934)?\u952E', 'Left ' -replace '(?:\u5411\u53F3|\u53F3\u65B9\u5411)(?:\u7BAD\u5934)?\u952E', 'Right '
+    $s = $s -replace '(?<=\+\s*)\u7A7A\u683C\u952E?', 'Space '
     $s = $s -replace '\u56DE\u8F66\u952E?', 'Enter' -replace '\u7A7A\u683C\u952E', 'Space' -replace '\u9000\u683C\u952E', 'Backspace' -replace '\u5220\u9664\u952E', 'Delete'
     # Hold (an-zhu) before press, and never an-niu (button) or an-zhao (according to).
     $s = $s -replace '\u6309\u4F4F', ' hold '
@@ -583,6 +586,10 @@ function ConvertFrom-ZhStep([string]$ins) {
     $s = $s -replace '\u53CC\u51FB', ' double-click ' -replace '\u53F3\u952E(?:\u5355\u51FB|\u70B9\u51FB)?|\u53F3\u51FB', ' right-click '
     # "ni dian-zhong-le A1" (you clicked A1) and "gang-cai dian-dao-de" (what you clicked) describe a click.
     $s = $s -replace '\u70B9\u51FB(?=\u4E86|\u5230\u7684|\u8FC7)', ' clicked '
+    # "gang-cai dian Filament mei qie guo-qu" (the click on Filament did not switch) and "qian ji-ci dian"
+    # (the last few clicks): told about, not ordered. The follower refused the Ctrl+Page Up that came
+    # after one as keys for a click it could not make (tut-orca-lumenfil re-run, 2026-12-07).
+    $s = $s -replace '(?<=[\u624D\u6B21]\s*)(?:\u70B9\u51FB|\u5355\u51FB|\u70B9)|(?:\u70B9\u51FB|\u5355\u51FB|\u70B9)(?=[^,.;\uFF0C\u3002\uFF1B]{0,24}?(?:\u6CA1|\u672A))', ' clicked '
     $s = $s -replace '\u70B9\u51FB|\u5355\u51FB|\u70B9\u4E00\u4E0B|\u70B9\u9009|\u70B9\u5F00', ' click '
     $s = $s -replace '(?<![\u4E00\u91CD\u5730\u6570\u7126\u8D77\u7EC8\u8282\u6807\u5706\u5C0F])\u70B9(?![\u6570\u513F]|\u4E2D\u4E86|\u4E86|\u5230\u7684|\u8FC7)', ' click '
     $s = $s -replace '\u53D6\u6D88\u52FE\u9009', ' untick ' -replace '(?<![\u672A\u6CA1\u5DF2\u4E0D\u6709])\u52FE\u9009', ' tick '
@@ -590,6 +597,11 @@ function ConvertFrom-ZhStep([string]$ins) {
     $s = $s -replace '\u4FDD\u6301([^,.;]{0,20}?)\u9009\u4E2D', ' keep $1 selected '
     # Select as an order, not as a state: not after yi/bao-chi/bei/dang-qian/reng/hai, not before de/zhuang-tai.
     $s = $s -replace '(?<![\u5DF2\u4FDD\u6301\u88AB\u524D\u4ECD\u8FD8\u662F])\u9009(?:\u62E9|\u4E2D)(?![\u7684\u72B6])', ' select '
+    # "an Enter, xuan-zhong lei-bie" (press Enter, selecting the category cells): what the Enter does,
+    # as "press Enter to select". Read as an order it put the click after the keys, and the range
+    # went into A1 (tut-xl-expense-zh re-run, 2026-12-07). Also "que-ren xuan-zhong" (confirm it selects).
+    $s = $s -replace '(?i)(\bpress\s+Enter\b(?:\s*key)?)\s*,?\s*(?:\u6765|\u4EE5|\u5373\u53EF|\u786E\u8BA4)?\s*select\b', '$1 to select'
+    $s = $s -replace '\u786E\u8BA4\s*select\b', 'to select'
     # Typing: paste and input as verbs, not the paste-options menu or an input box.
     $s = $s -replace '\u7C98\u8D34(?![\u9009\u83DC\u677F])', ' paste ' -replace '\u8F93\u5165(?![\u6846\u9879\u680F\u6CD5])', ' type ' -replace '\u586B(?:\u5165|\u5199)?(?=\s*[\u201C"A-Za-z0-9])', ' type '
     $s = $s -replace '\u62D6\u52A8|\u62D6\u62FD|\u62D6\u5230', ' drag '
@@ -750,7 +762,10 @@ function Get-StepActions($step) {
         if ($first) { $first.kind = 'paste'; $first.value = [string]$step.clipboard }
         else {
             $pp = $clickPos + 1
-            if ($ins -match '(?i)\b(paste|type)\b') { $pp = $ins.IndexOf($Matches[1], [System.StringComparison]::OrdinalIgnoreCase) }
+            # "paste" before "type": in "press Alt+T to focus the Type box, then Ctrl+A and paste" the
+            # box's name came first, and the paste went before the select-all (re-run, 2026-12-07).
+            if ($ins -match '(?i)\bpaste\b') { $pp = $ins.IndexOf($Matches[0], [System.StringComparison]::OrdinalIgnoreCase) }
+            elseif ($ins -match '(?i)\btype\b') { $pp = $ins.IndexOf($Matches[0], [System.StringComparison]::OrdinalIgnoreCase) }
             # "press Ctrl+A, and replace it with colour": the text goes where "with" stands, after the
             # keys before it (pasting first, then selecting, was the trial's order).
             # Across a period that does not end a sentence: "replace only the name before ".zip" with

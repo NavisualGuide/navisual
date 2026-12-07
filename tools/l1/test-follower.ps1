@@ -159,4 +159,10 @@ $a = Step (Zh '\u8BF7\u70B9\u51FB\u7A97\u53E3\u5DE6\u4E0A\u89D2\u7684\u201C\u64A
 Check 'zh two ways offered, click first' ("click=$([bool]$a.click) " + (Seq $a)) 'click=True '
 $a = Step 'Press Ctrl+S, or click the Save icon in the toolbar.' -tt 'Save' -Located -role 'Button'
 Check 'two ways offered in English' ("click=$([bool]$a.click) " + (Seq $a)) 'click=True '
+$a = Step (Zh '\u5F53\u524D\u4ECD\u5728 Cooling \u9875\uFF0C\u521A\u624D\u70B9 Filament \u6CA1\u5207\u8FC7\u53BB\u3002\u8BF7\u6309 Ctrl+Page Up\uFF0C\u5207\u5230\u5B83\u524D\u9762\u7684 Filament \u9875\u3002')
+Check 'zh a click told about is no order' ("cwp=$($a.clickWithoutPointer) " + (Seq $a)) 'cwp=False keys:Ctrl+PageUp'
+$a = Step (Zh '\u5728\u5DE6\u4E0A\u65B9\u3001\u516C\u5F0F\u680F\u5DE6\u4FA7\u7684\u201C\u540D\u79F0\u6846\u201D\u4E2D\u8F93\u5165 B2:B11\uFF0C\u518D\u6309 Enter\uFF0C\u9009\u4E2D\u7C7B\u522B\u660E\u7EC6\u3002') -tt 'Name Box' -clip 'B2:B11' -Located -role 'Combobox'
+Check 'zh select after Enter is its purpose' ("before-click=[" + ((@($a.seq | Where-Object { $_.pos -lt $a.clickPos } | ForEach-Object { $_.value })) -join ',') + "] " + (Seq $a)) 'before-click=[] keys:Ctrl+A > paste:B2:B11 > keys:Enter'
+$a = Step (Zh '\u6309 Alt+T \u805A\u7126\u201CType\u201D\u6846\uFF0C\u518D\u6309 Ctrl+A \u5E76\u7C98\u8D34\u683C\u5F0F\u4EE3\u7801\uFF1B\u5148\u505C\u5728\u7A97\u53E3\u91CC\u786E\u8BA4\u5185\u5BB9\u3002') -tt 'Type:' -clip '#,##0.00' -Located -role 'Textbox'
+Check 'zh paste goes after the select-all, not at the box name' (Seq $a) 'keys:Alt+T > keys:Ctrl+A > paste:#,##0.00'
 if ($fail) { "$fail FAILED"; exit 1 } else { "all ok" }

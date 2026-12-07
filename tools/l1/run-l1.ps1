@@ -459,7 +459,14 @@ function Invoke-L1Run($task, [int]$rep) {
             }
         }
         elseif ($a.scrollOnly -and $tw) {
-            if ($a.click) { $sx = $a.click[0]; $sy = $a.click[1] } else { $r = Get-WindowRect $tw.Hwnd; $sx = [int](($r.Left + $r.Right) / 2); $sy = [int](($r.Top + $r.Bottom) / 2) }
+            # With no pointer, over the app's window in front: a person scrolls the settings dialog they are
+            # looking at. The middle of the main window zoomed OrcaSlicer's 3D view instead, and Gemini
+            # spent 40 requests asking for a scroll that never reached the dialog (re-run, 2026-12-07).
+            $sh = $tw.Hwnd
+            $fgS = [L1W]::GetForegroundWindow(); $fgSPid = [uint32]0
+            [L1W]::GetWindowThreadProcessId($fgS, [ref]$fgSPid) | Out-Null
+            if ($fgS -ne [IntPtr]::Zero -and $fgSPid -in $appPids -and $fgSPid -ne $navPid) { $sh = $fgS }
+            if ($a.click) { $sx = $a.click[0]; $sy = $a.click[1] } else { $r = Get-WindowRect $sh; $sx = [int](($r.Left + $r.Right) / 2); $sy = [int](($r.Top + $r.Bottom) / 2) }
             if ((Get-PidAt $sx $sy) -notin $appPids) { $blocked = $true; Write-L1 "scroll at ($sx,$sy) not sent: another app's window is there" }
             else { Scroll-At $sx $sy $a.scroll; Write-L1 "scroll $($a.scroll) at ($sx,$sy)"; $acted = $true }
         }
@@ -541,7 +548,7 @@ function Invoke-L1Run($task, [int]$rep) {
         # small.png") is the model saying it is done. Answering "I can't find that" ended a finished
         # run as stuck (verification run, 2026-10-12).
         if (-not $acted -and -not $s.target_text -and @($a.seq).Count -eq 0 -and -not $a.scroll -and -not $a.areaClick -and
-            $s.instruction -match '(?i)\b(done|completed?|finished|already (?:done|saved|set|applied|in place)|nothing (?:else|more)|all set|is (?:now )?(?:saved|set|applied|in place|numbered))\b') {
+            $s.instruction -match '(?i)\b(done|completed?|finished|already (?:done|saved|set|applied|in place)|nothing (?:else|more)|all set|is (?:now )?(?:saved|set|applied|in place|numbered))\b|\u4EFB\u52A1\u5DF2?\u5B8C\u6210|\u5168\u90E8\u5B8C\u6210|\u5DF2\u7ECF?\u5B8C\u6210|\u5DF2\u4FDD\u5B58\u6210\u529F|\u65E0\u9700\u5176\u4ED6|\u4E0D\u9700\u8981\u5176\u4ED6') {
             $claimedDone = $true
             $verdict = Get-Verdict $task $work
             if ($verdict.success) { $outcome = 'success' } else { $outcome = 'claimed_done' }
@@ -557,7 +564,11 @@ function Invoke-L1Run($task, [int]$rep) {
             elseif ($s.target_text) { $say = "I can't find `"$($s.target_text)`" on my screen." }
             # A Chinese task hears it in Chinese: the English line turned the model's answers to
             # English for the rest of a zh run (tut-orca-lumenfil, 2026-12-06).
-            if ($task.instruction -match '[\u4E00-\u9FFF]' -and -not $a.unsupported) {
+            # The drag reply too: "I can't do that with the mouse" turned two zh runs to English (re-run, 2026-12-07).
+            if ($task.instruction -match '[\u4E00-\u9FFF]' -and $a.unsupported) {
+                $say = [regex]::Unescape('\u8FD9\u4E2A\u7528\u9F20\u6807\u505A\u4E0D\u4E86\uFF0C\u6709\u522B\u7684\u529E\u6CD5\u5417\uFF1F')
+            }
+            elseif ($task.instruction -match '[\u4E00-\u9FFF]') {
                 $zhCant = [string][char]0x5C4F + [char]0x5E55 + [char]0x4E0A + [char]0x627E + [char]0x4E0D + [char]0x5230
                 $say = $zhCant + [char]0x3002
                 if ($s.target_text) { $say = $zhCant + ' "' + $s.target_text + '"' + [char]0x3002 }
