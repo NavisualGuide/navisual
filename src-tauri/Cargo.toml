@@ -127,6 +127,10 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell_Common",
 ] }
 uiautomation = { version = "0.24.4", features = ["process", "event", "pattern"] }
+# ExecuteScript on the hidden tutorial reader (tutorial::hidden): Tauri's eval returns nothing,
+# and reading the page back through IPC would mean granting a remote page a command. Already in
+# the tree via wry, at the version Tauri's `PlatformWebview::controller()` returns.
+webview2-com = "0.38"
 
 # Faster dev iteration: line-level debug info only (saves link time + PDB size).
 # Full symbols (debug = true) are rarely needed during rapid iteration.

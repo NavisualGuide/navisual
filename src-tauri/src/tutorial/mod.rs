@@ -15,6 +15,11 @@
 
 pub mod digest;
 pub mod entry;
+// Not in test builds: building a window in code compiles in tao's TaskDialogIndirect, which
+// only comctl32 v6 has, and only the app's embedded manifest asks for v6 -- the test exe then
+// fails to start (STATUS_ENTRYPOINT_NOT_FOUND). It needs the app's event loop to run anyway.
+#[cfg(all(windows, not(test)))]
+pub mod hidden;
 #[cfg(all(test, windows))]
 mod eval;
 #[cfg(windows)]
@@ -71,8 +76,35 @@ pub struct ReadPage {
 
 /// Download the page, then its pictures (text read by OCR). Only the page itself can fail; a
 /// picture that cannot be read is skipped.
-pub async fn read_page(address: &str) -> Result<ReadPage, web::ReadError> {
-    let doc = web::read(address).await?;
+///
+/// A public page that refuses the download, or shows its text only after its scripts run, is
+/// read once more in a browser view nobody sees (`hidden`), when `app` is given. The tests and
+/// the eval read without one.
+pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<ReadPage, web::ReadError> {
+    let doc = match web::read(address).await {
+        Ok(doc) => doc,
+        #[cfg(all(windows, not(test)))]
+        Err(e) if app.is_some() && web::browser_might_read(&e) => {
+            let shown = for_log(address);
+            log::info!("[tutorial] {shown}: {e} from the download; reading it in a hidden browser view");
+            match hidden::read(app.expect("checked"), address).await {
+                Ok(doc) => {
+                    log::info!("[tutorial] {shown}: the hidden browser view read it");
+                    doc
+                }
+                // A sign-in page is news; anything else, report what the download met, which says
+                // what the site did (a refusal) rather than what the view saw (little text).
+                Err(web::ReadError::SignIn) => return Err(web::ReadError::SignIn),
+                Err(e2) => {
+                    log::info!("[tutorial] {shown}: the hidden browser view could not read it either ({e2})");
+                    return Err(e);
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    #[cfg(any(not(windows), test))]
+    let _ = app;
     #[cfg(windows)]
     let pictures = {
         let started = std::time::Instant::now();

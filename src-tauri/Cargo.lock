@@ -2703,6 +2703,7 @@ dependencies = [
  "uiautomation",
  "url",
  "uuid",
+ "webview2-com",
  "windows 0.62.2",
 ]
 

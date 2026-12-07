@@ -1,0 +1,178 @@
+//! A public page that refuses a plain download, read in a browser view nobody sees (plan 4.1).
+//!
+//! Lifewire answers a non-browser reader with HTTP 402, CSDN with a 521 and a script to run first,
+//! freedidi with a script redirect. WebView2 is the Edge engine, so it gets the page a person
+//! opening the link would get; nothing is disguised. The view:
+//! - can call nothing in Navisual: no capability names its label (`capabilities/*.json` name
+//!   `panel` and `overlay` only), and Tauri refuses IPC from a remote address no capability lists.
+//!   The page comes back through WebView2's own `ExecuteScript`, not through a command;
+//! - is InPrivate (`incognito`): it shares no cookies with the panel and keeps nothing;
+//! - opens no new windows, downloads nothing, and follows only http(s) addresses;
+//! - is never shown. A verification page (`web::is_verification`) is given `VERIFY_WAIT`, in
+//!   case it is a script check that passes itself; one waiting for a person is reported as the
+//!   refusal it was, with the way out the panel already gives: open it in your own browser;
+//! - is destroyed when the read ends, whichever way it ends.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+use super::web::{self, ReadError};
+use super::TutorialDoc;
+
+/// The whole read, from opening the view to the page's HTML. A challenge page (CSDN's) reloads
+/// within a second or two; a page still not ready after this is not going to be.
+const DEADLINE: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(700);
+const EVAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The same cap as a download, in UTF-16 units rather than bytes; close enough for a cap.
+const MAX_CHARS: usize = 4_000_000;
+/// Text a page has once it has rendered something worth waiting for; below this it is still a
+/// challenge or a spinner.
+const SOME_TEXT: usize = 200;
+/// How long a verification page may stay up before the view gives up on it.
+const VERIFY_WAIT: Duration = Duration::from_secs(8);
+
+/// What the page looks like now: its load state, how much text it shows, and where it ended up.
+const PROBE: &str =
+    "({s: document.readyState, n: ((document.body && document.body.innerText) || '').length, u: location.href, t: document.title})";
+
+#[derive(serde::Deserialize, Debug)]
+struct Probe {
+    s: String,
+    n: usize,
+    u: String,
+    #[serde(default)]
+    t: String,
+}
+
+
+static NEXT: AtomicU32 = AtomicU32::new(1);
+
+/// Destroys the view however the read ends, an early `?` included.
+struct Closing(WebviewWindow);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.destroy() {
+            log::warn!("[tutorial] hidden reader not closed: {e}");
+        }
+    }
+}
+
+pub async fn read(app: &AppHandle, address: &str) -> Result<TutorialDoc, ReadError> {
+    let url = url::Url::parse(address).map_err(|_| ReadError::NotWebPage("not an address".into()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ReadError::NotWebPage(url.scheme().to_string()));
+    }
+    let label = format!("tutorial-reader-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let started = Instant::now();
+    let view = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        .title("Navisual tutorial reader")
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .inner_size(1280.0, 900.0)
+        .incognito(true)
+        .devtools(false)
+        .on_navigation(|u| matches!(u.scheme(), "http" | "https"))
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_download(|_, _| false)
+        .build()
+        .map_err(|e| ReadError::Unreachable(format!("browser view not opened: {e}")))?;
+    let view = Closing(view);
+
+    let mut last: Option<usize> = None;
+    let mut verifying_since: Option<Instant> = None;
+    let mut probes = 0u32;
+    let mut seen: Option<Probe> = None;
+    loop {
+        tokio::time::sleep(POLL).await;
+        probes += 1;
+        match run_js::<Probe>(&view.0, PROBE).await {
+            Ok(p) => {
+                // Ready: loaded, some text, and the same amount as last time (still rendering
+                // otherwise).
+                let ready = p.s == "complete" && p.n >= SOME_TEXT && last == Some(p.n) && !web::is_verification(&p.t);
+                last = Some(p.n);
+                let verifying = web::is_verification(&p.t);
+                seen = Some(p);
+                if ready {
+                    break;
+                }
+                // A script check passes itself within seconds; one still up after this waits for
+                // a person, and the user is waiting too.
+                match (verifying, verifying_since) {
+                    (true, None) => verifying_since = Some(Instant::now()),
+                    (true, Some(t)) if t.elapsed() > VERIFY_WAIT => break,
+                    (false, _) => verifying_since = None,
+                    _ => {}
+                }
+            }
+            Err(e) => log::debug!("[tutorial] hidden reader probe: {e}"),
+        }
+        if started.elapsed() > DEADLINE {
+            break;
+        }
+    }
+    if let Some(p) = seen.as_ref().filter(|p| web::is_verification(&p.t)) {
+        log::info!(
+            "[tutorial] hidden reader: still a verification page after {} ms ({} chars shown), not read",
+            started.elapsed().as_millis(),
+            p.n
+        );
+        return Err(ReadError::Http(403));
+    }
+    let grab = format!("document.documentElement.outerHTML.slice(0, {MAX_CHARS})");
+    let html: String = run_js(&view.0, &grab)
+        .await
+        .map_err(|e| ReadError::Unreachable(format!("browser view gave no page: {e}")))?;
+    let final_url = seen
+        .as_ref()
+        .and_then(|p| url::Url::parse(&p.u).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .unwrap_or_else(|| url::Url::parse(address).expect("parsed above"));
+    log::info!(
+        "[tutorial] hidden reader: {} chars of page, {} chars of text shown, state {}, {} probes, {} ms",
+        html.len(),
+        seen.as_ref().map_or(0, |p| p.n),
+        seen.as_ref().map_or("none", |p| p.s.as_str()),
+        probes,
+        started.elapsed().as_millis()
+    );
+    web::from_html(&html, address, &final_url)
+}
+
+/// Run `js` in the view and read back its JSON-encoded result.
+async fn run_js<T: serde::de::DeserializeOwned>(view: &WebviewWindow, js: &str) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let js = js.to_string();
+    view.with_webview(move |wv| {
+        use webview2_com::{CoTaskMemPWSTR, ExecuteScriptCompletedHandler};
+        // Runs on the UI thread, where WebView2 wants every call; the completion comes back there.
+        let core = match unsafe { wv.controller().CoreWebView2() } {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(Err(format!("no webview: {e}")));
+                return;
+            }
+        };
+        let script = CoTaskMemPWSTR::from(js.as_str());
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
+            let _ = tx.send(hr.map(|_| result).map_err(|e| e.to_string()));
+            Ok(())
+        }));
+        if let Err(e) = unsafe { core.ExecuteScript(*script.as_ref().as_pcwstr(), &handler) } {
+            log::debug!("[tutorial] hidden reader ExecuteScript: {e}");
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    let json = tokio::time::timeout(EVAL_TIMEOUT, rx)
+        .await
+        .map_err(|_| "no answer from the page".to_string())?
+        .map_err(|_| "the page went away".to_string())??;
+    serde_json::from_str(&json).map_err(|e| format!("unreadable answer ({} chars): {e}", json.len()))
+}
+

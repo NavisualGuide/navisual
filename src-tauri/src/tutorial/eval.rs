@@ -66,7 +66,7 @@ async fn digest_the_test_set() {
     let mut pages: Vec<(&Item, ReadPage, u128)> = Vec::new();
     for item in &set {
         let started = Instant::now();
-        match read_page(&item.url).await {
+        match read_page(&item.url, None).await {
             Ok(page) => {
                 let ms = started.elapsed().as_millis();
                 let mut text = page.doc.to_text();

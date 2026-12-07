@@ -141,6 +141,42 @@ pub async fn read(address: &str) -> Result<TutorialDoc, ReadError> {
     } else {
         parse(&html, &final_url)
     };
+    checked(page)
+}
+
+/// A page a browser view already ran (`tutorial::hidden`), through the same parser and the same
+/// checks as a download, so the model sees one kind of document whichever way it was read.
+pub fn from_html(html: &str, address: &str, final_url: &url::Url) -> Result<TutorialDoc, ReadError> {
+    if final_url.as_str() != address && looks_like_sign_in(final_url) {
+        return Err(ReadError::SignIn);
+    }
+    checked(parse(html, final_url))
+}
+
+/// Worth a second try in a browser view: a refusal of non-browser readers, or a page that has
+/// its text only after its scripts run. Not a missing page, a sign-in, or a timeout -- behind the
+/// GFW a blocked site hangs, and trying again would make the user wait twice.
+pub fn browser_might_read(e: &ReadError) -> bool {
+    match e {
+        ReadError::Http(404 | 410 | 401) => false,
+        ReadError::Http(s) => *s >= 400,
+        ReadError::TooLittleText => true,
+        _ => false,
+    }
+}
+
+/// A page that waits for a person: a slider or a CAPTCHA. CSDN showed the view one on
+/// 2026-12-07 after its script check passed ("请进行安全验证(Security Verification)", 208
+/// characters); the digest then called it "not a tutorial", which is the wrong reason and a paid
+/// request. Read by the title, which these pages share across vendors.
+pub fn is_verification(title: &str) -> bool {
+    let t = title.to_lowercase();
+    ["安全验证", "人机验证", "security verification", "captcha", "verify you are human", "are you a robot", "just a moment", "attention required"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
+fn checked(page: Parsed) -> Result<TutorialDoc, ReadError> {
     let len = page.doc.text_len();
     if page.has_password_field && len < 1500 {
         return Err(ReadError::SignIn);
@@ -823,6 +859,47 @@ hundred characters that separates an article element from a stray card somewhere
         }
         assert_eq!(ReadError::Http(404).code(), "tutorial_not_found");
         assert_eq!(ReadError::Http(403).code(), "tutorial_refused");
+    }
+
+    #[test]
+    fn a_browser_view_is_tried_only_where_a_browser_could_get_further() {
+        // Lifewire's 402, CSDN's 521, a 403; and freedidi's script-only page (too little text).
+        for e in [ReadError::Http(402), ReadError::Http(521), ReadError::Http(403), ReadError::TooLittleText] {
+            assert!(browser_might_read(&e), "{e}");
+        }
+        // A missing page stays missing; a sign-in is the user's browser's job (plan 4.1); a
+        // timeout would make the user wait twice.
+        for e in [
+            ReadError::Http(404),
+            ReadError::Http(410),
+            ReadError::Http(401),
+            ReadError::SignIn,
+            ReadError::Unreachable("timed out".into()),
+            ReadError::TooLarge,
+            ReadError::NotWebPage("application/zip".into()),
+        ] {
+            assert!(!browser_might_read(&e), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_verification_page_is_known_by_its_title() {
+        for t in ["请进行安全验证(Security Verification)", "Just a moment...", "Attention Required! | Cloudflare", "hCaptcha"] {
+            assert!(is_verification(t), "{t}");
+        }
+        for t in ["电脑上文件夹如何压缩_CSDN博客", "How to Zip and Unzip Files on Windows 11", ""] {
+            assert!(!is_verification(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_page_the_browser_view_ran_is_checked_like_a_download() {
+        let base = url::Url::parse("https://example.com/a").unwrap();
+        let body = "<html><body><main><h1>Zip files</h1><p>".to_string() + &"Right-click the file. ".repeat(20) + "</p></main></body></html>";
+        assert!(from_html(&body, "https://example.com/a", &base).is_ok());
+        assert_eq!(from_html("<html><body><p>Loading</p></body></html>", "https://example.com/a", &base).err(), Some(ReadError::TooLittleText));
+        let login = url::Url::parse("https://example.com/login?next=/a").unwrap();
+        assert_eq!(from_html(&body, "https://example.com/a", &login).err(), Some(ReadError::SignIn));
     }
 
     /// Reads every saved page in NAVISUAL_TUTORIAL_PAGES (a folder of `.html` files, e.g. the

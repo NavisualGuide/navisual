@@ -4916,8 +4916,9 @@ async fn guide_inner(
         })
         .map(|url| {
             let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "reading" }));
+            let app = app.clone();
             tutorial::Reading(tokio::spawn(async move {
-                let r = tutorial::read_page(&url).await;
+                let r = tutorial::read_page(&url, Some(&app)).await;
                 (url, r)
             }))
         });
