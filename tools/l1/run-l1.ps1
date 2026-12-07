@@ -336,6 +336,17 @@ function Invoke-L1Run($task, [int]$rep) {
 
         if ($s.needs_input) {
             $reply = $task.default_reply
+            # A question that also says to wait ("still loading; wait, and tell me when it shows"):
+            # a person waits first and then says so, which is something done, not another canned
+            # answer. Gemini asked this four times while OrcaSlicer's list loaded, got "follow the
+            # guide" each time at once, and the run stopped as stuck in 79 s (2026-12-06).
+            $waitAsk = (Get-StepActions $s).wait
+            if ($waitAsk) {
+                Write-L1 "wait $waitAsk s -- the question says to wait"
+                Start-Sleep -Seconds $waitAsk
+                $zh = $s.instruction -match '[\u4E00-\u9FFF]'
+                $reply = if ($zh) { [regex]::Unescape('\u6211\u7B49\u4E86\u4E00\u4F1A\u513F\uFF0C\u8BF7\u770B\u73B0\u5728\u7684\u5C4F\u5E55\u3002') } else { 'I waited a while. Please look at the screen now.' }
+            }
             # Questions about what the user did or sees get the follower's honest answer: it did what
             # the step said, at the pointer, and it only knows where the pointer is.
             if ($s.instruction -match '(?i)\b(did you|have you|were you able)\b') { $reply = 'Yes, I did what the last step said, where the pointer was.' }
@@ -343,7 +354,7 @@ function Invoke-L1Run($task, [int]$rep) {
             foreach ($p in @($task.persona)) { if ($p -and $s.instruction -match $p.match) { $reply = $p.reply; break } }
             if (-not $reply) { $reply = 'Whatever is usual is fine.' }
             $replies++
-            $replyRun++
+            if ($waitAsk) { $replyRun = 0 } else { $replyRun++ }
             Write-L1 ("persona: '$reply' " + (Send-PanelText $navPid $reply))
             # A question answered is still a request, so the caps hold here too; and four questions in a
             # row with nothing done between them is a run that will not end. Without this, flash asked

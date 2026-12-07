@@ -862,9 +862,11 @@ function Get-StepActions($step) {
     # goes on. Without this the follower clicked the pointer on OrcaSlicer's "Loading......" text and
     # pressed Next at once, turn after turn, and the model had the window closed as stuck
     # (2026-12-06; its filament list takes ~35 s to load). 15 s, or the step's own number up to 30;
-    # a step with nothing else to do then clicks nothing.
+    # a step with nothing else to do then clicks nothing. Also the formal shao-hou ('please wait a
+    # moment'), which gemini used four times while the same list loaded and the follower read as
+    # a step it could not find (2026-12-06).
     $a.wait = 0
-    if ($ins -match '(?i)\bwait\b|\bgive it\b[^.]{0,30}\bseconds?\b|\u7A0D\u7B49|\u7B49\u5F85|\u7B49\u4E00\u4E0B|\u7B49\u51E0\u79D2|\u7B49\u5B83') {
+    if ($ins -match '(?i)\bwait\b|\bgive it\b[^.]{0,30}\bseconds?\b|\u7A0D\u7B49|\u7A0D\u5019|\u7B49\u5F85|\u7B49\u4E00\u4E0B|\u7B49\u51E0\u79D2|\u7B49\u5B83') {
         $a.wait = 15
         $mw = [regex]::Match($ins, '(?i)\b([0-9]{1,2})\s*(?:s|secs?|seconds?)\b|([0-9]{1,2})\s*\u79D2')
         if ($mw.Success) { $n = [int]("$($mw.Groups[1].Value)$($mw.Groups[2].Value)"); $a.wait = [math]::Min(30, [math]::Max(5, $n)) }

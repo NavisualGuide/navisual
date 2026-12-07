@@ -759,8 +759,17 @@ fn locate_passes(
     // title "Save" x7 and a Word body "2" far from the footer number -- wrong; Blender's outliner
     // "Cylinder" x3 with the box on the 3D object -- either selects it; one GIMP "Cancel" unknown.
     // The hits it leaves alone sit inside a wide box (a row, a field) with an anchor.
+    // An anchor waives that vote only when it sides with the hit: one nearer the model's box
+    // than the hit vouches for the box (OrcaSlicer's two Cancels, 2026-12-06; see
+    // `ocr::anchor_sides_with_box`).
+    let anchor_for_hit = near_anchor
+        && !ai_bbox_img.is_some_and(|ab| {
+            opts.nearby_text
+                .as_deref()
+                .is_some_and(|a| ocr::anchor_sides_with_box(&hit.bbox, &ab, a, target_text, &results))
+        });
     let ai_bbox_disagrees = opts.bbox_decisive
-        && !near_anchor
+        && !anchor_for_hit
         && !near_ai_bbox_raw
         && ai_bbox_img
             .map(|ab| outside_ai_bbox(hit.bbox, ab, img_w, img_h))
