@@ -131,6 +131,58 @@ function Get-PidAt([int]$x, [int]$y) {
     [L1W]::GetWindowThreadProcessId($root, [ref]$rp) | Out-Null
     return $rp
 }
+# A person drags the Navisual panel aside when it covers what a step points at; the follower does
+# the same (founder, 2026-12-07). In the OrcaSlicer runs a dialog's Cancel sat under the panel, the
+# model said so and pointed there, and the follower, which never clicks another app's window, could
+# only stop. The panel goes to another monitor when there is one, else to the far side of this one,
+# and keeps its size. Returns whether the point is now clear of it.
+function Move-PanelAside([int]$NavPid, [int]$X, [int]$Y) {
+    $pw__l1 = Get-PanelWindow $NavPid
+    if (-not $pw__l1) { return $false }
+    $r__l1 = Get-WindowRect $pw__l1.Hwnd
+    $w__l1 = $r__l1.Right - $r__l1.Left; $h__l1 = $r__l1.Bottom - $r__l1.Top
+    Add-Type -AssemblyName System.Windows.Forms
+    $pt__l1 = New-Object System.Drawing.Point $X, $Y
+    $here__l1 = [System.Windows.Forms.Screen]::FromPoint($pt__l1).WorkingArea
+    $other__l1 = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.WorkingArea.Contains($pt__l1) } | Select-Object -First 1
+    if ($other__l1) {
+        $a__l1 = $other__l1.WorkingArea
+        $nx__l1 = $a__l1.Right - $w__l1; $ny__l1 = $a__l1.Top
+        $h__l1 = [math]::Min($h__l1, $a__l1.Height)
+    } else {
+        if ($X -gt ($here__l1.Left + $here__l1.Width / 2)) { $nx__l1 = $here__l1.Left } else { $nx__l1 = $here__l1.Right - $w__l1 }
+        $ny__l1 = $r__l1.Top
+    }
+    [L1W]::MoveWindow($pw__l1.Hwnd, [int]$nx__l1, [int]$ny__l1, $w__l1, $h__l1, $true) | Out-Null
+    Start-Sleep -Milliseconds 500
+    return ((Get-PidAt $X $Y) -ne $NavPid)
+}
+# A person drags the Navisual panel aside when it covers what a step points at; the follower does
+# the same (founder, 2026-12-07). In the OrcaSlicer runs a dialog's Cancel sat under the panel, the
+# model said so and pointed there, and the follower, which never clicks another app's window, could
+# only stop. The panel goes to another monitor when there is one, else to the far side of this one,
+# and keeps its size. Returns whether the point is now clear of it.
+function Move-PanelAside([int]$NavPid, [int]$X, [int]$Y) {
+    $pw__l1 = Get-PanelWindow $NavPid
+    if (-not $pw__l1) { return $false }
+    $r__l1 = Get-WindowRect $pw__l1.Hwnd
+    $w__l1 = $r__l1.Right - $r__l1.Left; $h__l1 = $r__l1.Bottom - $r__l1.Top
+    Add-Type -AssemblyName System.Windows.Forms
+    $pt__l1 = New-Object System.Drawing.Point $X, $Y
+    $here__l1 = [System.Windows.Forms.Screen]::FromPoint($pt__l1).WorkingArea
+    $other__l1 = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.WorkingArea.Contains($pt__l1) } | Select-Object -First 1
+    if ($other__l1) {
+        $a__l1 = $other__l1.WorkingArea
+        $nx__l1 = $a__l1.Right - $w__l1; $ny__l1 = $a__l1.Top
+        $h__l1 = [math]::Min($h__l1, $a__l1.Height)
+    } else {
+        if ($X -gt ($here__l1.Left + $here__l1.Width / 2)) { $nx__l1 = $here__l1.Left } else { $nx__l1 = $here__l1.Right - $w__l1 }
+        $ny__l1 = $r__l1.Top
+    }
+    [L1W]::MoveWindow($pw__l1.Hwnd, [int]$nx__l1, [int]$ny__l1, $w__l1, $h__l1, $true) | Out-Null
+    Start-Sleep -Milliseconds 500
+    return ((Get-PidAt $X $Y) -ne $NavPid)
+}
 function Get-ForegroundPid {
     $fp = [uint32]0
     [L1W]::GetWindowThreadProcessId([L1W]::GetForegroundWindow(), [ref]$fp) | Out-Null

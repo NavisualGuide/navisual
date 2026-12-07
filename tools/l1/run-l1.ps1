@@ -388,6 +388,13 @@ function Invoke-L1Run($task, [int]$rep) {
         $appPids = @([uint32]$targetPid)
         if ($tw) { $appPids += [uint32]$tw.Pid }
         $blocked = $false
+        # The step asks the user to move Navisual's panel out of the way: a person drags it aside.
+        if ([string]$s.instruction -match '(?i)\b(move|drag)\b.{0,40}\bnavisual\b|\bnavisual\b.{0,40}\b(aside|away|out of the way)\b|(\u8BF4\u660E\u9762\u677F|\u6307\u5F15\u9762\u677F|navisual).{0,12}(\u79FB\u5F00|\u62D6\u5F00|\u632A\u5F00|\u79FB\u5230|\u62D6\u5230)') {
+            $pr = $null; if ($tw) { $pr = Get-WindowRect $tw.Hwnd }
+            $mx = 0; $my = 0; if ($pr) { $mx = [int](($pr.Left + $pr.Right) / 2); $my = [int](($pr.Top + $pr.Bottom) / 2) }
+            if ($pr -and (Move-PanelAside $navPid $mx $my)) { Write-L1 "moved the Navisual panel aside -- the step asks for it" } else { Write-L1 "the step asks to move the panel; it could not be moved clear" }
+            $acted = $true
+        }
         if ($a.wait) { Write-L1 "wait $($a.wait) s -- the step says to wait"; Start-Sleep -Seconds $a.wait; $acted = $true }
         $needsTarget = @($a.seq | Where-Object { $_.kind -in 'paste', 'text' }).Count -gt 0
         foreach ($sk in @($a.skipped)) { Write-L1 "skipped text $sk -- no pointer on that field" }
@@ -437,6 +444,7 @@ function Invoke-L1Run($task, [int]$rep) {
             $fx = 0.5; $fy = 0.55
             if ($a.areaClick -eq 'empty') { $fx = 0.25; $fy = 0.75 }
             $ax = [int]($r.Left + ($r.Right - $r.Left) * $fx); $ay = [int]($r.Top + ($r.Bottom - $r.Top) * $fy)
+            if ((Get-PidAt $ax $ay) -eq $navPid -and (Move-PanelAside $navPid $ax $ay)) { Write-L1 "moved the Navisual panel aside: it covered ($ax,$ay)" }
             if ((Get-PidAt $ax $ay) -notin $appPids) { $blocked = $true; Write-L1 "click ($ax,$ay) not sent: another app's window is there" }
             else { Click-Point $ax $ay; $clicks++; $acted = $true }
             if (-not $blocked) { Write-L1 "click ($ax,$ay) in the app's $($a.areaClick) area -- the step names no control" }
@@ -512,6 +520,7 @@ function Invoke-L1Run($task, [int]$rep) {
                     # 2026-10-12). A person who missed types where focus is; the select-all goes.
                     $after = @($after | Where-Object { -not $_.before })
                 }
+                if (-not $blocked -and (Get-PidAt $x $y) -eq $navPid -and (Move-PanelAside $navPid $x $y)) { Write-L1 "moved the Navisual panel aside: it covered ($x,$y)" }
                 if ($blocked -or (Get-PidAt $x $y) -notin $appPids) { $blocked = $true; Write-L1 "click ($x,$y) not sent: another app's window is there (in front: '$(Get-ForegroundTitle)')" }
                 else { Click-Point $x $y -Button $a.button -Double:$a.double -Triple:([bool]$a.triple) -Modifier ([string]$a.clickMod); $clicks++; $acted = $true }
                 if (-not $blocked) { Write-L1 "click ($x,$y) $($a.button)$(if ($a.double) {' double'})$(if ($a.triple) {' triple'})$(if ($a.clickMod) {" with $($a.clickMod)"})" }
