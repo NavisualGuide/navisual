@@ -40,6 +40,48 @@ pub struct GeminiClient {
 }
 
 impl GeminiClient {
+    /// The `thinkingConfig` both requests send (see the comment above its use in
+    /// `send_message`): the shared effort word clamped to Gemini's levels, else the 2.5-era
+    /// budget, else none (the provider's default).
+    fn thinking_config(&self) -> Option<Value> {
+        let minimal_supported = self.model.contains("flash-lite");
+        let level = self.thinking_level.as_deref().map(|l| match l {
+            "none" | "minimal" if minimal_supported => "minimal",
+            "none" | "minimal" => "low",
+            "xhigh" | "max" => "high",
+            other => other,
+        });
+        if let Some(level) = level {
+            log_thinking_once(&format!("thinkingLevel={level}"));
+            Some(json!({ "thinkingLevel": level }))
+        } else if let Some(budget) = self.thinking_budget {
+            log_thinking_once(&format!("thinkingBudget={budget}"));
+            Some(json!({ "thinkingBudget": budget }))
+        } else {
+            log_thinking_once("provider default (no thinkingConfig sent)");
+            None
+        }
+    }
+
+    /// One forced tool call, not streamed (the tutorial digest; `one_call`).
+    pub async fn send_tool_call(&self, messages: &[Value], tool: &Value) -> Result<(Value, u64, u64)> {
+        let payload = crate::ai::one_call::gemini_body(messages, tool, self.thinking_config());
+        let response = self
+            .client
+            .post(format!("{GEMINI_API_BASE}/{}:generateContent", self.model))
+            .header("x-goog-api-key", &self.api_key)
+            .json(&payload)
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Gemini API error ({}): {}", status, response.text().await?);
+        }
+        crate::ai::one_call::gemini_answer(&response.json::<Value>().await?)
+    }
+}
+
+impl GeminiClient {
     pub fn new(
         api_key: String,
         model: String,
@@ -212,25 +254,8 @@ impl GeminiClient {
         // on Flash and Pro the floor is `low`. So the clamp goes UP, not down -- giving a
         // model more thinking than asked costs a little latency, while asking for a level
         // it does not have breaks every request the user makes.
-        let minimal_supported = self.model.contains("flash-lite");
-        let level = self.thinking_level.as_deref().map(|l| match l {
-            "none" | "minimal" if minimal_supported => "minimal",
-            "none" | "minimal" => "low",
-            "xhigh" | "max" => "high",
-            other => other,
-        });
-        if let Some(level) = level {
-            payload["generationConfig"] = json!({
-                "thinkingConfig": { "thinkingLevel": level }
-            });
-            log_thinking_once(&format!("thinkingLevel={level}"));
-        } else if let Some(budget) = self.thinking_budget {
-            payload["generationConfig"] = json!({
-                "thinkingConfig": { "thinkingBudget": budget }
-            });
-            log_thinking_once(&format!("thinkingBudget={budget}"));
-        } else {
-            log_thinking_once("provider default (no thinkingConfig sent)");
+        if let Some(thinking) = self.thinking_config() {
+            payload["generationConfig"] = json!({ "thinkingConfig": thinking });
         }
 
         // H2 (`inspect.rs`): when a frame is offered the model may zoom before it answers, up to

@@ -57,6 +57,28 @@ pub struct OllamaClient {
 }
 
 impl OllamaClient {
+    /// One forced tool call, not streamed (the tutorial digest; `one_call`): structured output
+    /// against the tool's schema, falling back to plain JSON for an Ollama too old to take one,
+    /// as the guidance request does.
+    pub async fn send_tool_call(&self, messages: &[Value], tool: &Value, max_tokens: u32) -> Result<(Value, u64, u64)> {
+        use crate::ai::one_call;
+        let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
+        let schema = tool["function"]["parameters"].clone();
+        let body = |format: Value| one_call::ollama_body(&self.model, messages, tool, true, format, max_tokens);
+        let mut response = self.client.post(&url).json(&body(schema)).send().await?;
+        if !response.status().is_success() {
+            log::warn!("Ollama rejected the JSON-schema format (status {}); retrying with format=json", response.status());
+            response = self.client.post(&url).json(&body(json!("json"))).send().await?;
+        }
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Ollama API error ({}): {}", status, response.text().await?);
+        }
+        one_call::ollama_answer(&response.json::<Value>().await?)
+    }
+}
+
+impl OllamaClient {
     pub fn new(base_url: String, model: String, timeout_sec: u64) -> Result<Self> {
         let mut headers = header::HeaderMap::new();
         headers.insert(

@@ -684,7 +684,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.openSource": "打开网页",
   "tut.askText": "把 {host} 上的网页当教程，按它一步步带你吗？",
   "tut.askRead": "当教程读",
-  "tut.askSkip": "只是要去这个网址",
+  "tut.askSkip": "只是提到了这个网址",
   "tut.riskInstall": "会安装软件",
   "tut.riskSecurity": "会关闭安全设置",
   "tut.riskDelete": "会删除东西",

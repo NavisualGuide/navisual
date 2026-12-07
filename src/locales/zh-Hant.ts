@@ -685,7 +685,7 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "tut.openSource": "開啟網頁",
   "tut.askText": "把 {host} 上的網頁當教學，按它一步步帶你嗎？",
   "tut.askRead": "當教學讀",
-  "tut.askSkip": "只是要去這個網址",
+  "tut.askSkip": "只是提到了這個網址",
   "tut.riskInstall": "會安裝軟體",
   "tut.riskSecurity": "會關閉安全設定",
   "tut.riskDelete": "會刪除東西",

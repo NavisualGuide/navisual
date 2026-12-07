@@ -79,6 +79,47 @@ pub struct DeepSeekClient {
 }
 
 impl DeepSeekClient {
+    /// One forced tool call, not streamed (the tutorial digest; `one_call`). OpenAI goes through
+    /// the Responses API with a real tool, as its guidance does; DeepSeek, Qwen and Custom in
+    /// JSON mode, as their guidance does. DeepSeek's text-only models get no pictures.
+    pub async fn send_tool_call(&self, messages: &[Value], tool: &Value, max_tokens: u32) -> Result<(Value, u64, u64)> {
+        use crate::ai::one_call;
+        if self.name == "OpenAI" {
+            let (instructions, input) = messages_to_responses_input(messages);
+            let payload = one_call::responses_body(&self.model, instructions, input, tool, self.reasoning_effort.as_deref());
+            let response = self
+                .client
+                .post("https://api.openai.com/v1/responses")
+                .bearer_auth(&self.api_key)
+                .json(&payload)
+                .send()
+                .await?;
+            let status = response.status();
+            if !status.is_success() {
+                bail!("OpenAI API error ({}): {}", status, response.text().await?);
+            }
+            return one_call::responses_answer(&response.json::<Value>().await?);
+        }
+        let images = self.name != "DeepSeek" || takes_images(&self.model);
+        let cap = (self.name != "DeepSeek").then_some(max_tokens);
+        let mut payload = one_call::chat_json_body(&self.model, messages, tool, images, self.name != "Custom", cap);
+        // Qwen thinks with any effort word set but none/minimal, and thinking ran omni-flash past
+        // the 90 s timeout on 6 of 9 test pages (5,000+ output tokens on a short page, 2026-12-07).
+        // Copying a page into steps needs no reasoning (founder, 2026-12-05, on Smart's digest),
+        // so the digest turns it off whatever the guidance uses.
+        if self.name == "Qwen" {
+            payload["enable_thinking"] = json!(false);
+        }
+        let response = self.client.post(&self.base_url).bearer_auth(&self.api_key).json(&payload).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("{} API error ({}): {}", self.name, status, response.text().await?);
+        }
+        one_call::chat_answer(&response.json::<Value>().await?, &self.name)
+    }
+}
+
+impl DeepSeekClient {
     pub fn new(
         api_key: String,
         model: String,

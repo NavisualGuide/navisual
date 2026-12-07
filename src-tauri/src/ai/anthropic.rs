@@ -22,6 +22,19 @@ pub struct AnthropicClient {
 }
 
 impl AnthropicClient {
+    /// One forced tool call, not streamed (the tutorial digest; `one_call`).
+    pub async fn send_tool_call(&self, messages: &[Value], tool: &Value, max_tokens: u32) -> Result<(Value, u64, u64)> {
+        let payload = crate::ai::one_call::anthropic_body(&self.model, messages, tool, max_tokens);
+        let response = self.client.post(ANTHROPIC_API_URL).json(&payload).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Anthropic API error ({}): {}", status, response.text().await?);
+        }
+        crate::ai::one_call::anthropic_answer(&response.json::<Value>().await?)
+    }
+}
+
+impl AnthropicClient {
     pub fn new(api_key: String, model: String, timeout_sec: u64) -> Result<Self> {
         let mut headers = header::HeaderMap::new();
         headers.insert("x-api-key", header::HeaderValue::from_str(&api_key)?);

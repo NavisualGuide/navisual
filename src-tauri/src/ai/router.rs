@@ -609,9 +609,9 @@ impl AiRouter {
     }
 
     /// One forced tool call outside the guidance loop -- the tutorial digest -- returning the
-    /// tool's arguments and the (input, output) tokens. Managed only for now; the other provider
-    /// clients get it before the feature ships (tutorial-input-plan.md 8, design decision 8), and
-    /// until then the caller falls back to the page text. `tier` overrides the paid tier.
+    /// tool's arguments and the (input, output) tokens. Every provider client sends it, each the
+    /// way it already answers a schema (`one_call`; design decision 8). `tier` overrides the paid
+    /// tier on the managed relay and means nothing elsewhere.
     pub async fn send_tool_request(
         &mut self,
         messages: Vec<serde_json::Value>,
@@ -624,7 +624,20 @@ impl AiRouter {
                 c.ensure_token().await.map_err(redact::request_urls)?;
                 c.send_tool_call(messages, tool, max_tokens, tier).await.map_err(redact::request_urls)?
             }
-            _ => bail!("no tool request for provider '{}' in this build", self.config.api_provider),
+            Some(ApiClient::Anthropic(c)) => {
+                c.send_tool_call(&messages, &tool, max_tokens).await.map_err(redact::request_urls)?
+            }
+            Some(ApiClient::Gemini(c)) => c.send_tool_call(&messages, &tool).await.map_err(redact::request_urls)?,
+            Some(ApiClient::Ollama(c)) => {
+                c.send_tool_call(&messages, &tool, max_tokens).await.map_err(redact::request_urls)?
+            }
+            Some(ApiClient::DeepSeek(c))
+            | Some(ApiClient::OpenAI(c))
+            | Some(ApiClient::Qwen(c))
+            | Some(ApiClient::Custom(c)) => {
+                c.send_tool_call(&messages, &tool, max_tokens).await.map_err(redact::request_urls)?
+            }
+            None => bail!("No API client configured for provider '{}'", self.config.api_provider),
         };
         let provider = self.config.api_provider.clone();
         let model = self.get_managed_routed_model().unwrap_or_else(|| self.active_model());

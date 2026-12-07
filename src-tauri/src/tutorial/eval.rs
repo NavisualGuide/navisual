@@ -8,10 +8,13 @@
 //! feedback rows. Every answer is kept whole in the results file, so scoring can change later
 //! without paying again.
 //!
+//! A `provider:model` entry (`gemini:gemini-3.8-flash`) goes instead through that BYOK client's
+//! own request (`ai::one_call`), on the installed app's key, with no stand-in.
+//!
 //! Test-only and `#[ignore]`d. Env:
-//!   NAVISUAL_EVAL_RELAY_URL  the stand-in, http://127.0.0.1:<port>
+//!   NAVISUAL_EVAL_RELAY_URL  the stand-in, http://127.0.0.1:<port> (managed entries only)
 //!   NAVISUAL_DIGEST_SET      a JSON file: [{"id": "...", "url": "..."}]
-//!   NAVISUAL_DIGEST_MODELS   comma-separated, e.g. gemini-3.8-flash,gpt-6-luna
+//!   NAVISUAL_DIGEST_MODELS   comma-separated, e.g. gemini-3.8-flash,gpt-6-luna,deepseek:deepseek-flash
 //!   NAVISUAL_DIGEST_ROUNDS   default 1
 //!   NAVISUAL_DIGEST_OUT      the results file (JSON lines, appended)
 //!   NAVISUAL_DIGEST_TEXT_ONLY=1  attach no pictures (their machine-read text still goes)
@@ -41,11 +44,13 @@ fn env(key: &str) -> String {
 #[tokio::test]
 #[ignore]
 async fn digest_the_test_set() {
-    let relay = env("NAVISUAL_EVAL_RELAY_URL");
-    assert!(
-        relay.starts_with("http://127.0.0.1:") || relay.starts_with("http://localhost:"),
-        "the digest check runs against the stand-in on this machine only, got {relay:?}"
-    );
+    let relay = std::env::var("NAVISUAL_EVAL_RELAY_URL").ok();
+    if let Some(relay) = &relay {
+        assert!(
+            relay.starts_with("http://127.0.0.1:") || relay.starts_with("http://localhost:"),
+            "the digest check runs against the stand-in on this machine only, got {relay:?}"
+        );
+    }
     let set: Vec<Item> = serde_json::from_str(&std::fs::read_to_string(env("NAVISUAL_DIGEST_SET")).expect("set file"))
         .expect("set json");
     let models: Vec<String> = env("NAVISUAL_DIGEST_MODELS").split(',').map(|s| s.trim().to_string()).collect();
@@ -91,9 +96,29 @@ async fn digest_the_test_set() {
     let run_id = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     for model in &models {
         let mut config = Config::load(Some(&env_path));
-        config.api_provider = "managed".into();
-        config.supabase_url = Some(relay.clone());
-        config.managed_model = model.clone();
+        match model.split_once(':') {
+            // `provider:model`: the BYOK client's own request, on the installed app's key.
+            Some((provider, name)) => {
+                config.api_provider = provider.to_string();
+                let field = match provider {
+                    "anthropic" => &mut config.anthropic_model,
+                    "gemini" => &mut config.gemini_model,
+                    "openai" => &mut config.openai_model,
+                    "deepseek" => &mut config.deepseek_model,
+                    "qwen" => &mut config.qwen_model,
+                    "ollama" => &mut config.ollama_model,
+                    "custom" => &mut config.custom_model,
+                    other => panic!("unknown provider {other:?} in {model:?}"),
+                };
+                *field = name.to_string();
+            }
+            None => {
+                let relay = relay.clone().expect("a managed model needs NAVISUAL_EVAL_RELAY_URL");
+                config.api_provider = "managed".into();
+                config.supabase_url = Some(relay);
+                config.managed_model = model.clone();
+            }
+        }
         let mut router = AiRouter::new(config, CostTracker::new(None), SessionManager::new(session_dir.clone()), None);
         for round in 1..=rounds {
             for (item, page, read_ms) in &pages {

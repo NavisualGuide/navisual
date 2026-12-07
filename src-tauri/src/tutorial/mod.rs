@@ -136,22 +136,23 @@ impl ReadPage {
 /// with the tutorial for the session to keep ([`route::Followed`], carried by later turns); a help
 /// page's facts the same way, when the digest model judges the page worth keeping;
 /// nothing when the digest says nothing on the page would help (the address stays in the request);
-/// or the page text, as in phase 0, when no digest can be had -- a provider without the request
-/// yet, or no usable answer twice (plan 3.6: one retry). Only a digest is kept for later turns.
+/// or the page text, as in phase 0, when no digest can be had -- no usable answer twice (plan 3.6:
+/// one retry). Only a digest is kept for later turns. Every provider digests (`ai::one_call`).
 pub async fn first_turn_block(
     router: &mut crate::ai::router::AiRouter,
     page: &ReadPage,
 ) -> (String, Option<route::Followed>, Outcome) {
     let url = &page.doc.source.url;
-    if router.config.api_provider != "managed" {
-        log::info!("[tutorial] no digest for provider '{}' yet; the page text goes instead", router.config.api_provider);
-        return (stopgap_prompt(&page.doc), None, Outcome::NotDigested);
-    }
     let pictures = page.picture_inputs();
     let attached = pictures.iter().filter(|p| p.jpeg.is_some()).count();
-    let tier = digest_tier(&router.config.managed_tier);
+    let managed = router.config.api_provider == "managed";
+    let tier = if managed { digest_tier(&router.config.managed_tier) } else { None };
     if let Some(t) = tier {
         log::info!("[tutorial] digest on the {t} tier (session tier {})", router.config.managed_tier);
+    }
+    if !managed {
+        // Says which model digests: on BYOK it is the user's own, paid by them.
+        log::info!("[tutorial] digest by {} {}", router.config.api_provider, router.active_model());
     }
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
@@ -201,8 +202,7 @@ pub enum Outcome {
     Ready,
     /// The digest judged the page not worth following: guided as an ordinary task.
     NotTutorial,
-    /// No digest (a provider without the request yet, or no usable answer twice): the page text
-    /// went with the first request only.
+    /// No digest (no usable answer twice): the page text went with the first request only.
     NotDigested,
 }
 

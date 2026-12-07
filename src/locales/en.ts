@@ -708,7 +708,7 @@ export const en = {
   "tut.openSource": "Open the page",
   "tut.askText": "Read the page on {host} as a tutorial to follow?",
   "tut.askRead": "Read it as a tutorial",
-  "tut.askSkip": "It's only where to go",
+  "tut.askSkip": "I only mentioned it",
   "tut.riskInstall": "installs software",
   "tut.riskSecurity": "turns off a security setting",
   "tut.riskDelete": "deletes something",
