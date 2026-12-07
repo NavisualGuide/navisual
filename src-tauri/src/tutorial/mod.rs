@@ -262,12 +262,14 @@ each one stands, and a picture inside the page shown on screen is never a target
 /// What to say when the page could not be read, so the model does not guess its content. The panel
 /// has already said why and how to paste the steps (`tutorial_stage`); the model repeating it gave
 /// the user the same sentence twice and a turn with no step (live check, 2026-12-07). The way out
-/// is the ordinary task (plan 3.6).
+/// is to go on as if the page had not been named (plan 3.6): the ordinary task on turn 1, the
+/// tutorial already followed when it came mid-task (plan 3.4).
 pub fn stopgap_failure(address: &str, why: &str) -> String {
     format!(
         "[Tutorial page] The user named {}, but it could not be read ({why}). You have not seen its \
 content: do not guess what it says. The user has already been told it could not be read and how to \
-paste its steps; do not repeat that. Guide the task from the screen as an ordinary task.\n\n",
+paste its steps; do not repeat that. Go on guiding the task from the screen as if the page had not been \
+named.\n\n",
         for_log(address)
     )
 }

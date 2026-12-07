@@ -2654,6 +2654,14 @@ mod prompt_assembly_tests {
         let mut old = serde_json::to_value(&s).unwrap();
         old.as_object_mut().unwrap().remove("tutorial");
         assert!(serde_json::from_value::<crate::ai::session::Session>(old).unwrap().tutorial.is_none());
+        // A tutorial sent mid-task replaces this one (`tutorial_for_turn`): its block comes out of
+        // the context already built for the turn, and the kept notes after it stay.
+        s.add_kept(&["Code 4417".into()]);
+        let ctx = with_session_memory("[CTX]".into(), Some(&s), false, false);
+        let stale = s.tutorial.as_ref().unwrap().turn_block();
+        let without = ctx.replacen(&stale, "", 1);
+        assert!(!without.contains("[Tutorial]") && !without.contains("Open Edit"), "{without}");
+        assert!(without.starts_with("[CTX]") && without.contains("Code 4417"), "{without}");
     }
 }
 
@@ -4874,12 +4882,13 @@ async fn guide_inner(
     // click left behind — read it before this request changes anything.
     resolve_pending_candidates(&app, &state, false).await;
     let is_next_requery = is_machine_continuation(&task);
-    // A web address in a new task: read that page on this machine while the screen is
-    // captured, and put its text in front of the first request (tutorial/). Only the typed task
-    // is logged; the page travels with the AI request alone. A known tutorial site is read; any
-    // other public page only when the user answered the panel's question with "read it"
-    // (`tutorial_entry`, plan 3.5); the user's own network never.
-    let tutorial_fetch = (!task.is_empty() && !is_reply && !is_next_requery)
+    // A web address in a new task, or in a reply the user typed mid-task (plan 3.4): read that
+    // page on this machine while the screen is captured, and put it in front of this request
+    // (tutorial/). Only the typed text is logged; the page travels with the AI request alone. A
+    // known tutorial site is read; any other public page only when the user answered the panel's
+    // question with "read it" (`tutorial_entry`, plan 3.5); the user's own network never. A
+    // continuation with no typed text (Next, Autopilot) never reads one.
+    let tutorial_fetch = (!task.is_empty() && !is_next_requery)
         .then(|| tutorial::entry::find_urls(&task).into_iter().next())
         .flatten()
         .and_then(|url| {
@@ -4887,7 +4896,7 @@ async fn guide_inner(
             let shown = tutorial::for_log(&url);
             match (entry, tutorial_choice.as_deref()) {
                 (_, Some("skip")) => {
-                    log::info!("[tutorial] {shown}: the user said it is only an address to go to");
+                    log::info!("[tutorial] {shown}: the user said they only mentioned it");
                     None
                 }
                 (tutorial::entry::Entry::Read, _) => Some(url),
@@ -5597,12 +5606,16 @@ async fn guide_inner(
             let g = state.guidance.lock();
             g.state_summary.clone()
         };
-        let prompt = compose_reply_prompt(
-            &task,
-            &window_context,
-            &original_task,
-            reply_sample.as_deref(),
-            &voice_language,
+        // A page named in a typed reply (plan 3.4) goes in front, as on turn 1. When it replaces
+        // the tutorial being followed, this turn's context loses the old list it already carries.
+        let (page, stale) = tutorial_for_turn(&app, &mut router, tutorial_fetch, true).await;
+        let window_context = match stale {
+            Some(old) => window_context.replacen(&old, "", 1),
+            None => window_context,
+        };
+        let prompt = format!(
+            "{page}{}",
+            compose_reply_prompt(&task, &window_context, &original_task, reply_sample.as_deref(), &voice_language)
         );
         (
             router
@@ -5616,36 +5629,7 @@ async fn guide_inner(
         // Anchor on `task` itself at the tail so a short request can't be out-shouted by a screen
         // full of another language — the user's language ≠ app-UI-language case.
         // A tutorial page goes in FRONT, so the request and the language anchors keep the tail.
-        let page = match tutorial_fetch {
-            Some(mut h) => match (&mut h.0).await {
-                Ok((url, Ok(page))) => {
-                    log::info!(
-                        "[tutorial] read {} chars, {} images from {} (title {:?})",
-                        page.doc.text_len(),
-                        page.doc.images().count(),
-                        tutorial::for_log(&url),
-                        page.doc.source.title
-                    );
-                    let (block, followed, outcome) = tutorial::first_turn_block(&mut router, &page).await;
-                    if let (Some(f), Some(session)) = (followed, router.session_manager.current_session.as_mut()) {
-                        session.tutorial = Some(f);
-                    }
-                    tutorial_stage_done(&app, outcome.code());
-                    block
-                }
-                Ok((url, Err(e))) => {
-                    log::warn!("[tutorial] could not read {}: {e} [{}]", tutorial::for_log(&url), e.code());
-                    tutorial_stage_done(&app, e.code());
-                    tutorial::stopgap_failure(&url, &e.to_string())
-                }
-                Err(e) => {
-                    log::warn!("[tutorial] fetch task failed: {e}");
-                    tutorial_stage_done(&app, "tutorial_unreachable");
-                    String::new()
-                }
-            },
-            None => String::new(),
-        };
+        let (page, _) = tutorial_for_turn(&app, &mut router, tutorial_fetch, false).await;
         let prompt = format!(
             "{page}{}",
             compose_turn1_prompt(&task, &window_context, reply_sample.as_deref(), &voice_language)
@@ -7730,6 +7714,61 @@ fn ask_answers_yes() -> bool {
 /// unless the code is `tutorial_ready`, says in one line what happened (codes translated there).
 fn tutorial_stage_done(app: &AppHandle, code: &str) {
     let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "done", "code": code }));
+}
+
+/// The page read alongside the capture, made into what goes in front of this request
+/// (`tutorial::first_turn_block`), with the panel told how it ended. Turn 1 and a typed reply
+/// mid-task (plan 3.4) both come here. A page that was read and meant to be followed -- digested,
+/// or sent as text when no digest could be had -- replaces the tutorial the session followed;
+/// the replaced one's block is returned, since this turn's context already carries it and must
+/// lose it. A page that could not be read, or is not a tutorial, leaves the old one in place.
+async fn tutorial_for_turn(
+    app: &AppHandle,
+    router: &mut ai::router::AiRouter,
+    reading: Option<tutorial::Reading>,
+    mid_task: bool,
+) -> (String, Option<String>) {
+    let Some(mut h) = reading else { return (String::new(), None) };
+    match (&mut h.0).await {
+        Ok((url, Ok(page))) => {
+            log::info!(
+                "[tutorial] read {} chars, {} images from {} (title {:?}){}",
+                page.doc.text_len(),
+                page.doc.images().count(),
+                tutorial::for_log(&url),
+                page.doc.source.title,
+                if mid_task { ", sent mid-task" } else { "" }
+            );
+            let (mut block, followed, outcome) = tutorial::first_turn_block(router, &page).await;
+            tutorial_stage_done(app, outcome.code());
+            if outcome == tutorial::Outcome::NotTutorial {
+                return (block, None);
+            }
+            if mid_task && outcome == tutorial::Outcome::Ready {
+                block.push_str(
+                    "The user sent this page in the middle of the task, so some of it may already be \
+done: work out from the screen and the conversation where they are.\n\n",
+                );
+            }
+            let Some(session) = router.session_manager.current_session.as_mut() else { return (block, None) };
+            let old = std::mem::replace(&mut session.tutorial, followed);
+            let stale = old.map(|o| {
+                log::info!("[tutorial] {} replaces {}", tutorial::for_log(&url), o.url);
+                o.turn_block()
+            });
+            (block, stale.filter(|b| !b.is_empty()))
+        }
+        Ok((url, Err(e))) => {
+            log::warn!("[tutorial] could not read {}: {e} [{}]", tutorial::for_log(&url), e.code());
+            tutorial_stage_done(app, e.code());
+            (tutorial::stopgap_failure(&url, &e.to_string()), None)
+        }
+        Err(e) => {
+            log::warn!("[tutorial] fetch task failed: {e}");
+            tutorial_stage_done(app, "tutorial_unreachable");
+            (String::new(), None)
+        }
+    }
 }
 
 #[derive(serde::Serialize)]

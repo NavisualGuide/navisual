@@ -362,7 +362,7 @@ See the LICENSE file in the root of this repository for complete details.
   let tutorialExpanded = $state(false);
   // A new task named a page off the known list: asked before anything is sent (plan 3.5), so
   // no request is spent and the first step never comes before the tutorial.
-  let tutorialAsk = $state<{ host: string; task: string; userEntryId: number; prevPhase: AppPhase } | null>(null);
+  let tutorialAsk = $state<{ host: string; task: string; isReply: boolean; userEntryId: number; prevPhase: AppPhase } | null>(null);
   // From the page being fetched until its digest is back: the thinking line says so.
   let tutorialReading = $state(false);
   let tutorialRiskyCount = $derived(tutorialCard ? tutorialCard.steps.filter((s) => s.risk.length > 0).length : 0);
@@ -3391,13 +3391,12 @@ See the LICENSE file in the root of this repository for complete details.
     const prevPhase = phase;
     tutorialAsk = null; // a new message supersedes an unanswered question
     const userEntryId = await addToHistory("user", taskText);
-    // A new task naming a page off the known list: ask first, send nothing yet (plan 3.5).
-    if (!isReply) {
-      const entry = await invoke<{ entry: string; host: string } | null>("tutorial_entry", { task: taskText }).catch(() => null);
-      if (entry?.entry === "ask") {
-        tutorialAsk = { host: entry.host, task: taskText, userEntryId, prevPhase };
-        return;
-      }
+    // A message naming a page off the known list -- a new task or a typed reply mid-task (plan
+    // 3.4): ask first, send nothing yet (plan 3.5).
+    const entry = await invoke<{ entry: string; host: string } | null>("tutorial_entry", { task: taskText }).catch(() => null);
+    if (entry?.entry === "ask") {
+      tutorialAsk = { host: entry.host, task: taskText, isReply, userEntryId, prevPhase };
+      return;
     }
     await sendGuide(taskText, isReply, prevPhase, userEntryId, null);
   }
@@ -3409,7 +3408,7 @@ See the LICENSE file in the root of this repository for complete details.
     tutorialAsk = null;
     // The click on the question took focus; hand it back, as a submit does.
     invoke("focus_target_window").catch(() => {});
-    await sendGuide(ask.task, false, ask.prevPhase, ask.userEntryId, choice);
+    await sendGuide(ask.task, ask.isReply, ask.prevPhase, ask.userEntryId, choice);
   }
 
   // "Not a tutorial": the list stops riding along; the task goes on as an ordinary one.
