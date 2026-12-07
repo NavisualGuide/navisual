@@ -31,7 +31,8 @@ use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOTOWNER,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint,
+    GA_ROOT, GA_ROOTOWNER,
     GWL_STYLE, GW_CHILD, GW_HWNDNEXT, GW_OWNER, WS_CAPTION, WS_POPUP,
 };
 
@@ -1474,6 +1475,108 @@ pub fn verify_context_element(snap: &super::ContextElement) -> (Option<Rect>, St
         }),
         "verified".to_string(),
     )
+}
+
+/// The label a small control really has, when its accessible name belongs to some other text.
+///
+/// OrcaSlicer's Create Filament dialog (a web page in a WebView) names each checkbox and radio
+/// after the text BEFORE it: the checkbox under "Vendor" is called "Vendor", the first radio
+/// "Filament Preset" (the row's caption), the second "Create Based on Current Filament" (the
+/// first radio's text). A search by name then lands on the wrong control, and the pointer sat on
+/// the checkbox for "type into Vendor" in the founder's own tests (2026-12-06/07).
+///
+/// What a person reads as a toggle's label is the text right beside it. So: for a control of
+/// toggle size, read the Text element just to its right on the same row; when that text is not
+/// the control's name, AND the control's name is itself the name of a Text element elsewhere in
+/// the window, the name is borrowed and the text beside it is the label. Both must hold: an icon
+/// button whose name differs from a neighbouring caption ("Bold" beside "Font size") has no Text
+/// named "Bold" anywhere, and keeps its name. No app identity (rule 16): two UIA reads, any app.
+///
+/// `Some(label)` when the name is borrowed; `None` when it is the control's own, or unknown.
+pub fn borrowed_toggle_label(control: Rect, name: &str) -> Option<String> {
+    if control.width == 0 || control.height == 0 || control.width > 32 || control.height > 32 {
+        return None;
+    }
+    let own = context_display_name(name).to_lowercase();
+    if own.is_empty() {
+        return None;
+    }
+    let automation = UIAutomation::new().ok()?;
+    let top = control.y;
+    let bottom = control.y + control.height as i32;
+    let cy = top + control.height as i32 / 2;
+    let right = control.x + control.width as i32;
+    let reach = (control.width as i32 * 3 / 2).max(24);
+    // The control must be what is on screen at its own centre: one scrolled out of a list keeps
+    // its rect, and the row read beside it is then some other text ("Select visible" beside a
+    // vendor checkbox scrolled under the toolbar, OrcaSlicer's filament picker, 2026-12-07).
+    let cx = control.x + control.width as i32 / 2;
+    let at_centre = automation.element_from_point(Point::new(cx, cy)).ok()?;
+    let r = at_centre.get_bounding_rectangle().ok()?;
+    if (r.get_left() - control.x).abs() > 2
+        || (r.get_top() - control.y).abs() > 2
+        || (r.get_width() - control.width as i32).abs() > 2
+        || (r.get_height() - control.height as i32).abs() > 2
+    {
+        return None;
+    }
+    let mut label: Option<String> = None;
+    for dx in [6, reach / 2, reach] {
+        let Ok(el) = automation.element_from_point(Point::new(right + dx, cy)) else {
+            continue;
+        };
+        if !matches!(el.get_control_type(), Ok(ControlType::Text)) {
+            continue;
+        }
+        let text = context_display_name(&el.get_name().unwrap_or_default());
+        if text.is_empty() {
+            continue;
+        }
+        let Ok(r) = el.get_bounding_rectangle() else {
+            continue;
+        };
+        let (l, t, b) = (r.get_left(), r.get_top(), r.get_top() + r.get_height());
+        // Starts beside the control (not a text the point merely falls inside of, running in
+        // from the left), and shares its row.
+        if l < right - 2 || l > right + reach || b <= top || t >= bottom {
+            continue;
+        }
+        label = Some(text);
+        break;
+    }
+    let label = label?;
+    let l = label.to_lowercase();
+    // The name is the control's own when its label is that name or starts with it ("Wrap" beside
+    // "Wrap text"). A word inside the label is not: "Vendor" sits in "Can't find vendor I want",
+    // and is the caption above.
+    if l.starts_with(&own) || own.starts_with(&l) {
+        return None;
+    }
+    // Is the control's name some other text's? Searched in the control's own top-level window.
+    let root_hwnd = unsafe {
+        let h = WindowFromPoint(windows::Win32::Foundation::POINT { x: control.x + 2, y: cy });
+        GetAncestor(h, GA_ROOT)
+    };
+    if root_hwnd.0.is_null() {
+        return None;
+    }
+    let root = automation.element_from_handle(root_hwnd.into()).ok()?;
+    let wanted = own.clone();
+    let elsewhere = automation
+        .create_matcher()
+        .from_ref(&root)
+        .depth(30)
+        .timeout(100)
+        .filter_fn(Box::new(move |el: &UIElement| {
+            let n = el.get_name().unwrap_or_default();
+            if n.is_empty() || context_display_name(&n).to_lowercase() != wanted {
+                return Ok(false);
+            }
+            Ok(matches!(el.get_control_type(), Ok(ControlType::Text)))
+        }))
+        .find_first()
+        .is_ok();
+    elsewhere.then_some(label)
 }
 
 /// Our own process ID (for "foreground is us" detection).
@@ -3630,6 +3733,85 @@ mod tests {
             super::window_class_is_chromium(hwnd),
             "expected a Chromium (child) window to be detected"
         );
+    }
+
+    // Live diagnostic: every toggle-sized control in a window, and what `borrowed_toggle_label`
+    // makes of its name. Made for OrcaSlicer's Create Filament dialog (2026-12-07). The window
+    // must be on top: the label is read by point. Pass its handle (decimal) in NAVISUAL_TEST_HWND.
+    // Run: $env:NAVISUAL_TEST_HWND=<hwnd>; cargo test --lib borrowed_label_live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn borrowed_label_live() {
+        use super::{ControlType, Rect, UIElement};
+        use uiautomation::UIAutomation;
+        use windows::Win32::Foundation::HWND;
+        let hwnd_raw: usize = std::env::var("NAVISUAL_TEST_HWND")
+            .expect("set NAVISUAL_TEST_HWND")
+            .parse()
+            .expect("decimal hwnd");
+        let automation = UIAutomation::new().unwrap();
+        let root = automation
+            .element_from_handle(HWND(hwnd_raw as *mut core::ffi::c_void).into())
+            .unwrap();
+        let els = automation
+            .create_matcher()
+            .from_ref(&root)
+            .depth(40)
+            .timeout(3000)
+            .filter_fn(Box::new(|el: &UIElement| {
+                let Ok(r) = el.get_bounding_rectangle() else {
+                    return Ok(false);
+                };
+                let small = r.get_width() > 0 && r.get_width() <= 32 && r.get_height() > 0 && r.get_height() <= 32;
+                Ok(small && !matches!(el.get_control_type(), Ok(ControlType::Text)))
+            }))
+            .find_all()
+            .unwrap_or_default();
+        eprintln!("{} toggle-sized controls", els.len());
+        if let Ok(names) = std::env::var("NAVISUAL_TEST_NAMES") {
+            for want in names.split('|') {
+                let w = want.to_string();
+                let found = automation
+                    .create_matcher()
+                    .from_ref(&root)
+                    .depth(40)
+                    .timeout(2000)
+                    .filter_fn(Box::new(move |el: &UIElement| Ok(el.get_name().unwrap_or_default() == w)))
+                    .find_all()
+                    .unwrap_or_default();
+                for el in &found {
+                    eprintln!("  named {want:?}: {:?} {:?}", el.get_control_type(), el.get_bounding_rectangle());
+                }
+            }
+        }
+        if let Ok(pts) = std::env::var("NAVISUAL_TEST_POINTS") {
+            for pt in pts.split(';') {
+                let v: Vec<i32> = pt.split(',').filter_map(|x| x.parse().ok()).collect();
+                if let Ok(el) = automation.element_from_point(uiautomation::types::Point::new(v[0], v[1])) {
+                    eprintln!("  at {pt}: {:?} {:?} {:?}", el.get_control_type(), el.get_name(), el.get_bounding_rectangle());
+                }
+            }
+        }
+        for el in &els {
+            let name = el.get_name().unwrap_or_default();
+            let r = el.get_bounding_rectangle().unwrap();
+            let rect = Rect {
+                x: r.get_left(),
+                y: r.get_top(),
+                width: r.get_width() as u32,
+                height: r.get_height() as u32,
+            };
+            let t = std::time::Instant::now();
+            let got = super::borrowed_toggle_label(rect, &name);
+            eprintln!(
+                "  {:?} name={:?} at {:?} -> {:?} ({} ms)",
+                el.get_control_type(),
+                name,
+                rect,
+                got,
+                t.elapsed().as_millis()
+            );
+        }
     }
 
     // Live diagnostic against a running Lightroom — not part of CI.

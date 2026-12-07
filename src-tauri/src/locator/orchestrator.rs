@@ -147,6 +147,34 @@ pub fn locate(
             trace.final_bbox = None;
             return Ok((None, trace));
         }
+        // A small control found by a name that is not its own (`a11y::borrowed_toggle_label`):
+        // the name search or the model's pick reached it through a label that belongs to other
+        // text. Kept when the target is the control's real label (the text beside it).
+        if matches!(trace.final_decision, FinalDecision::HitA11y | FinalDecision::HitSelection)
+            && h.role != "Text"
+            && h.bbox.width <= 32
+            && h.bbox.height <= 32
+        {
+            if let Some(label) = a11y::borrowed_toggle_label(h.bbox, &h.name) {
+                let (t, l) = (target_text.trim().to_lowercase(), label.to_lowercase());
+                // Kept when the target names the label (or its start: "Can't find vendor"), not
+                // when it is a word inside it ("Vendor" is the caption above, not this checkbox).
+                if !(t.contains(&l) || (!t.is_empty() && l.starts_with(&t))) {
+                    log::info!(
+                        "[locate] {target_text:?}: {} {:?} is named {:?}, but the text beside it reads {:?}; a borrowed name -- left to the hint",
+                        h.role,
+                        h.bbox,
+                        h.name,
+                        label
+                    );
+                    trace.final_decision = FinalDecision::RejectedUncorroborated {
+                        detail: format!("borrowed name: {:?} sits beside {:?}", h.name, label),
+                    };
+                    trace.final_bbox = None;
+                    return Ok((None, trace));
+                }
+            }
+        }
         let toggle = matches!(opts.role.as_deref(), Some("checkbox" | "radio"));
         // A toggle found by name, away from the model's box: in a dialog that names each toggle
         // after the text before it, the name search lands on the neighbouring toggle (the second
