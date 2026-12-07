@@ -227,10 +227,14 @@ foreach ($k in $set.Keys) { if (-not $seen[$k]) { $out.Add("$k=$($set[$k])") } }
 $feed = Join-Path $runDir 'feed.jsonl'
 $env:NAVISUAL_DATA_DIR = $data
 $env:NAVISUAL_STEP_FEED = $feed
+# The panel asks before reading a page that is not on the known list (since 2026-12-07); the
+# follower cannot answer it, so a tutorial task would wait out its time. This answers "read it".
+$env:NAVISUAL_TUTORIAL_ASK_YES = '1'
 Write-L1 "tier $Tier -> $($cfg.provider) $($cfg.model) effort='$($cfg.effort)'; harness $Harness, overrides '$($Override -join ';')', learned notes $([bool]$LearnedNotes); data $data"
 $proc = Start-Process -FilePath $Exe -PassThru -WorkingDirectory (Split-Path -Parent $Exe)
 $env:NAVISUAL_DATA_DIR = ''
 $env:NAVISUAL_STEP_FEED = ''
+$env:NAVISUAL_TUTORIAL_ASK_YES = ''
 $navPid = $proc.Id
 $deadline = (Get-Date).AddSeconds(60)
 while (-not (Get-PanelWindow $navPid) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
