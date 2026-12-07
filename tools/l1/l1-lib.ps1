@@ -555,8 +555,57 @@ function Wait-FeedLine([string]$path, [int]$afterCount, [int]$timeoutSec) {
 # ---------------------------------------------------------------------------------------------
 # What a step asks the follower to do, read from the step alone.
 
+# A Chinese step, put into the words the parser below reads. The parser was written for English, and
+# on the tutorial pass of 2026-12-07 it misread Chinese in three ways: shuang-ji (double-click) was no
+# click, so "double-click Sheet1, paste 2026-11, press Enter" pasted into A1 (both tiers); a bare
+# "an Esc / an Enter / an Delete" (press) was no key, so the follower answered "I can't find that" to a
+# key-only step; and "an Enter" after a Name Box range was never pressed, so lo-valid's list went to
+# the wrong cells. Only verbs are rewritten -- the rest stays as the model wrote it -- and a verb
+# describing a state (yi xuan-zhong, "already selected") is left alone, as "the last click" is.
+function ConvertFrom-ZhStep([string]$ins) {
+    if ($ins -notmatch '[\u4E00-\u9FFF]') { return $ins }
+    $s = $ins
+    # .NET counts a Chinese character as a word character, so "Alt+Down" followed by Chinese has no
+    # word boundary and no rule below would see the key. A space between the scripts restores it.
+    $s = $s -replace '(?<=[A-Za-z0-9])(?=[\u4E00-\u9FFF])', ' ' -replace '(?<=[\u4E00-\u9FFF])(?=[A-Za-z0-9])', ' '
+    # Punctuation the English rules split on.
+    $s = $s -replace '\uFF0C', ', ' -replace '\u3002', '. ' -replace '\uFF1B', '; ' -replace '\u3001', ', ' -replace '\uFF1A', ': '
+    # Arrow keys by name: "Alt+xiang-xia-jian" (Alt+Down), "an xiang-xia-jian".
+    $s = $s -replace '(?:\u5411\u4E0B|\u4E0B\u65B9\u5411|\u4E0B)(?:\u7BAD\u5934)?\u952E(?!\u76D8)', 'Down' -replace '(?:\u5411\u4E0A|\u4E0A\u65B9\u5411|\u4E0A)(?:\u7BAD\u5934)?\u952E(?!\u76D8)', 'Up'
+    $s = $s -replace '\u56DE\u8F66\u952E?', 'Enter' -replace '\u7A7A\u683C\u952E', 'Space' -replace '\u9000\u683C\u952E', 'Backspace' -replace '\u5220\u9664\u952E', 'Delete'
+    # Hold (an-zhu) before press, and never an-niu (button) or an-zhao (according to).
+    $s = $s -replace '\u6309\u4F4F', ' hold '
+    $s = $s -replace '(?<!\u6CA1\u6709|\u6CA1|\u672A)\u6309(?:\u4E0B|\u4E00\u4E0B|\u4E00\u6B21)?\s*(?:\u952E\u76D8(?:\u4E0A)?(?:\u7684)?|\u5FEB\u6377\u952E)?\s*(?=[A-Za-z0-9])', ' press '
+    # A key named after "press" is followed by jian (key): drop it so "press Esc" stands alone.
+    $s = $s -replace '(?<=\b(?:Esc|Enter|Delete|Tab|Backspace|Space|Home|End|Up|Down|F[0-9]{1,2}|[A-Z]))\s*\u952E', ' '
+    # Clicks. Double and right first, then the plain click verbs. Bare dian only as a verb: not yi-dian
+    # (a little), zhong-dian, di-dian, xiao-shu-dian, jiao-dian, and not dian-shu.
+    $s = $s -replace '\u53CC\u51FB', ' double-click ' -replace '\u53F3\u952E(?:\u5355\u51FB|\u70B9\u51FB)?|\u53F3\u51FB', ' right-click '
+    # "ni dian-zhong-le A1" (you clicked A1) and "gang-cai dian-dao-de" (what you clicked) describe a click.
+    $s = $s -replace '\u70B9\u51FB(?=\u4E86|\u5230\u7684|\u8FC7)', ' clicked '
+    $s = $s -replace '\u70B9\u51FB|\u5355\u51FB|\u70B9\u4E00\u4E0B|\u70B9\u9009|\u70B9\u5F00', ' click '
+    $s = $s -replace '(?<![\u4E00\u91CD\u5730\u6570\u7126\u8D77\u7EC8\u8282\u6807\u5706\u5C0F])\u70B9(?![\u6570\u513F]|\u4E2D\u4E86|\u4E86|\u5230\u7684|\u8FC7)', ' click '
+    $s = $s -replace '\u53D6\u6D88\u52FE\u9009', ' untick ' -replace '(?<![\u672A\u6CA1\u5DF2\u4E0D\u6709])\u52FE\u9009', ' tick '
+    # "bao-chi A1 xuan-zhong" (keep A1 selected) is a state, as in English.
+    $s = $s -replace '\u4FDD\u6301([^,.;]{0,20}?)\u9009\u4E2D', ' keep $1 selected '
+    # Select as an order, not as a state: not after yi/bao-chi/bei/dang-qian/reng/hai, not before de/zhuang-tai.
+    $s = $s -replace '(?<![\u5DF2\u4FDD\u6301\u88AB\u524D\u4ECD\u8FD8\u662F])\u9009(?:\u62E9|\u4E2D)(?![\u7684\u72B6])', ' select '
+    # Typing: paste and input as verbs, not the paste-options menu or an input box.
+    $s = $s -replace '\u7C98\u8D34(?![\u9009\u83DC\u677F])', ' paste ' -replace '\u8F93\u5165(?![\u6846\u9879\u680F\u6CD5])', ' type ' -replace '\u586B(?:\u5165|\u5199)?(?=\s*[\u201C"A-Za-z0-9])', ' type '
+    $s = $s -replace '\u62D6\u52A8|\u62D6\u62FD|\u62D6\u5230', ' drag '
+    $s = $s -replace '\u7136\u540E|\u518D', ' then '
+    $s = $s -replace '\u6216(?:\u8005|\u662F)?(?!\u8BB8)', ' or '
+    # A field named in Chinese before the text: "zai ... kuang-zhong paste" reads as "in the ... box".
+    # Only a field with a Latin name: the target is named in English, and a Chinese field name
+    # ("sou-suo kuang", the search box) could never match it, so its text would be skipped.
+    $s = $s -replace '\u5728([^,.;]{0,30}?[A-Za-z][^,.;]{0,30}?)(?:\u8F93\u5165)?(?:\u6846|\u680F)(?:\u4E2D|\u91CC|\u5185)', ' in the $1 box '
+    # Again at the end: a key the rules above named ("Alt+Down") can now touch Chinese.
+    $s = $s -replace '(?<=[A-Za-z0-9])(?=[\u4E00-\u9FFF])', ' '
+    return ($s -replace '\s{2,}', ' ').Trim()
+}
+
 function Get-StepActions($step) {
-    $ins = [string]$step.instruction
+    $ins = ConvertFrom-ZhStep ([string]$step.instruction)
     $a = [ordered]@{ click = $null; button = 'left'; double = $false; seq = @(); scroll = 0; scrollOnly = $false; unsupported = $null; clickPos = 0; named = $false }
     if ($step.located -and $step.located.bbox) {
         $b = $step.located.bbox
@@ -604,7 +653,10 @@ function Get-StepActions($step) {
     $key = '(?:f[0-9]{1,2}|enter(?!\s*["\u201C\u2018''])|return|tab|esc|escape|delete|del|backspace|home|end|space|up|down|left|right|page ?up|page ?down|[a-z0-9`=\-])'
     $combo = '(?<combo>\b' + $mods + '(?:\s*\+\s*' + $mods + ')*\s*\+\s*' + $key + '\b)'
     # "press G, Z, 2, Enter": a run of keys after one verb, each pressed in turn.
-    $press = '(?<press>\b(?:press|presses|pressing|hit|tap)\s+(?:the\s+)?(?<pk>' + $key + '(?:\s*(?:,\s*(?:and\s+|then\s+)?|\s+then\s+|\s+and\s+)' + $key + ')*)(?:\s+key)?\b)'
+    # A chord can stand in the run: "press Ctrl+A, Backspace, then Enter" lost the Backspace when the
+    # run could not start at Ctrl (tutorial pass, 2026-12-07).
+    $kc = '(?:' + $mods + '\s*\+\s*)*' + $key
+    $press = '(?<press>\b(?:press|presses|pressing|hit|tap)\s+(?:the\s+)?(?<pk>' + $kc + '(?:\s*(?:,\s*(?:and\s+|then\s+)?|\s+then\s+|\s+and\s+)' + $kc + ')*)(?:\s+key)?\b)'
     # "press G, then Z": a lone capital after "then" is a key. Not "then press G" -- that belongs to
     # the press run, which would otherwise lose everything after G.
     # Only where the letter stands alone as a key ("then Z," / "then Z to"): "then I'll guide you"
@@ -650,7 +702,7 @@ function Get-StepActions($step) {
             $i = 0
             foreach ($k in ($m.Groups['pk'].Value -split '\s*,\s*(?:and\s+|then\s+)?|\s+then\s+|\s+and\s+')) {
                 # Sort-Object is not stable: keys of one run keep their order by a small step each.
-                if ($k.Trim()) { [void]$seq.Add(@{ kind = 'keys'; value = $k.Trim(); pos = $pos + 0.01 * $i }); $i++ }
+                if ($k.Trim()) { [void]$seq.Add(@{ kind = 'keys'; value = ($k.Trim() -replace '\s', ''); pos = $pos + 0.01 * $i }); $i++ }
             }
         }
         elseif ($m.Groups['then'].Success) { [void]$seq.Add(@{ kind = 'keys'; value = $m.Groups['tk'].Value; pos = $pos }) }
@@ -888,6 +940,24 @@ function Get-StepActions($step) {
         if (-not $t.before) { continue }
         if ($a.click -and [double]$t.before.pos -ge $clickPos -and [double]$t.before.pos -lt $clickPos + 0.002) { $t.before.pos = $clickPos + 0.002 }
         $t.pos = [double]$t.before.pos - 0.001
+    }
+    # Two ways offered, "press Ctrl+Shift+T, or click Total Row": a person takes one. Doing both
+    # toggles twice -- the shortcut ticks the box and the click unticks it (replay of the tutorial
+    # pass, 2026-12-07). With a pointer the follower takes the click and drops the keys on the other
+    # side of the "or", within that sentence; keys elsewhere in the step stay.
+    $om = [regex]::Match($ins, '(?i)\bor\s+(?:\S+\s+){0,3}?(?:click|press|use|hit|tick)\b')
+    if ($a.click -and $om.Success) {
+        $o = $om.Index
+        $sStart = 0; if ($o -gt 0) { $sStart = $ins.LastIndexOfAny([char[]]'.;', $o - 1) + 1 }
+        $sEnd = $ins.IndexOfAny([char[]]'.;', $o); if ($sEnd -lt 0) { $sEnd = $ins.Length }
+        foreach ($t in @($seq | Where-Object { $_.kind -eq 'keys' -and -not $_.before })) {
+            $p = [double]$t.pos
+            if ($p -lt $sStart -or $p -ge $sEnd) { continue }
+            if (($clickPos -lt $o -and $p -gt $o) -or ($clickPos -gt $o -and $p -lt $o)) {
+                $a.skipped += "key $($t.value) (the other way offered)"
+                [void]$seq.Remove($t)
+            }
+        }
     }
     $a.seq = @($seq | Sort-Object { $_.pos })
     # "Click the small box to the left of the text", in English or Chinese: a person clicks the box, not
