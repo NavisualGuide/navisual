@@ -92,9 +92,12 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
                     log::info!("[tutorial] {shown}: the hidden browser view read it");
                     doc
                 }
-                // A sign-in page is news; anything else, report what the download met, which says
-                // what the site did (a refusal) rather than what the view saw (little text).
-                Err(web::ReadError::SignIn) => return Err(web::ReadError::SignIn),
+                // A sign-in, a verification page or a missing page is news; anything else, report
+                // what the download met, which says what the site did (a refusal).
+                Err(e2 @ (web::ReadError::SignIn | web::ReadError::Verification | web::ReadError::Http(404 | 410))) => {
+                    log::info!("[tutorial] {shown}: the hidden browser view met {e2}");
+                    return Err(e2);
+                }
                 Err(e2) => {
                     log::info!("[tutorial] {shown}: the hidden browser view could not read it either ({e2})");
                     return Err(e);

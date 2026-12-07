@@ -710,5 +710,6 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.noteTooLarge": "网页太长了，读不完。请把需要的那一段粘贴到这里。",
   "tut.noteUnreachable": "网页打不开。请在浏览器里打开，全选、复制，把步骤粘贴到这里。",
   "tut.noteSignIn": "这个网页要先登录，Navisual 读不到。请在浏览器里打开，全选、复制，把步骤粘贴到这里。",
+  "tut.noteVerification": "这个网站要先通过人工验证，Navisual 读不到。请在浏览器里打开，全选、复制，把步骤粘贴到这里。",
   "tut.noteNoText": "这个网页不用浏览器打开几乎没有文字。请在浏览器里打开，全选、复制，把步骤粘贴到这里。",
 };

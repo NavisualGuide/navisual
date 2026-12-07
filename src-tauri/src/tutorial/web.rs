@@ -41,6 +41,10 @@ pub enum ReadError {
     Unreachable(String),
     /// The address led to a sign-in page.
     SignIn,
+    /// The page waits for a person to pass a check (a slider, a CAPTCHA). Like a sign-in it is the
+    /// user's own browser's job (plan 4.1, founder 2026-12-07): Navisual never shows the hidden
+    /// reader to have the user pass it there.
+    Verification,
     /// The page has almost no text without running its scripts.
     TooLittleText,
 }
@@ -58,6 +62,7 @@ impl ReadError {
             ReadError::TooLarge => "tutorial_too_large",
             ReadError::Unreachable(_) => "tutorial_unreachable",
             ReadError::SignIn => "tutorial_sign_in",
+            ReadError::Verification => "tutorial_verification",
             ReadError::TooLittleText => "tutorial_no_text",
         }
     }
@@ -71,6 +76,7 @@ impl std::fmt::Display for ReadError {
             ReadError::TooLarge => write!(f, "page larger than {MAX_BYTES} bytes"),
             ReadError::Unreachable(e) => write!(f, "unreachable: {e}"),
             ReadError::SignIn => write!(f, "leads to a sign-in page"),
+            ReadError::Verification => write!(f, "waits for a person to pass a verification check"),
             ReadError::TooLittleText => write!(f, "almost no readable text without running the page's scripts"),
         }
     }
@@ -874,6 +880,7 @@ hundred characters that separates an article element from a stray card somewhere
             ReadError::Http(410),
             ReadError::Http(401),
             ReadError::SignIn,
+            ReadError::Verification,
             ReadError::Unreachable("timed out".into()),
             ReadError::TooLarge,
             ReadError::NotWebPage("application/zip".into()),

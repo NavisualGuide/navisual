@@ -9,8 +9,9 @@
 //! - is InPrivate (`incognito`): it shares no cookies with the panel and keeps nothing;
 //! - opens no new windows, downloads nothing, and follows only http(s) addresses;
 //! - is never shown. A verification page (`web::is_verification`) is given `VERIFY_WAIT`, in
-//!   case it is a script check that passes itself; one waiting for a person is reported as the
-//!   refusal it was, with the way out the panel already gives: open it in your own browser;
+//!   case it is a script check that passes itself; one waiting for a person is handled like a
+//!   sign-in (plan 4.1, founder 2026-12-07): the user opens it in their own browser, and the
+//!   view is never shown to have them pass the check in Navisual;
 //! - is destroyed when the read ends, whichever way it ends.
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -35,9 +36,13 @@ const SOME_TEXT: usize = 200;
 /// How long a verification page may stay up before the view gives up on it.
 const VERIFY_WAIT: Duration = Duration::from_secs(8);
 
-/// What the page looks like now: its load state, how much text it shows, and where it ended up.
-const PROBE: &str =
-    "({s: document.readyState, n: ((document.body && document.body.innerText) || '').length, u: location.href, t: document.title})";
+/// What the page looks like now: its load state, how much text it shows, where it ended up, its
+/// title and its HTTP status.
+const PROBE: &str = concat!(
+    "({s: document.readyState, n: ((document.body && document.body.innerText) || '').length, ",
+    "u: location.href, t: document.title, ",
+    "c: ((performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0)})"
+);
 
 #[derive(serde::Deserialize, Debug)]
 struct Probe {
@@ -46,6 +51,11 @@ struct Probe {
     u: String,
     #[serde(default)]
     t: String,
+    /// The HTTP status of the page now shown (0 when the engine does not say). The view renders
+    /// an error page like any other: CSDN served a 404 page after its check on 2026-12-07, and the
+    /// digest was paid to call it "not a tutorial".
+    #[serde(default)]
+    c: u16,
 }
 
 
@@ -123,7 +133,11 @@ pub async fn read(app: &AppHandle, address: &str) -> Result<TutorialDoc, ReadErr
             started.elapsed().as_millis(),
             p.n
         );
-        return Err(ReadError::Http(403));
+        return Err(ReadError::Verification);
+    }
+    if let Some(p) = seen.as_ref().filter(|p| p.c >= 400) {
+        log::info!("[tutorial] hidden reader: the page shown is an HTTP {} page, not read", p.c);
+        return Err(ReadError::Http(p.c));
     }
     let grab = format!("document.documentElement.outerHTML.slice(0, {MAX_CHARS})");
     let html: String = run_js(&view.0, &grab)

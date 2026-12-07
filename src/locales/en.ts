@@ -734,6 +734,7 @@ export const en = {
   "tut.noteTooLarge": "The page is too long to read. Paste the part you need here.",
   "tut.noteUnreachable": "The page couldn't be opened. Open it in your browser, select all, copy, and paste the steps here.",
   "tut.noteSignIn": "The page asks you to sign in, so Navisual can't read it. Open it in your browser, select all, copy, and paste the steps here.",
+  "tut.noteVerification": "The site wants a person to pass a check first, so Navisual can't read it. Open it in your browser, select all, copy, and paste the steps here.",
   "tut.noteNoText": "The page shows almost no text without a browser. Open it in your browser, select all, copy, and paste the steps here.",
 };
 
