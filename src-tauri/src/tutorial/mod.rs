@@ -66,6 +66,9 @@ pub enum Block {
     /// Code or a command, kept verbatim.
     Code { text: String },
     Image(ImageRef),
+    /// A video the page plays where it stands -- an embedded YouTube player, as its
+    /// `watch?v=` address (`watch::youtube_address`). Watched only by Gemini (`first_turn_block`).
+    Video { url: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -354,9 +357,22 @@ pub async fn first_turn_block(
         }
         log::info!("[tutorial] YouTube watched by Gemini {} (first {} s at most)", router.active_model(), watch::MAX_WATCH_S);
     }
-    let messages = match &youtube {
-        Some(v) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
-        None => digest::messages(&page.doc, &pictures),
+    // A page that plays a YouTube video: Gemini watches the first one with the page; any other
+    // provider reads the page alone (the text usually says what the video shows).
+    let embedded = if youtube.is_none() { page.doc.videos().next().map(str::to_string) } else { None };
+    let watches_embedded = embedded.is_some() && router.gemini().is_some();
+    if let Some(v) = &embedded {
+        let n = page.doc.videos().count();
+        if watches_embedded {
+            log::info!("[tutorial] the page plays {n} YouTube video(s); Gemini watches {v:?} with it");
+        } else {
+            log::info!("[tutorial] the page plays {n} YouTube video(s), not watched: provider is {}", router.config.api_provider);
+        }
+    }
+    let messages = match (&youtube, &embedded) {
+        (Some(v), _) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
+        (None, Some(v)) if watches_embedded => watch::with_embedded(digest::messages(&page.doc, &pictures), v),
+        _ => digest::messages(&page.doc, &pictures),
     };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
@@ -380,6 +396,10 @@ platform {:?}, {} ms (attempt {attempt})",
                 );
                 if d.kind == digest::Kind::NotTutorial {
                     log::info!("[tutorial] not a tutorial: {}", d.not_tutorial_reason);
+                    // A page that is mostly its video: say what would read it.
+                    if embedded.is_some() && !watches_embedded {
+                        return (String::new(), None, Outcome::YoutubeNeedsGemini);
+                    }
                     return (String::new(), None, Outcome::NotTutorial);
                 }
                 if d.usable() {
@@ -498,6 +518,14 @@ impl TutorialDoc {
         })
     }
 
+    /// The videos the page plays, in reading order.
+    pub fn videos(&self) -> impl Iterator<Item = &str> {
+        self.blocks.iter().filter_map(|b| match b {
+            Block::Video { url } => Some(url.as_str()),
+            _ => None,
+        })
+    }
+
     /// Characters of readable text, images excluded.
     pub fn text_len(&self) -> usize {
         self.blocks
@@ -507,7 +535,7 @@ impl TutorialDoc {
                 | Block::Para { text }
                 | Block::Item { text, .. }
                 | Block::Code { text } => text.chars().count(),
-                Block::Image(_) => 0,
+                Block::Image(_) | Block::Video { .. } => 0,
             })
             .sum()
     }
@@ -549,6 +577,7 @@ impl TutorialDoc {
                     };
                     out.push_str(&format!("[Image {}{desc}]", i.n));
                 }
+                Block::Video { url } => out.push_str(&format!("[Video: {url}]")),
             }
             out.push('\n');
         }

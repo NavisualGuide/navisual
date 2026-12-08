@@ -317,7 +317,7 @@ async fn video_watch_live() {
 }
 
 /// A YouTube video through the app's own path: `read_page` (its title only) and
-/// `first_turn_block` (Gemini watching it), on BYOK Gemini (NAVISUAL_DIGEST_MODELS=gemini:<model>)
+/// `first_turn_block` (Gemini watching it; a page that plays one is read and watched together), on BYOK Gemini (NAVISUAL_DIGEST_MODELS=gemini:<model>)
 /// or any other provider to see the note. NAVISUAL_YOUTUBE: addresses, `;`-separated. Prints the
 /// outcome, times, tokens by kind and the steps with their times; writes the digest to
 /// NAVISUAL_DIGEST_OUT.
@@ -341,8 +341,19 @@ async fn youtube_watch_live() {
     let mut router = AiRouter::new(config, CostTracker::new(None), SessionManager::new(session_dir), None);
     for address in env("NAVISUAL_YOUTUBE").split(';') {
         let t0 = Instant::now();
-        let page = read_page(address, None).await.expect("read");
+        let page = match read_page(address, None).await {
+            Ok(p) => p,
+            // The eval has no hidden browser view to fall back on (`read_page`).
+            Err(e) => {
+                println!("[youtube] {address}: not read ({e})");
+                continue;
+            }
+        };
         let t_read = t0.elapsed().as_millis();
+        let videos: Vec<&str> = page.doc.videos().collect();
+        if !videos.is_empty() {
+            println!("[youtube] {address}: a page of {} chars that plays {videos:?}", page.doc.text_len());
+        }
         let t1 = Instant::now();
         let before = tokens(&mut router);
         let (_, followed, outcome) = super::first_turn_block(&mut router, &page).await;

@@ -39,6 +39,25 @@ pub fn messages(name: &str, length_ms: Option<u64>, uri: &str, mime: Option<&str
     ]
 }
 
+const EMBEDDED_NOTE: &str = "
+
+The page also plays a video where it says [Video: ...]; it is attached, watch it with its sound. Take the steps from the page and the video together, one step for what both show. Copy on-screen names as they appear on screen. Give at, as m:ss, for a step the video shows being done.";
+
+/// A page's digest request (`digest::messages`) with the video it embeds attached, for Gemini to
+/// watch alongside the text and pictures (plan 4.4: an embedded player counts as its link).
+pub fn with_embedded(mut messages: Vec<Value>, video: &str) -> Vec<Value> {
+    if let Some(system) = messages.first_mut().and_then(|m| m.get_mut("content")) {
+        if let Some(text) = system.as_str() {
+            *system = json!(format!("{text}{EMBEDDED_NOTE}"));
+        }
+    }
+    if let Some(content) = messages.get_mut(1).and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut) {
+        content.push(json!({"type": "text", "text": format!("[Video: {video}]")}));
+        content.push(json!({"type": "file_data", "file_data": {"uri": video, "end_s": MAX_WATCH_S}}));
+    }
+    messages
+}
+
 /// How much of a YouTube video Gemini watches: the first hour, as a local video is read (`video`).
 pub const MAX_WATCH_S: u64 = 3600;
 
@@ -157,5 +176,20 @@ mod tests {
         ]}));
         let at: Vec<Option<u32>> = d.steps.iter().map(|s| s.at).collect();
         assert_eq!(at, [Some(8), Some(348), None]);
+    }
+
+    #[test]
+    fn an_embedded_video_rides_with_the_page() {
+        let page = vec![json!({"role": "system", "content": "SYSTEM"}), json!({"role": "user", "content": [{"type": "text", "text": "page"}]})];
+        let m = with_embedded(page, "https://www.youtube.com/watch?v=rZKBgV9a41A");
+        assert!(m[0]["content"].as_str().unwrap().starts_with("SYSTEM
+
+The page also plays a video"));
+        let c = m[1]["content"].as_array().unwrap();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0]["text"], "page");
+        assert_eq!(c[2]["file_data"]["uri"], "https://www.youtube.com/watch?v=rZKBgV9a41A");
+        assert_eq!(c[2]["file_data"]["end_s"], MAX_WATCH_S);
+        assert!(c[2]["file_data"].get("mime").is_none());
     }
 }

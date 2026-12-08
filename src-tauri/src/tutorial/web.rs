@@ -325,6 +325,7 @@ fn parse_dom(dom: NodeRef, base: &url::Url) -> Parsed {
     let has_password_field = dom.select("input[type=password]").is_ok_and(|mut s| s.next().is_some());
 
     lift_noscript_images(&dom);
+    mark_videos(&dom, base);
     remove_all(
         &dom,
         "script, style, noscript, svg, nav, header, footer, form, iframe, template, button, select, \
@@ -376,6 +377,38 @@ fn lift_noscript_images(dom: &NodeRef) {
                 node.detach();
                 ns.as_node().insert_before(node);
             }
+        }
+    }
+}
+
+/// The tag a page's YouTube player is replaced by before frames are dropped: the walker turns it
+/// into a [`Block::Video`] where it stands, so a player in a sidebar or footer goes with them.
+const VIDEO_MARK: &str = "navisual-video";
+
+/// Mark every YouTube player the page embeds: an `<iframe>` (its `src`, or the `data-src` a
+/// lazy-loading page leaves until it scrolls into view) and the `<lite-youtube videoid>` element
+/// that many blogs use in place of the iframe. Plan 4.4: an embedded player counts as its link.
+fn mark_videos(dom: &NodeRef, base: &url::Url) {
+    let Ok(sel) = dom.select("iframe, lite-youtube") else { return };
+    let found: Vec<_> = sel.collect();
+    for el in found {
+        let address = {
+            let a = el.attributes.borrow();
+            match el.name.local.as_ref() {
+                "lite-youtube" => a.get("videoid").map(|id| format!("https://www.youtube.com/watch?v={id}")),
+                _ => ["src", "data-src", "data-lazy-src"]
+                    .iter()
+                    .filter_map(|k| a.get(*k))
+                    .find_map(|v| base.join(v.trim()).ok())
+                    .map(|u| u.to_string()),
+            }
+        };
+        let Some(video) = address.as_deref().and_then(super::watch::youtube_address) else { continue };
+        let frag = kuchikiki::parse_html().one(format!("<{VIDEO_MARK} data-url=\"{video}\"></{VIDEO_MARK}>")).document_node;
+        if let Ok(mark) = frag.select_first(VIDEO_MARK) {
+            let node = mark.as_node().clone();
+            node.detach();
+            el.as_node().insert_before(node);
         }
     }
 }
@@ -563,6 +596,14 @@ impl Walker<'_> {
             }
             "br" => self.inline.push('\n'),
             "img" => self.image(el),
+            VIDEO_MARK => {
+                let Some(url) = el.attributes.borrow().get("data-url").map(str::to_string) else { return };
+                // A page that plays the same video twice (a player and its no-script copy) has one.
+                if !self.out.iter().any(|b| matches!(b, Block::Video { url: u } if *u == url)) {
+                    self.flush();
+                    self.out.push(Block::Video { url });
+                }
+            }
             "figcaption" => {
                 self.flush();
                 let text = collapse(&node.text_contents());
@@ -791,6 +832,30 @@ element and the body of the page, which this sentence is here to cross comfortab
         assert!(text.contains("5. Pick the printer\n  - search icon"), "{text}");
         assert!(text.contains("```\nip a\nping 1.2.3.4\n```"), "{text}");
         assert!(!text.contains("Home") && !text.contains("var x") && !text.contains("© 2026"), "{text}");
+    }
+
+    #[test]
+    fn an_embedded_youtube_player_stands_where_the_page_plays_it() {
+        let (text, doc) = text_of(
+            r#"<html><body><main><h1>Set the default browser</h1>
+<p>Watch the short video first, or read the steps below it. A long enough paragraph so the main
+element is chosen as the article for this test, with more words to pass the three hundred character
+floor that decides between the main element and the body, which this sentence crosses.</p>
+<iframe data-src="//www.youtube-nocookie.com/embed/rZKBgV9a41A?rel=0" title="video"></iframe>
+<noscript><iframe src="https://www.youtube.com/embed/rZKBgV9a41A"></iframe></noscript>
+<ol><li>Open Settings.</li><li>Click Apps.</li></ol>
+<lite-youtube videoid="bwLhc1Bb2hk"></lite-youtube>
+<iframe src="https://player.vimeo.com/video/1"></iframe>
+</main><aside><iframe src="https://www.youtube.com/embed/AAAAAAAAAAA"></iframe></aside></body></html>"#,
+        );
+        let videos: Vec<&str> = doc.videos().collect();
+        assert_eq!(
+            videos,
+            ["https://www.youtube.com/watch?v=rZKBgV9a41A", "https://www.youtube.com/watch?v=bwLhc1Bb2hk"],
+            "one each, the sidebar's and the other site's left out"
+        );
+        let first = text.find("[Video: https://www.youtube.com/watch?v=rZKBgV9a41A]").expect(&text);
+        assert!(first < text.find("1. Open Settings.").expect(&text), "{text}");
     }
 
     #[test]
