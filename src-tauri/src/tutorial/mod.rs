@@ -36,6 +36,7 @@ mod pdf;
 mod video;
 pub mod route;
 pub mod transcribe;
+pub mod watch;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,22 @@ pub struct ReadPage {
 /// read once more in a browser view nobody sees (`hidden`), when `app` is given. The tests and
 /// the eval read without one.
 pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<ReadPage, web::ReadError> {
+    // A YouTube video is not read here: Gemini watches it from its address (`first_turn_block`).
+    // Only its title is asked, for the card.
+    if let Some(video) = watch::youtube_address(address) {
+        let title = watch::youtube_title(&video).await;
+        log::info!("[tutorial] YouTube video {video:?}, title {title:?}");
+        let name = title.clone().unwrap_or_else(|| "YouTube video".into());
+        let doc = TutorialDoc {
+            source: Source { url: video, title, lang: None },
+            blocks: vec![Block::Heading { level: 1, text: name }, Block::Para { text: "A YouTube video.".into() }],
+        };
+        return Ok(ReadPage {
+            doc,
+            #[cfg(windows)]
+            pictures: Default::default(),
+        });
+    }
     #[allow(unused_mut)]
     let mut taken = std::collections::HashMap::new();
     let doc = match web::read(address).await {
@@ -327,11 +344,23 @@ pub async fn first_turn_block(
         // Says which model digests: on BYOK it is the user's own, paid by them.
         log::info!("[tutorial] digest by {} {}", router.config.api_provider, router.active_model());
     }
+    // A YouTube video is watched by Gemini from its address (plan 4.4): BYOK Gemini only, since
+    // no other model takes a video address and the relay does not pass one on yet.
+    let youtube = watch::youtube_address(url);
+    if youtube.is_some() {
+        if router.gemini().is_none() {
+            log::info!("[tutorial] YouTube needs BYOK Gemini; provider is {}, guided by the screen", router.config.api_provider);
+            return (String::new(), None, Outcome::YoutubeNeedsGemini);
+        }
+        log::info!("[tutorial] YouTube watched by Gemini {} (first {} s at most)", router.active_model(), watch::MAX_WATCH_S);
+    }
+    let messages = match &youtube {
+        Some(v) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
+        None => digest::messages(&page.doc, &pictures),
+    };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
-        let sent = router
-            .send_tool_request(digest::messages(&page.doc, &pictures), digest::tool(), digest::MAX_TOKENS, tier)
-            .await;
+        let sent = router.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
         let ms = started.elapsed().as_millis();
         match sent {
             Ok((args, _, _)) => {
@@ -388,6 +417,8 @@ pub enum Outcome {
     NotTutorial,
     /// No digest (no usable answer twice): the page text went with the first request only.
     NotDigested,
+    /// A YouTube video with a provider that cannot watch one: guided as an ordinary task.
+    YoutubeNeedsGemini,
 }
 
 impl Outcome {
@@ -396,6 +427,7 @@ impl Outcome {
             Outcome::Ready => "tutorial_ready",
             Outcome::NotTutorial => "tutorial_not_tutorial",
             Outcome::NotDigested => "tutorial_not_digested",
+            Outcome::YoutubeNeedsGemini => "tutorial_youtube_needs_gemini",
         }
     }
 }

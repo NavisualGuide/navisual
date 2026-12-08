@@ -90,7 +90,7 @@ pub fn parse(args: &Value, offset_ms: u64, piece_ms: u64) -> Result<Option<Vec<S
 }
 
 /// `m:ss`, `h:mm:ss` or seconds, with or without a fraction, as ms.
-fn parse_clock(s: &str) -> Option<u64> {
+pub(super) fn parse_clock(s: &str) -> Option<u64> {
     let s = s.trim().trim_start_matches('[').trim_end_matches(']');
     let mut total = 0.0f64;
     for part in s.split(':') {

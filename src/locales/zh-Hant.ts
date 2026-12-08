@@ -733,6 +733,7 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "tut.riskJoin": "，",
   "tut.noteNotTutorial": "這個網頁不像要照著做的步驟，接下來按螢幕帶。",
   "tut.noteNotDigested": "教學沒能整理成步驟。第一步參考了網頁原文，之後按螢幕帶。",
+  "tut.noteYoutubeNeedsGemini": "看 YouTube 影片暫時要用你自己的 Gemini key（設定裡的「服務商」）。接下來按螢幕帶。",
   "tut.noteRefused": "這個網站不讓 Navisual 讀取網頁。請在瀏覽器裡開啟，全選、複製，把步驟貼到這裡。如果圖片要緊，也可以列印成 PDF（Ctrl+P，選「儲存為 PDF」），再用 📎 附加。",
   "tut.noteNotFound": "這個網址找不到網頁。請檢查連結，或把步驟貼到這裡。",
   "tut.noteNotPage": "這個網址不是 Navisual 能讀的網頁。請把步驟貼到這裡。",

@@ -404,6 +404,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   const TUTORIAL_NOTES: Record<string, MessageKey> = {
     tutorial_not_tutorial: "tut.noteNotTutorial",
     tutorial_not_digested: "tut.noteNotDigested",
+    tutorial_youtube_needs_gemini: "tut.noteYoutubeNeedsGemini",
     tutorial_refused: "tut.noteRefused",
     tutorial_not_found: "tut.noteNotFound",
     tutorial_not_page: "tut.noteNotPage",

@@ -37,6 +37,9 @@ pub struct GeminiClient {
     /// `modelVersion` of the last response: the model that answered, which is not always the one
     /// named (Google redirected gemini-3.7-flash to 3.8 on 2026-10-09).
     last_served: parking_lot::Mutex<Option<String>>,
+    /// The input tokens of the last forced tool call by kind (text, image, video, audio), as
+    /// Google reports them: a watched video's cost depends on it (plan 4.4).
+    last_modalities: parking_lot::Mutex<Option<Value>>,
 }
 
 impl GeminiClient {
@@ -66,18 +69,155 @@ impl GeminiClient {
     /// One forced tool call, not streamed (the tutorial digest; `one_call`).
     pub async fn send_tool_call(&self, messages: &[Value], tool: &Value) -> Result<(Value, u64, u64)> {
         let payload = crate::ai::one_call::gemini_body(messages, tool, self.thinking_config());
-        let response = self
+        // A video to watch (`tutorial::watch`): Google fetches and reads it first, which takes
+        // longer than the usual timeout allows for a long one.
+        let watching = messages
+            .iter()
+            .any(|m| m["content"].as_array().is_some_and(|a| a.iter().any(|p| p["type"] == "file_data")));
+        let mut request = self
             .client
             .post(format!("{GEMINI_API_BASE}/{}:generateContent", self.model))
             .header("x-goog-api-key", &self.api_key)
-            .json(&payload)
-            .send()
-            .await?;
+            .json(&payload);
+        if watching {
+            request = request.timeout(Duration::from_secs(300));
+        }
+        let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
             bail!("Gemini API error ({}): {}", status, response.text().await?);
         }
-        crate::ai::one_call::gemini_answer(&response.json::<Value>().await?)
+        let body = response.json::<Value>().await?;
+        let by_kind = body["usageMetadata"]["promptTokensDetails"].clone();
+        if !by_kind.is_null() {
+            log::info!("[gemini] tool call input by kind: {by_kind}");
+            *self.last_modalities.lock() = Some(by_kind);
+        }
+        crate::ai::one_call::gemini_answer(&body)
+    }
+
+    /// `last_modalities`, taken. The evals read it; the app logs it in `send_tool_call`.
+    #[allow(dead_code)]
+    pub fn take_modalities(&self) -> Option<Value> {
+        self.last_modalities.lock().take()
+    }
+}
+
+// The File API half of plan 4.4's first way is measured (`tutorial::eval::video_watch_live`) but
+// not used by the app: a local video stays on the machine (privacy page, 2026-12-07) until the
+// founder decides otherwise. Hence the dead-code allowances below.
+
+/// A file uploaded to Gemini's File API (a tutorial video, plan 4.4): kept by Google for 48 hours
+/// unless deleted, which `delete_file` does as soon as the digest is back.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct UploadedFile {
+    /// `files/<id>`, for `wait_file` and `delete_file`.
+    pub name: String,
+    /// What a request names in `fileData`.
+    pub uri: String,
+    pub mime: String,
+}
+
+#[allow(dead_code)]
+const GEMINI_FILES_BASE: &str = "https://generativelanguage.googleapis.com";
+
+/// A transport error without its URL: the upload address works as a credential for the upload
+/// it names (rule 20 keeps credentials out of anything printed).
+#[allow(dead_code)]
+fn no_url(e: reqwest::Error) -> anyhow::Error {
+    anyhow!("{}", e.without_url())
+}
+
+#[allow(dead_code)]
+impl GeminiClient {
+    /// A client for the File API: no JSON default header (the upload is bytes) and a timeout
+    /// that fits a large video on a slow line.
+    fn files_client() -> Result<Client> {
+        Ok(Client::builder().timeout(Duration::from_secs(900)).build()?)
+    }
+
+    /// Uploads `bytes` (resumable protocol, one piece). The key goes on the request that opens
+    /// the upload only; the bytes go to the address Google returns, with no key -- the shape a
+    /// managed upload would take, with the relay opening it (plan 4.4, "to be verified").
+    pub async fn upload_file(&self, bytes: Vec<u8>, mime: &str, display_name: &str) -> Result<UploadedFile> {
+        let http = Self::files_client()?;
+        let start = http
+            .post(format!("{GEMINI_FILES_BASE}/upload/v1beta/files"))
+            .header("x-goog-api-key", &self.api_key)
+            .header("X-Goog-Upload-Protocol", "resumable")
+            .header("X-Goog-Upload-Command", "start")
+            .header("X-Goog-Upload-Header-Content-Length", bytes.len().to_string())
+            .header("X-Goog-Upload-Header-Content-Type", mime)
+            .json(&json!({"file": {"display_name": display_name}}))
+            .send()
+            .await
+            .map_err(no_url)?;
+        let status = start.status();
+        if !status.is_success() {
+            bail!("Gemini file upload refused ({status}): {}", start.text().await.unwrap_or_default());
+        }
+        let address = start
+            .headers()
+            .get("x-goog-upload-url")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| anyhow!("Gemini file upload: no upload address in the answer"))?
+            .to_string();
+        let done = http
+            .post(&address)
+            .header("X-Goog-Upload-Offset", "0")
+            .header("X-Goog-Upload-Command", "upload, finalize")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(no_url)?;
+        let status = done.status();
+        let body: Value = done.json().await.map_err(no_url)?;
+        if !status.is_success() {
+            bail!("Gemini file upload failed ({status}): {body}");
+        }
+        let f = &body["file"];
+        Ok(UploadedFile {
+            name: f["name"].as_str().unwrap_or_default().to_string(),
+            uri: f["uri"].as_str().ok_or_else(|| anyhow!("Gemini file upload: no uri in {body}"))?.to_string(),
+            mime: f["mimeType"].as_str().unwrap_or(mime).to_string(),
+        })
+    }
+
+    /// Waits until Google has processed the file (a video is `PROCESSING` for a while first).
+    pub async fn wait_file(&self, file: &UploadedFile, most: Duration) -> Result<()> {
+        let http = Self::files_client()?;
+        let until = std::time::Instant::now() + most;
+        loop {
+            let r = http
+                .get(format!("{GEMINI_FILES_BASE}/v1beta/{}", file.name))
+                .header("x-goog-api-key", &self.api_key)
+                .send()
+                .await
+                .map_err(no_url)?;
+            let v: Value = r.json().await.map_err(no_url)?;
+            match v["state"].as_str() {
+                Some("ACTIVE") => return Ok(()),
+                Some("FAILED") => bail!("Gemini could not process the file: {}", v["error"]),
+                _ if std::time::Instant::now() > until => bail!("Gemini still processing the file after {most:?}"),
+                _ => tokio::time::sleep(Duration::from_millis(1500)).await,
+            }
+        }
+    }
+
+    /// Deletes an uploaded file. Errors are the caller's to log: Google deletes it after 48
+    /// hours anyway.
+    pub async fn delete_file(&self, file: &UploadedFile) -> Result<()> {
+        let r = Self::files_client()?
+            .delete(format!("{GEMINI_FILES_BASE}/v1beta/{}", file.name))
+            .header("x-goog-api-key", &self.api_key)
+            .send()
+            .await
+            .map_err(no_url)?;
+        if !r.status().is_success() {
+            bail!("Gemini file delete ({}): {}", r.status(), r.text().await.unwrap_or_default());
+        }
+        Ok(())
     }
 }
 
@@ -116,6 +256,7 @@ impl GeminiClient {
             ui_snapshot: None,
             last_inspects: parking_lot::Mutex::new(Vec::new()),
             last_served: parking_lot::Mutex::new(None),
+            last_modalities: parking_lot::Mutex::new(None),
         })
     }
 

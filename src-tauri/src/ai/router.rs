@@ -141,6 +141,15 @@ impl AiRouter {
     /// Whether the model in use can be sent sound: a tutorial video's narration is transcribed
     /// by it (`tutorial::transcribe`). Gemini hears; of Qwen, the omni models. The relay
     /// carries no sound yet, and the others hear nothing; a video is then read from its frames.
+    /// The Gemini client, when the provider is BYOK Gemini: the one path that can upload a video
+    /// for the model to watch (plan 4.4).
+    pub fn gemini(&self) -> Option<&crate::ai::gemini::GeminiClient> {
+        match &self.client {
+            Some(ApiClient::Gemini(c)) => Some(c),
+            _ => None,
+        }
+    }
+
     pub fn hears(&self) -> bool {
         match self.config.api_provider.as_str() {
             "gemini" => true,

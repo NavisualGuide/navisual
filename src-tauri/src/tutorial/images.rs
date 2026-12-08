@@ -51,6 +51,7 @@ pub struct Picture {
     pub text: Vec<String>,
 }
 
+#[derive(Default)]
 pub struct Pictures {
     pub read: Vec<Picture>,
     /// Pictures not read, and why (a log line, never shown verbatim).

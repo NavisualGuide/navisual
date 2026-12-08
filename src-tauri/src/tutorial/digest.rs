@@ -37,7 +37,7 @@ const MAX_CHARS: usize = 300;
 /// A command or a path can be long and must not be shortened.
 const MAX_VALUE_CHARS: usize = 600;
 
-const SYSTEM: &str = "You turn a tutorial into a step list. Another assistant will guide a user \
+pub(super) const SYSTEM: &str = "You turn a tutorial into a step list. Another assistant will guide a user \
 through it on their own screen, one step at a time, and will find each control on the screen by \
 the name you write. You do not see the user's screen.
 
@@ -64,6 +64,27 @@ something, runs a command, pays, or signs in to or creates an account.";
 /// The tool, in the OpenAI function form the relay forwards as it is.
 pub fn tool() -> Value {
     let names = |d: &str| json!({"type": "array", "items": {"type": "string"}, "description": d});
+    // Apart, or the json! macro below runs past the compiler's recursion limit.
+    let step = json!({
+        "type": "object",
+        "required": ["n", "action"],
+        "properties": {
+            "n": {"type": "integer"},
+            "section": {"type": "integer"},
+            "action": {"type": "string", "description": "One action, in the tutorial's language."},
+            "controls": names("On-screen names exactly as written, in the order used."),
+            "values": names("Text to type, numbers, paths, commands or shortcuts, exactly as written."),
+            "expect": {"type": "string", "description": "What should appear afterwards, if the tutorial says or shows it."},
+            "image": {"type": "integer", "description": "The number of the picture showing this step."},
+            "at": {"type": "string", "description": "Only for a video: when this step is shown being done, as m:ss from its start."},
+            "where_in_image": {"type": "string", "description": "Where the control is in that picture, e.g. top right, inside the red box."},
+            "source": {"type": "string", "description": "The heading or first words of the passage this step comes from."},
+            "risk": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["install", "security", "delete", "command", "payment", "account"]}
+            }
+        }
+    });
     json!({
         "type": "function",
         "function": {
@@ -94,25 +115,7 @@ pub fn tool() -> Value {
                     },
                     "steps": {
                         "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["n", "action"],
-                            "properties": {
-                                "n": {"type": "integer"},
-                                "section": {"type": "integer"},
-                                "action": {"type": "string", "description": "One action, in the tutorial's language."},
-                                "controls": names("On-screen names exactly as written, in the order used."),
-                                "values": names("Text to type, numbers, paths, commands or shortcuts, exactly as written."),
-                                "expect": {"type": "string", "description": "What should appear afterwards, if the tutorial says or shows it."},
-                                "image": {"type": "integer", "description": "The number of the picture showing this step."},
-                                "where_in_image": {"type": "string", "description": "Where the control is in that picture, e.g. top right, inside the red box."},
-                                "source": {"type": "string", "description": "The heading or first words of the passage this step comes from."},
-                                "risk": {
-                                    "type": "array",
-                                    "items": {"type": "string", "enum": ["install", "security", "delete", "command", "payment", "account"]}
-                                }
-                            }
-                        }
+                        "items": step
                     },
                     "facts": {
                         "type": "array",
@@ -212,6 +215,10 @@ pub struct Step {
     pub values: Vec<String>,
     pub expect: String,
     pub image: Option<u32>,
+    /// A watched video's step: the second it is shown at, read from the model's m:ss
+    /// (`tutorial::watch`). Absent elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u32>,
     pub where_in_image: String,
     pub source: String,
     pub risk: Vec<Risk>,
@@ -313,6 +320,8 @@ pub fn parse(args: &Value) -> Digest {
                     values: list(&s["values"], MAX_VALUE_CHARS),
                     expect: text(&s["expect"], MAX_CHARS),
                     image: number(&s["image"]).filter(|n| *n > 0),
+                    // m:ss only: asked for whole seconds, Gemini wrote 5:48 as 548 (2026-12-08).
+                    at: s["at"].as_str().and_then(super::transcribe::parse_clock).map(|ms| (ms / 1000) as u32),
                     where_in_image: text(&s["where_in_image"], MAX_CHARS),
                     source: text(&s["source"], MAX_CHARS),
                     risk: s["risk"]

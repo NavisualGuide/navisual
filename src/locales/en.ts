@@ -756,6 +756,7 @@ export const en = {
   "tut.riskJoin": ", ",
   "tut.noteNotTutorial": "This page doesn't look like steps to follow, so I'm guiding by the screen.",
   "tut.noteNotDigested": "The tutorial couldn't be sorted into steps. Its text helped with the first step; after that I guide by the screen.",
+  "tut.noteYoutubeNeedsGemini": "Watching a YouTube video needs your own Gemini key for now (Settings, Provider). I'm guiding by the screen.",
   "tut.noteRefused": "The site refused to let Navisual read the page. Open it in your browser, select all, copy, and paste the steps here. If its pictures matter, print it instead (Ctrl+P, Save as PDF) and attach the PDF with 📎.",
   "tut.noteNotFound": "No page was found at that address. Check the link, or paste the steps here.",
   "tut.noteNotPage": "That address isn't a web page Navisual can read. Paste the steps here instead.",

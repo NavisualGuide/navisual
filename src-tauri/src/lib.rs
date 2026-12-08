@@ -7813,7 +7813,7 @@ async fn tutorial_for_turn(
             );
             let (mut block, followed, outcome) = tutorial::first_turn_block(router, &page).await;
             tutorial_stage_done(app, outcome.code());
-            if outcome == tutorial::Outcome::NotTutorial {
+            if matches!(outcome, tutorial::Outcome::NotTutorial | tutorial::Outcome::YoutubeNeedsGemini) {
                 return (block, None);
             }
             if mid_task && outcome == tutorial::Outcome::Ready {

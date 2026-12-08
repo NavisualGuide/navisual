@@ -175,6 +175,21 @@ pub fn gemini_body(messages: &[Value], tool: &Value, thinking: Option<Value>) ->
                         let (mime, data) = data_url(p["input_audio"]["data"].as_str()?)?;
                         Some(json!({"inlineData": {"mimeType": mime, "data": data}}))
                     }
+                    // A tutorial video Gemini watches itself: an uploaded file, or a YouTube address
+                    // (no mime type then). Gemini only; other bodies drop it.
+                    Some("file_data") => {
+                        let f = &p["file_data"];
+                        let mut d = json!({"fileUri": f["uri"].as_str()?});
+                        if let Some(m) = f["mime"].as_str() {
+                            d["mimeType"] = json!(m);
+                        }
+                        let mut part = json!({"fileData": d});
+                        // Only so much of a long video is watched (`watch::MAX_WATCH_S`).
+                        if let Some(end) = f["end_s"].as_u64() {
+                            part["videoMetadata"] = json!({"endOffset": format!("{end}s")});
+                        }
+                        Some(part)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -190,6 +205,14 @@ pub fn gemini_body(messages: &[Value], tool: &Value, thinking: Option<Value>) ->
     });
     if let Some(t) = thinking {
         body["generationConfig"] = json!({"thinkingConfig": t});
+    }
+    // A watched video can ask for its frames at a set resolution (`tutorial::watch`).
+    let resolution = messages
+        .iter()
+        .flat_map(parts)
+        .find_map(|p| p["file_data"]["resolution"].as_str().map(str::to_string));
+    if let Some(r) = resolution {
+        body["generationConfig"]["mediaResolution"] = json!(format!("MEDIA_RESOLUTION_{}", r.to_ascii_uppercase()));
     }
     body
 }

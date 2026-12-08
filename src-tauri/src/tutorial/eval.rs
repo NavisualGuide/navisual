@@ -196,8 +196,11 @@ async fn video_digest_live() {
         let (secs, sampled, kept, pieces) = read.summary();
         let t_read = t0.elapsed().as_millis();
         let t1 = Instant::now();
+        let before = tokens(&mut router);
         let heard = super::hear_video(&mut router, &read).await;
         let t_hear = t1.elapsed().as_millis();
+        let (hear_in, hear_out) = tokens(&mut router);
+        let (hear_in, hear_out) = (hear_in - before.0, hear_out - before.1);
         let t2 = Instant::now();
         let f = file.clone();
         let h = heard.clone();
@@ -209,7 +212,7 @@ async fn video_digest_live() {
             other => format!("{other:?}"),
         };
         println!(
-            "[video] {file}: {secs} s, {sampled} frames compared, {kept} kept, {pieces} pieces of sound; read {t_read} ms, heard {t_hear} ms ({said}), frames {t_frames} ms"
+            "[video] {file}: {secs} s, {sampled} frames compared, {kept} kept, {pieces} pieces of sound; read {t_read} ms, heard {t_hear} ms ({said}, {hear_in} in / {hear_out} out), frames {t_frames} ms"
         );
         let mut text = page.doc.to_text();
         for p in &page.pictures.read {
@@ -225,6 +228,141 @@ async fn video_digest_live() {
                 std::fs::write(out.join(format!("{file}.digest.json")), serde_json::to_string_pretty(&args).unwrap()).expect("write digest");
             }
             Err(e) => println!("[video] {file}: digest failed: {e:#}"),
+        }
+    }
+}
+
+/// Tokens the router has recorded so far today, in and out, over every model.
+fn tokens(router: &mut AiRouter) -> (u64, u64) {
+    router.cost_tracker.breakdown().iter().fold((0, 0), |(i, o), (_, u)| (i + u.daily_in, o + u.daily_out))
+}
+
+/// Plan 4.4's first way, measured beside the general way (`video_digest_live`): each video in
+/// NAVISUAL_VIDEO (`;`-separated) uploaded to Gemini (BYOK, NAVISUAL_DIGEST_MODELS=gemini:<model>),
+/// digested by Gemini watching it, and deleted. NAVISUAL_WATCH_RES: low, medium or high (unset:
+/// Google's default). Prints the times, the tokens by kind and the step count; writes the digest
+/// to NAVISUAL_DIGEST_OUT.
+#[tokio::test]
+#[ignore]
+async fn video_watch_live() {
+    let out = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
+    std::fs::create_dir_all(&out).expect("out dir");
+    let model = env("NAVISUAL_DIGEST_MODELS");
+    let (provider, name) = model.split_once(':').expect("provider:model");
+    assert_eq!(provider, "gemini", "watching needs Gemini");
+    let resolution: super::watch::Resolution = match std::env::var("NAVISUAL_WATCH_RES").ok().as_deref() {
+        Some("low") => Some("low"),
+        Some("medium") => Some("medium"),
+        Some("high") => Some("high"),
+        _ => None,
+    };
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let mut config = Config::load(Some(&env_path));
+    config.api_provider = "gemini".into();
+    config.gemini_model = name.into();
+    let session_dir = std::env::temp_dir().join(format!("navisual-watch-{}", std::process::id()));
+    let mut router = AiRouter::new(config, CostTracker::new(None), SessionManager::new(session_dir), None);
+    for path in env("NAVISUAL_VIDEO").split(';') {
+        let path = PathBuf::from(path);
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        let bytes = std::fs::read(&path).expect("read video");
+        let size = bytes.len();
+        let mime = super::watch::mime_of(&path);
+        let gemini = router.gemini().expect("gemini client");
+        let t0 = Instant::now();
+        let up = match gemini.upload_file(bytes, mime, &file).await {
+            Ok(u) => u,
+            Err(e) => {
+                println!("[watch] {file}: upload failed: {e:#}");
+                continue;
+            }
+        };
+        let t_up = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        let ready = gemini.wait_file(&up, std::time::Duration::from_secs(600)).await;
+        let t_proc = t1.elapsed().as_millis();
+        if let Err(e) = ready {
+            println!("[watch] {file}: {e:#}");
+            let _ = gemini.delete_file(&up).await;
+            continue;
+        }
+        let t2 = Instant::now();
+        let msgs = super::watch::messages(&file, None, &up.uri, Some(&up.mime), resolution);
+        let answer = router.send_tool_request(msgs, digest::tool(), digest::MAX_TOKENS, None).await;
+        let t_digest = t2.elapsed().as_millis();
+        let gemini = router.gemini().expect("gemini client");
+        let by_kind = gemini.take_modalities();
+        let deleted = gemini.delete_file(&up).await;
+        println!(
+            "[watch] {file}: {:.1} MB uploaded with no key on the bytes in {t_up} ms, processed in {t_proc} ms, deleted: {}",
+            size as f64 / 1e6,
+            deleted.is_ok()
+        );
+        match answer {
+            Ok((args, input, output)) => {
+                let d = digest::parse(&args);
+                println!(
+                    "[watch] {file} ({resolution:?}): digest {:?}, {} steps, {t_digest} ms, {input} in / {output} out; by kind {}",
+                    d.kind,
+                    d.steps.len(),
+                    by_kind.map(|v| v.to_string()).unwrap_or_default()
+                );
+                let tag = resolution.unwrap_or("default");
+                std::fs::write(out.join(format!("{file}.watch-{tag}.json")), serde_json::to_string_pretty(&args).unwrap())
+                    .expect("write digest");
+            }
+            Err(e) => println!("[watch] {file}: digest failed: {e:#}"),
+        }
+    }
+}
+
+/// A YouTube video through the app's own path: `read_page` (its title only) and
+/// `first_turn_block` (Gemini watching it), on BYOK Gemini (NAVISUAL_DIGEST_MODELS=gemini:<model>)
+/// or any other provider to see the note. NAVISUAL_YOUTUBE: addresses, `;`-separated. Prints the
+/// outcome, times, tokens by kind and the steps with their times; writes the digest to
+/// NAVISUAL_DIGEST_OUT.
+#[tokio::test]
+#[ignore]
+async fn youtube_watch_live() {
+    let out = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
+    std::fs::create_dir_all(&out).expect("out dir");
+    let model = env("NAVISUAL_DIGEST_MODELS");
+    let (provider, name) = model.split_once(':').expect("provider:model");
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let mut config = Config::load(Some(&env_path));
+    config.api_provider = provider.to_string();
+    match provider {
+        "gemini" => config.gemini_model = name.into(),
+        "qwen" => config.qwen_model = name.into(),
+        "openai" => config.openai_model = name.into(),
+        other => panic!("unknown provider {other:?}"),
+    }
+    let session_dir = std::env::temp_dir().join(format!("navisual-youtube-{}", std::process::id()));
+    let mut router = AiRouter::new(config, CostTracker::new(None), SessionManager::new(session_dir), None);
+    for address in env("NAVISUAL_YOUTUBE").split(';') {
+        let t0 = Instant::now();
+        let page = read_page(address, None).await.expect("read");
+        let t_read = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        let before = tokens(&mut router);
+        let (_, followed, outcome) = super::first_turn_block(&mut router, &page).await;
+        let after = tokens(&mut router);
+        let by_kind = router.gemini().and_then(|g| g.take_modalities()).map(|v| v.to_string()).unwrap_or_default();
+        println!(
+            "[youtube] {address}: title {:?} in {t_read} ms; {outcome:?} in {} ms, {} in / {} out; by kind {by_kind}",
+            page.doc.source.title,
+            t1.elapsed().as_millis(),
+            after.0 - before.0,
+            after.1 - before.1
+        );
+        if let Some(f) = followed {
+            for s in &f.digest.steps {
+                let at = s.at.map(|a| format!("{}:{:02}", a / 60, a % 60)).unwrap_or_default();
+                println!("  {:>2} {at:>6} {}", s.n, s.action);
+            }
+            let id = address.rsplit(['=', '/']).next().unwrap_or("video");
+            std::fs::write(out.join(format!("youtube-{id}.json")), serde_json::to_string_pretty(&f.digest).unwrap())
+                .expect("write digest");
         }
     }
 }
