@@ -711,6 +711,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.fileReading": "📎 正在读取 {name}…",
   "tut.videoReading": "🎬 正在读取视频 {name}…每 10 分钟的视频大约要 1 分钟。",
   "tut.videoNotHeard": "🎬 没有把讲解的话写下来：现在用的 AI 模型不接收声音。Navisual 读了视频里的画面和画面上的字。",
+  "tut.videoNotHeardManaged": "🎬 没有把讲解的话写下来：托管模式暂时不听视频里的讲解。Navisual 读了视频里的画面和画面上的字。用自己的 Gemini key，或 Qwen 的 omni 模型，讲解也会写下来。",
   "tut.videoHeardFailed": "🎬 这次没能把讲解的话写下来。Navisual 读了视频里的画面和画面上的字。",
   "err.videoUnreadable": "Navisual 播放不了这个视频。Windows 能播放 MP4、WebM、MOV、MKV、AVI 和 WMV，有的格式要从微软商店装解码器。",
   "err.fileLocked": "这个 PDF 要密码才能打开。请打开它，另存或打印一份不带密码的副本，再附加那份。",

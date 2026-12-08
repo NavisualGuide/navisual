@@ -735,6 +735,7 @@ export const en = {
   "tut.fileReading": "📎 Reading {name}…",
   "tut.videoReading": "🎬 Reading the video {name}… about a minute for every ten minutes of video.",
   "tut.videoNotHeard": "🎬 The narration wasn't written down: the AI model in use doesn't take sound. Navisual read the video's screens and the text on them.",
+  "tut.videoNotHeardManaged": "🎬 The narration wasn't written down: managed mode doesn't listen to a video's narration yet. Navisual read the video's screens and the text on them. With your own Gemini key, or a Qwen omni model, the narration is written down too.",
   "tut.videoHeardFailed": "🎬 The narration couldn't be written down this time. Navisual read the video's screens and the text on them.",
   "err.videoUnreadable": "Navisual couldn't play this video. Windows plays MP4, WebM, MOV, MKV, AVI and WMV; some need a codec from the Microsoft Store.",
   "err.fileLocked": "That PDF opens only with a password. Open it, save or print a copy without one, and attach that.",

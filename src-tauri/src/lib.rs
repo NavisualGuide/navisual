@@ -8144,9 +8144,10 @@ async fn attach_tutorial_video(
         "[tutorial] video {name:?}: {secs} s, {sampled} frames compared, {kept} kept, {pieces} pieces of sound, {} ms",
         started.elapsed().as_millis()
     );
-    let heard = {
+    let (heard, managed) = {
         let mut router = state.ai_router.lock().await;
-        tutorial::hear_video(&mut router, &read).await
+        let managed = router.config.api_provider == "managed";
+        (tutorial::hear_video(&mut router, &read).await, managed)
     };
     let video_note = match &heard {
         tutorial::transcribe::Heard::Said { segments, lang } => {
@@ -8154,6 +8155,8 @@ async fn attach_tutorial_video(
             None
         }
         tutorial::transcribe::Heard::NothingSaid => None,
+        // Managed is not the model's doing: the relay does not take sound yet.
+        tutorial::transcribe::Heard::CannotHear if managed => Some("video_not_heard_managed"),
         tutorial::transcribe::Heard::CannotHear => Some("video_not_heard"),
         tutorial::transcribe::Heard::Failed => Some("video_heard_failed"),
     };

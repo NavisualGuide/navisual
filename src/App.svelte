@@ -3470,6 +3470,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       if (!page) return;
       pastedPage = page;
       if (page.video_note === "video_not_heard") addToHistory("system", t("tut.videoNotHeard"));
+      else if (page.video_note === "video_not_heard_managed") addToHistory("system", t("tut.videoNotHeardManaged"));
       else if (page.video_note === "video_heard_failed") addToHistory("system", t("tut.videoHeardFailed"));
       if (prefillActive) {
         task = "";
