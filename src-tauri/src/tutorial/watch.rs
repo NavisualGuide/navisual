@@ -8,6 +8,7 @@
 //! The steps carry the time each is shown at (`Step::at`, asked as m:ss), so a local file's
 //! frames can be cut at those times.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// How sharp the frames Gemini sees are: `low`, `medium` or `high` (Google's media resolution);
@@ -23,7 +24,7 @@ empty and give each step at, when it is shown being done, as m:ss.";
 /// YouTube address (no mime).
 pub fn messages(name: &str, length_ms: Option<u64>, uri: &str, mime: Option<&str>, resolution: Resolution) -> Vec<Value> {
     let length = length_ms.map(|ms| format!(", {} long", super::transcribe::clock(ms))).unwrap_or_default();
-    let mut file = json!({"uri": uri, "end_s": MAX_WATCH_S});
+    let mut file = json!({"uri": uri, "end_s": WATCH_BUDGET_S});
     if let Some(m) = mime {
         file["mime"] = json!(m);
     }
@@ -41,25 +42,165 @@ pub fn messages(name: &str, length_ms: Option<u64>, uri: &str, mime: Option<&str
 
 const EMBEDDED_NOTE: &str = "
 
-The page also plays a video where it says [Video: ...]; it is attached, watch it with its sound. Take the steps from the page and the video together, one step for what both show. Copy on-screen names as they appear on screen. Give at, as m:ss, for a step the video shows being done.";
+The page also plays videos where it says [Video: ...]. The ones attached below are watched with their sound, in the order the page plays them, each from and to the time its label gives; a video not attached was not watched. Take the steps from the page and the videos together, one step for what both show. Copy on-screen names as they appear on screen. Give at, as m:ss, for a step a video shows being done.";
 
-/// A page's digest request (`digest::messages`) with the video it embeds attached, for Gemini to
-/// watch alongside the text and pictures (plan 4.4: an embedded player counts as its link).
-pub fn with_embedded(mut messages: Vec<Value>, video: &str) -> Vec<Value> {
+/// A page's digest request (`digest::messages`) with the parts of the videos it embeds that fit
+/// the budget ([`plan`]) attached, for Gemini to watch alongside the text and pictures (plan
+/// 4.4: an embedded player counts as its link).
+pub fn with_embedded(mut messages: Vec<Value>, parts: &[Part]) -> Vec<Value> {
     if let Some(system) = messages.first_mut().and_then(|m| m.get_mut("content")) {
         if let Some(text) = system.as_str() {
             *system = json!(format!("{text}{EMBEDDED_NOTE}"));
         }
     }
     if let Some(content) = messages.get_mut(1).and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut) {
-        content.push(json!({"type": "text", "text": format!("[Video: {video}]")}));
-        content.push(json!({"type": "file_data", "file_data": {"uri": video, "end_s": MAX_WATCH_S}}));
+        for p in parts {
+            content.extend(p.attached());
+        }
     }
     messages
 }
 
-/// How much of a YouTube video Gemini watches: the first hour, as a local video is read (`video`).
-pub const MAX_WATCH_S: u64 = 3600;
+const CONTINUED_NOTE: &str = "\n\nThe tutorial is a video, or videos, watched in parts: the steps \
+already taken from the parts before are listed, and the next part is attached, each video from and \
+to the time its label gives. Watch it with its sound and give only the steps it adds after those, \
+numbered on from them; do not repeat a step already listed. Take the steps from what is done on screen \
+and what is said; when they disagree, trust the screen. Copy on-screen names as they appear on screen. \
+Leave image empty and give each step at, when it is shown being done, as m:ss of its video.";
+
+/// The digest request for the next part of watched videos (the card's "watch on"): the steps so
+/// far as text, and the parts to watch now.
+pub fn continued(title: &str, so_far: &str, last_step: u32, parts: &[Part]) -> Vec<Value> {
+    let mut content = vec![json!({"type": "text", "text": format!(
+        "[Tutorial video, continued] {title}\nSteps already taken, 1 to {last_step}:\n{so_far}"
+    )})];
+    for p in parts {
+        content.extend(p.attached());
+    }
+    vec![
+        json!({"role": "system", "content": format!("{}{CONTINUED_NOTE}", super::digest::SYSTEM)}),
+        json!({"role": "user", "content": content}),
+    ]
+}
+
+/// How much video one request watches, every video counted together: 15 minutes for now (the
+/// founder, 2026-12-08; to be tuned on cost and use before release). Beyond it the card offers
+/// to watch on. A local video file is read in the same stretches (`video`).
+pub const WATCH_BUDGET_S: u64 = 900;
+
+/// A video Gemini watches by its address, and its length when YouTube said.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    pub url: String,
+    pub length_s: Option<u64>,
+}
+
+/// A stretch of one video to watch, in seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub url: String,
+    pub from_s: u64,
+    pub to_s: u64,
+}
+
+impl Part {
+    /// The label and the video, as the request carries them.
+    fn attached(&self) -> [Value; 2] {
+        let (from, to) = (super::transcribe::clock(self.from_s * 1000), super::transcribe::clock(self.to_s * 1000));
+        let mut file = json!({"uri": self.url, "end_s": self.to_s});
+        if self.from_s > 0 {
+            file["start_s"] = json!(self.from_s);
+        }
+        [
+            json!({"type": "text", "text": format!("[Video: {}, watched from {from} to {to}]", self.url)}),
+            json!({"type": "file_data", "file_data": file}),
+        ]
+    }
+}
+
+/// The parts of `videos` to watch next, from video `from.0` at second `from.1`, in order until
+/// `budget` seconds are taken, and where the part after them starts (None: nothing is left).
+/// A video whose length is unknown takes what is left of the budget and is taken to go on.
+pub fn plan(videos: &[Clip], from: (usize, u64), budget: u64) -> (Vec<Part>, Option<(usize, u64)>) {
+    let (mut i, mut at, mut left) = (from.0, from.1, budget);
+    let mut parts = Vec::new();
+    while i < videos.len() && left > 0 {
+        let v = &videos[i];
+        let take = match v.length_s {
+            Some(len) if at >= len => {
+                (i, at) = (i + 1, 0);
+                continue;
+            }
+            Some(len) => (len - at).min(left),
+            None => left,
+        };
+        parts.push(Part { url: v.url.clone(), from_s: at, to_s: at + take });
+        left -= take;
+        at += take;
+        if v.length_s.is_some_and(|len| at >= len) {
+            (i, at) = (i + 1, 0);
+        }
+    }
+    let next = (i < videos.len()).then_some((i, at));
+    (parts, next)
+}
+
+/// The videos as clips, each with its length from YouTube's page, asked all at once (a page's
+/// videos are few: Gemini takes ten a request, and more are not watched).
+pub async fn clips(urls: &[String]) -> Vec<Clip> {
+    let asked = urls.iter().take(MAX_VIDEOS).map(|u| async move { Clip { url: u.clone(), length_s: youtube_length(u).await } });
+    futures_util::future::join_all(asked).await
+}
+
+/// Videos a page may have watched, in page order; the rest are not.
+pub const MAX_VIDEOS: usize = 10;
+
+/// A YouTube video's length in seconds, read from its public watch page (no key); None when the
+/// page does not say (a consent page, a changed layout), and the video is then watched as if it
+/// went on. The address is YouTube's own, as for the title.
+async fn youtube_length(address: &str) -> Option<u64> {
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().ok()?;
+    let r = client.get(address).header("Accept-Language", "en").send().await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let len = length_in(&r.text().await.ok()?);
+    log::info!("[tutorial] {address}: {len:?} s long");
+    len
+}
+
+/// The length a YouTube watch page states: its player data's `"lengthSeconds":"634"`, else its
+/// `<meta itemprop="duration" content="PT10M34S">`.
+fn length_in(html: &str) -> Option<u64> {
+    let digits = |s: &str| s.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().ok();
+    const SECONDS: &str = "\"lengthSeconds\":\"";
+    const ISO: &str = "itemprop=\"duration\" content=\"PT";
+    if let Some(i) = html.find(SECONDS) {
+        if let Some(s) = digits(&html[i + SECONDS.len()..]).filter(|&s| s > 0) {
+            return Some(s);
+        }
+    }
+    let i = html.find(ISO)?;
+    let rest = &html[i + ISO.len()..];
+    let iso = &rest[..rest.find('"')?];
+    let (mut total, mut n) = (0u64, String::new());
+    for c in iso.chars() {
+        match c {
+            '0'..='9' => n.push(c),
+            'H' | 'M' | 'S' => {
+                let v: u64 = n.parse().ok()?;
+                total += v * match c {
+                    'H' => 3600,
+                    'M' => 60,
+                    _ => 1,
+                };
+                n.clear();
+            }
+            _ => return None,
+        }
+    }
+    (total > 0).then_some(total)
+}
 
 /// A YouTube video's address in the one form Gemini takes (`https://www.youtube.com/watch?v=ID`),
 /// from any of the forms people paste: `watch?v=`, `youtu.be/`, `/shorts/`, `/embed/`, `/live/`,
@@ -126,7 +267,7 @@ mod tests {
         let parts = &body["contents"][0]["parts"];
         assert_eq!(parts[0]["text"], "[Tutorial video] demo.mp4, 1:06 long");
         assert_eq!(parts[1]["fileData"], json!({"fileUri": "https://files/abc", "mimeType": "video/mp4"}));
-        assert_eq!(parts[1]["videoMetadata"], json!({"endOffset": "3600s"}));
+        assert_eq!(parts[1]["videoMetadata"], json!({"endOffset": "900s"}));
         assert_eq!(body["generationConfig"]["mediaResolution"], "MEDIA_RESOLUTION_HIGH");
         assert!(body["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("give each step at, when it is shown being done, as m:ss"));
     }
@@ -136,7 +277,7 @@ mod tests {
         let m = messages("Video", None, "https://www.youtube.com/watch?v=x", None, None);
         let body = crate::ai::one_call::gemini_body(&m, &super::super::digest::tool(), None);
         assert_eq!(body["contents"][0]["parts"][1]["fileData"], json!({"fileUri": "https://www.youtube.com/watch?v=x"}));
-        assert_eq!(body["contents"][0]["parts"][1]["videoMetadata"], json!({"endOffset": "3600s"}));
+        assert_eq!(body["contents"][0]["parts"][1]["videoMetadata"], json!({"endOffset": "900s"}));
         assert!(body.get("generationConfig").is_none());
     }
 
@@ -181,15 +322,58 @@ mod tests {
     #[test]
     fn an_embedded_video_rides_with_the_page() {
         let page = vec![json!({"role": "system", "content": "SYSTEM"}), json!({"role": "user", "content": [{"type": "text", "text": "page"}]})];
-        let m = with_embedded(page, "https://www.youtube.com/watch?v=rZKBgV9a41A");
+        let a = "https://www.youtube.com/watch?v=rZKBgV9a41A";
+        let b = "https://www.youtube.com/watch?v=bbbbbbbbbbb";
+        let parts = [Part { url: a.into(), from_s: 0, to_s: 300 }, Part { url: b.into(), from_s: 0, to_s: 600 }];
+        let m = with_embedded(page, &parts);
         assert!(m[0]["content"].as_str().unwrap().starts_with("SYSTEM
 
-The page also plays a video"));
+The page also plays videos"));
         let c = m[1]["content"].as_array().unwrap();
-        assert_eq!(c.len(), 3);
+        assert_eq!(c.len(), 5);
         assert_eq!(c[0]["text"], "page");
-        assert_eq!(c[2]["file_data"]["uri"], "https://www.youtube.com/watch?v=rZKBgV9a41A");
-        assert_eq!(c[2]["file_data"]["end_s"], MAX_WATCH_S);
-        assert!(c[2]["file_data"].get("mime").is_none());
+        assert_eq!(c[1]["text"], format!("[Video: {a}, watched from 0:00 to 5:00]"));
+        assert_eq!(c[2]["file_data"], json!({"uri": a, "end_s": 300}));
+        assert_eq!(c[4]["file_data"], json!({"uri": b, "end_s": 600}));
+    }
+
+    #[test]
+    fn videos_are_watched_in_page_order_until_the_budget_is_taken() {
+        let clip = |u: &str, l: Option<u64>| Clip { url: u.into(), length_s: l };
+        let part = |u: &str, f: u64, t: u64| Part { url: u.into(), from_s: f, to_s: t };
+        let v = [clip("a", Some(300)), clip("b", Some(1000)), clip("c", Some(60))];
+        // a whole, then b up to the budget; b goes on.
+        assert_eq!(plan(&v, (0, 0), 900), (vec![part("a", 0, 300), part("b", 0, 600)], Some((1, 600))));
+        // Watching on: the rest of b, then c; nothing is left.
+        assert_eq!(plan(&v, (1, 600), 900), (vec![part("b", 600, 1000), part("c", 0, 60)], None));
+        // A video that ends where the budget does leaves the next one whole.
+        assert_eq!(plan(&v[..2], (0, 0), 300), (vec![part("a", 0, 300)], Some((1, 0))));
+        assert_eq!(plan(&v[..1], (0, 0), 300), (vec![part("a", 0, 300)], None));
+        // An unknown length takes the rest of the budget and is taken to go on.
+        let u = [clip("a", Some(300)), clip("x", None), clip("c", Some(60))];
+        assert_eq!(plan(&u, (0, 0), 900), (vec![part("a", 0, 300), part("x", 0, 600)], Some((1, 600))));
+        assert_eq!(plan(&u, (1, 600), 900), (vec![part("x", 600, 1500)], Some((1, 1500))));
+        assert_eq!(plan(&[], (0, 0), 900), (vec![], None));
+    }
+
+    #[test]
+    fn a_later_part_starts_where_the_last_one_stopped() {
+        let p = [Part { url: "https://www.youtube.com/watch?v=x".into(), from_s: 900, to_s: 1800 }];
+        let m = continued("Pants", "1. Click Add\n", 12, &p);
+        let body = crate::ai::one_call::gemini_body(&m, &super::super::digest::tool(), None);
+        let parts = &body["contents"][0]["parts"];
+        assert!(parts[0]["text"].as_str().unwrap().starts_with("[Tutorial video, continued] Pants\nSteps already taken, 1 to 12:"));
+        assert_eq!(parts[1]["text"], "[Video: https://www.youtube.com/watch?v=x, watched from 15:00 to 30:00]");
+        assert_eq!(parts[2]["videoMetadata"], json!({"startOffset": "900s", "endOffset": "1800s"}));
+        assert!(body["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("give only the steps it adds after those"));
+    }
+
+    #[test]
+    fn the_length_is_read_from_the_watch_page() {
+        assert_eq!(length_in(r#"..."videoDetails":{"videoId":"x","lengthSeconds":"634","#), Some(634));
+        assert_eq!(length_in(r#"<meta itemprop="duration" content="PT10M34S">"#), Some(634));
+        assert_eq!(length_in(r#"<meta itemprop="duration" content="PT1H2M3S">"#), Some(3723));
+        assert_eq!(length_in(r#""lengthSeconds":"0" <meta itemprop="duration" content="PT0M7S">"#), Some(7));
+        assert_eq!(length_in("<html>consent</html>"), None);
     }
 }

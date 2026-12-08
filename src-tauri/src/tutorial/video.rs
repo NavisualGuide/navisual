@@ -27,8 +27,9 @@ pub(super) const MAX_KEPT: usize = 40;
 const MAX_WIDTH: u32 = 1920;
 /// The sound, as a transcript service wants it.
 pub(super) const AUDIO_RATE: u32 = 16_000;
-/// Video read at most; the rest is left, and the document says so.
-const MAX_MS: u64 = 3_600_000;
+/// Video read at a time, the same stretch Gemini watches (`watch::WATCH_BUDGET_S`); the rest is
+/// left for the card's "watch on", and the document says so.
+const WINDOW_MS: u64 = super::watch::WATCH_BUDGET_S * 1000;
 /// The files read as video.
 pub const EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "avi", "wmv"];
 
@@ -37,10 +38,14 @@ pub(super) struct Video {
     pub kept: Vec<Kept<Vec<u8>>>,
     /// Frames compared.
     pub sampled: usize,
+    /// Where this stretch starts, and the last frame read (both from the start of the video).
+    pub start_ms: u64,
     pub duration_ms: u64,
+    /// The whole video's length, when the file says.
+    pub length_ms: Option<u64>,
     /// 16 kHz mono; empty when the video has no sound.
     pub audio: Vec<i16>,
-    /// Longer than `MAX_MS`; only that much was read.
+    /// Goes on past this stretch (`WINDOW_MS`); only that much was read.
     pub cut: bool,
 }
 
@@ -66,8 +71,9 @@ impl Drop for MfSession {
 }
 
 
-/// Read `path`: the screens to keep and the sound. Blocking; minutes of video take seconds.
-pub(super) fn read(path: &std::path::Path) -> Result<Video> {
+/// Read `path` from `from_ms` on, one stretch (`WINDOW_MS`): the screens to keep and the sound.
+/// Blocking; minutes of video take seconds.
+pub(super) fn read(path: &std::path::Path, from_ms: u64) -> Result<Video> {
     let _mf = MfSession::start()?;
     let reader = unsafe {
         let mut attrs: Option<IMFAttributes> = None;
@@ -129,8 +135,35 @@ pub(super) fn read(path: &std::path::Path) -> Result<Video> {
         let cur = reader.GetCurrentMediaType(video)?;
         cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or(w as i32 * 4)
     };
+    // 100-ns units, as Media Foundation counts.
+    let length_ms = unsafe { reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) }
+        .ok()
+        .and_then(|v| u64::try_from(&v).ok())
+        .map(|t| t / 10_000)
+        .filter(|&ms| ms > 0);
+    if from_ms > 0 {
+        // Lands on the key frame before; what comes before `from_ms` is dropped as it is read.
+        let at = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from((from_ms * 10_000) as i64);
+        unsafe { reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &at) }.context("seek")?;
+    }
 
-    let mut frames = Frames { reader: &reader, video, w, h, stride, next_ms: 0, picked_ms: None, last_ms: 0, audio: Vec::new(), audio_on: audio.is_some(), video_on: true, cut: false, error: None };
+    let mut frames = Frames {
+        reader: &reader,
+        video,
+        w,
+        h,
+        stride,
+        from_ms,
+        end_ms: from_ms + WINDOW_MS,
+        next_ms: from_ms,
+        picked_ms: None,
+        last_ms: from_ms,
+        audio: Vec::new(),
+        audio_on: audio.is_some(),
+        video_on: true,
+        cut: false,
+        error: None,
+    };
     let (kept, sampled) = animation::key_frames(&mut frames, SETTLED_MS, MAX_KEPT, |f| jpeg(&f, 90));
     if let Some(e) = frames.error.take() {
         return Err(e);
@@ -138,13 +171,13 @@ pub(super) fn read(path: &std::path::Path) -> Result<Video> {
     // The sound may run past the last frame.
     while let (true, Some(a), false) = (frames.audio_on, audio, frames.cut) {
         frames.read_one(a)?;
-        if frames.audio.len() as u64 > MAX_MS * AUDIO_RATE as u64 / 1000 {
+        if frames.audio.len() as u64 > WINDOW_MS * AUDIO_RATE as u64 / 1000 {
             break;
         }
     }
     let mut kept = animation::trim(kept, MAX_KEPT);
     animation::rebox(&mut kept);
-    Ok(Video { kept, sampled, duration_ms: frames.last_ms, audio: frames.audio, cut: frames.cut })
+    Ok(Video { kept, sampled, start_ms: from_ms, duration_ms: frames.last_ms, length_ms, audio: frames.audio, cut: frames.cut })
 }
 
 fn jpeg(img: &RgbaImage, quality: u8) -> Vec<u8> {
@@ -155,10 +188,11 @@ fn jpeg(img: &RgbaImage, quality: u8) -> Vec<u8> {
     out
 }
 
-/// The kept frames as the digest's pictures, numbered from 1: each one's time, and its text --
+/// The kept frames as the digest's pictures, numbered from `first` (1, or on from an earlier
+/// part's): each one's time, and its text --
 /// all of the first screen's, then only what is inside the part that changed, with that part's
 /// box (0-1000 of the frame), as for a GIF. Blocking (OCR).
-pub(super) fn pictures(v: &Video, ocr_hint: Option<&str>) -> Vec<Picture> {
+pub(super) fn pictures(v: &Video, first: usize, ocr_hint: Option<&str>) -> Vec<Picture> {
     // Four at a time: OCR is most of it, and each call has its own recognizer.
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = parking_lot::Mutex::new(Vec::new());
@@ -169,7 +203,7 @@ pub(super) fn pictures(v: &Video, ocr_hint: Option<&str>) -> Vec<Picture> {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(k) = v.kept.get(i) else { break };
-                    if let Some(p) = picture(i + 1, k, ocr_hint) {
+                    if let Some(p) = picture(first + i, k, ocr_hint) {
                         done.lock().push(p);
                     }
                 }
@@ -211,9 +245,10 @@ fn picture(n: usize, k: &Kept<Vec<u8>>, ocr_hint: Option<&str>) -> Option<Pictur
     Some(Picture { n, width: fw, height: fh, jpeg, text })
 }
 
-/// The sound in pieces of at most `transcribe::PIECE_MS`, each as MP3: (where it starts, how
-/// long it is, the MP3). Empty when nothing in it is loud enough to be speech.
-pub(super) fn sound_pieces(pcm: &[i16]) -> Result<Vec<(u64, u64, Vec<u8>)>> {
+/// The sound in pieces of at most `transcribe::PIECE_MS`, each as MP3: (where it starts in the
+/// video, `start_ms` being where `pcm` does; how long it is; the MP3). Empty when nothing in it is
+/// loud enough to be speech.
+pub(super) fn sound_pieces(pcm: &[i16], start_ms: u64) -> Result<Vec<(u64, u64, Vec<u8>)>> {
     if !transcribe::has_sound(pcm) {
         return Ok(Vec::new());
     }
@@ -221,21 +256,23 @@ pub(super) fn sound_pieces(pcm: &[i16]) -> Result<Vec<(u64, u64, Vec<u8>)>> {
     let mut out = Vec::new();
     for (i, piece) in pcm.chunks(per_piece).enumerate() {
         let ms = piece.len() as u64 * 1000 / AUDIO_RATE as u64;
-        out.push((i as u64 * transcribe::PIECE_MS, ms, mp3(piece)?));
+        out.push((start_ms + i as u64 * transcribe::PIECE_MS, ms, mp3(piece)?));
     }
     Ok(out)
 }
 
 /// The video as a tutorial: what is said, each part with its time, and the screens where
-/// something changed, each with its time, in the order they happen. `name` is the file's.
-pub(super) fn doc(name: &str, v: &Video, said: &transcribe::Heard) -> TutorialDoc {
+/// something changed, each with its time, in the order they happen, the pictures numbered from
+/// `first` as [`pictures`] numbers them. `name` is the file's.
+pub(super) fn doc(name: &str, v: &Video, first: usize, said: &transcribe::Heard) -> TutorialDoc {
     let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name).to_string();
+    let length = v.length_ms.unwrap_or(v.duration_ms);
     let mut intro = format!(
         "A video, {} long, read on this computer: what is said in it, each part with when, and the screens where something changed, each picture with when, in the order they happen.",
-        clock(v.duration_ms)
+        clock(length)
     );
-    if v.cut {
-        intro.push_str(&format!(" Only its first {} were read.", clock(MAX_MS)));
+    if v.start_ms > 0 || v.cut {
+        intro.push_str(&format!(" This is the part from {} to {}.", clock(v.start_ms), clock(v.duration_ms)));
     }
     match said {
         transcribe::Heard::Said { .. } => {}
@@ -263,7 +300,7 @@ pub(super) fn doc(name: &str, v: &Video, said: &transcribe::Heard) -> TutorialDo
             _ => {
                 let (i, k) = f.next().expect("peeked");
                 blocks.push(Block::Image(ImageRef {
-                    n: i + 1,
+                    n: first + i,
                     url: format!("video:{stem}#t={}", k.at_ms),
                     alt: None,
                     caption: Some(format!("Screen at {}", clock(k.at_ms))),
@@ -342,13 +379,16 @@ struct Frames<'a> {
     w: u32,
     h: u32,
     stride: i32,
+    /// The stretch read: frames and sound before `from_ms` are dropped, `end_ms` stops it.
+    from_ms: u64,
+    end_ms: u64,
     next_ms: u64,
     picked_ms: Option<u64>,
     last_ms: u64,
     audio: Vec<i16>,
     audio_on: bool,
     video_on: bool,
-    /// Stopped at `MAX_MS`.
+    /// Stopped at `end_ms`.
     cut: bool,
     error: Option<anyhow::Error>,
 }
@@ -373,7 +413,7 @@ impl Frames<'_> {
         let ms = (ts.max(0) / 10_000) as u64;
         let video = index == self.video;
         if video {
-            if ms > MAX_MS {
+            if ms >= self.end_ms {
                 self.video_on = false;
                 self.audio_on = false;
                 self.cut = true;
@@ -384,6 +424,9 @@ impl Frames<'_> {
             if ms + 10 < self.next_ms {
                 return Ok(None);
             }
+        } else if ms + 10 < self.from_ms {
+            // Sound from before the stretch, read since the seek landed on an earlier key frame.
+            return Ok(None);
         }
         let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
         let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
@@ -446,11 +489,15 @@ mod tests {
     fn video_live() {
         for path in std::env::var("NAVISUAL_VIDEO").expect("NAVISUAL_VIDEO").split(';') {
             let t0 = std::time::Instant::now();
-            match super::read(std::path::Path::new(path)) {
+            let from = std::env::var("NAVISUAL_VIDEO_FROM_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            match super::read(std::path::Path::new(path), from) {
                 Ok(v) => {
                     println!(
-                        "=== {path}: {:.1} s of video, {} frames compared, {} kept, {:.1} s of sound, read in {} ms",
+                        "=== {path}: {:.1} to {:.1} s of {:?} ms (cut {}), {} frames compared, {} kept, {:.1} s of sound, read in {} ms",
+                        v.start_ms as f64 / 1000.0,
                         v.duration_ms as f64 / 1000.0,
+                        v.length_ms,
+                        v.cut,
                         v.sampled,
                         v.kept.len(),
                         v.audio.len() as f64 / super::AUDIO_RATE as f64,
@@ -468,7 +515,7 @@ mod tests {
                     }
                     if std::env::var("NAVISUAL_VIDEO_OCR").is_ok() {
                         let t2 = std::time::Instant::now();
-                        let p = super::pictures(&v, None);
+                        let p = super::pictures(&v, 1, None);
                         println!("  text of {} frames read in {} ms", p.len(), t2.elapsed().as_millis());
                     }
                     let stem = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().to_string();

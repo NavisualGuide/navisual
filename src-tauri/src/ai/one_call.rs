@@ -184,9 +184,14 @@ pub fn gemini_body(messages: &[Value], tool: &Value, thinking: Option<Value>) ->
                             d["mimeType"] = json!(m);
                         }
                         let mut part = json!({"fileData": d});
-                        // Only so much of a long video is watched (`watch::MAX_WATCH_S`).
+                        // Only so much video is watched a request (`watch::WATCH_BUDGET_S`), and a
+                        // later part starts where the last one stopped.
                         if let Some(end) = f["end_s"].as_u64() {
-                            part["videoMetadata"] = json!({"endOffset": format!("{end}s")});
+                            let mut meta = json!({"endOffset": format!("{end}s")});
+                            if let Some(start) = f["start_s"].as_u64() {
+                                meta["startOffset"] = json!(format!("{start}s"));
+                            }
+                            part["videoMetadata"] = meta;
                         }
                         Some(part)
                     }

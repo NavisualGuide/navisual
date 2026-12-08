@@ -40,6 +40,9 @@ pub struct Card {
     pub mismatch: Option<&'static str>,
     /// This computer's Windows, as a person names it ("Windows 11").
     pub this_os: String,
+    /// Seconds of video taken in so far, when there is more to watch and the card can offer it
+    /// ([`More`]); None otherwise.
+    pub more_after_s: Option<u64>,
 }
 
 /// This computer's Windows as a person names it ("Windows 11"), read once; empty when unreadable.
@@ -130,6 +133,46 @@ pub struct Followed {
     /// their number in the page: the ones a step shows (plan 3.3).
     #[serde(default)]
     pub pictures: Vec<u32>,
+    /// What is left of the tutorial's videos past the budget (`watch::WATCH_BUDGET_S`), for the
+    /// card's "watch on"; None when everything was taken in or nothing was a video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<More>,
+}
+
+/// The rest of a tutorial's videos, past what one request takes in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct More {
+    /// Seconds taken in so far, every part counted.
+    pub watched_s: u64,
+    pub from: MoreFrom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MoreFrom {
+    /// Videos Gemini watches by their address: where the next part starts (which video, which
+    /// second).
+    Watch { videos: Vec<super::watch::Clip>, next: (usize, u64) },
+    /// A video file read on this computer, from `next_ms` on. Its path is not saved with the
+    /// session, so a reopened session cannot watch on. `next_picture` numbers the next part's
+    /// frames after this part's.
+    File {
+        #[serde(skip)]
+        path: Option<std::path::PathBuf>,
+        name: String,
+        next_ms: u64,
+        next_picture: usize,
+    },
+}
+
+impl More {
+    /// Whether the rest can be watched now.
+    pub fn available(&self) -> bool {
+        match &self.from {
+            MoreFrom::Watch { .. } => true,
+            MoreFrom::File { path, .. } => path.is_some(),
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -138,7 +181,7 @@ fn yes() -> bool {
 
 impl Followed {
     pub fn new(url: &str, digest: Digest, each_turn: bool) -> Self {
-        Self { url: super::for_log(url), digest, each_turn, chosen: None, pictures: Vec::new() }
+        Self { url: super::for_log(url), digest, each_turn, chosen: None, pictures: Vec::new(), more: None }
     }
 
     pub fn card(&self) -> Card {
@@ -174,6 +217,7 @@ impl Followed {
             mismatch: platform_mismatch(&d.platform, this_os()),
             // Unreadable: the system is still known to be Windows.
             this_os: if this_os().is_empty() { "Windows".into() } else { this_os().to_string() },
+            more_after_s: self.more.as_ref().filter(|m| m.available()).map(|m| m.watched_s),
         }
     }
 

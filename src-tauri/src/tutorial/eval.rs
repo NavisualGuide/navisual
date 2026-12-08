@@ -192,7 +192,7 @@ async fn video_digest_live() {
         let file = path.file_name().unwrap().to_string_lossy().to_string();
         let t0 = Instant::now();
         let p = path.clone();
-        let read = tokio::task::spawn_blocking(move || super::read_video(&p)).await.expect("join").expect("read video");
+        let read = tokio::task::spawn_blocking(move || super::read_video(&p, 0, 1)).await.expect("join").expect("read video");
         let (secs, sampled, kept, pieces) = read.summary();
         let t_read = t0.elapsed().as_millis();
         let t1 = Instant::now();
@@ -375,6 +375,100 @@ async fn youtube_watch_live() {
             std::fs::write(out.join(format!("youtube-{id}.json")), serde_json::to_string_pretty(&f.digest).unwrap())
                 .expect("write digest");
         }
+    }
+}
+
+/// The card's "keep watching" through the app's own path: each item of NAVISUAL_WATCH_ON
+/// (`;`-separated; a YouTube or page address, or a video file) read and digested as a first turn
+/// is (`first_turn_block`), then watched on (`watch_on`) up to NAVISUAL_WATCH_ON_TIMES times
+/// (default 1) while there is more. NAVISUAL_DIGEST_MODELS=provider:model. Prints each stretch's
+/// steps with their times and tokens; writes the final digest to NAVISUAL_DIGEST_OUT.
+#[tokio::test]
+#[ignore]
+async fn watch_on_live() {
+    let out = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
+    std::fs::create_dir_all(&out).expect("out dir");
+    let model = env("NAVISUAL_DIGEST_MODELS");
+    let (provider, name) = model.split_once(':').expect("provider:model");
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let mut config = Config::load(Some(&env_path));
+    config.api_provider = provider.to_string();
+    match provider {
+        "gemini" => config.gemini_model = name.into(),
+        "qwen" => config.qwen_model = name.into(),
+        "openai" => config.openai_model = name.into(),
+        other => panic!("unknown provider {other:?}"),
+    }
+    let times: usize = std::env::var("NAVISUAL_WATCH_ON_TIMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let session_dir = std::env::temp_dir().join(format!("navisual-watch-on-{}", std::process::id()));
+    let router = tokio::sync::Mutex::new(AiRouter::new(config, CostTracker::new(None), SessionManager::new(session_dir), None));
+    let show = |f: &super::route::Followed, from: usize| {
+        for s in f.digest.steps.iter().skip(from) {
+            let at = s.at.map(|a| format!("{}:{:02}", a / 60, a % 60)).unwrap_or_default();
+            let pic = s.image.map(|n| format!(" [picture {n}]")).unwrap_or_default();
+            println!("  {:>3} {at:>6} {}{pic}", s.n, s.action);
+        }
+    };
+    for item in env("NAVISUAL_WATCH_ON").split(';') {
+        let t0 = Instant::now();
+        let path = PathBuf::from(item);
+        let page = if path.is_file() {
+            let file = path.file_name().unwrap().to_string_lossy().to_string();
+            let p = path.clone();
+            let read = tokio::task::spawn_blocking(move || super::read_video(&p, 0, 1)).await.expect("join").expect("read video");
+            let heard = super::hear_video(&mut *router.lock().await, &read).await;
+            let f = file.clone();
+            let attached = tokio::task::spawn_blocking(move || super::finish_video(&f, read, &heard)).await.expect("join");
+            super::read_attached(attached).await
+        } else {
+            match read_page(item, None).await {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("[watch-on] {item}: not read ({e})");
+                    continue;
+                }
+            }
+        };
+        let before = tokens(&mut *router.lock().await);
+        let (_, followed, outcome) = super::first_turn_block(&mut *router.lock().await, &page).await;
+        let after = tokens(&mut *router.lock().await);
+        println!(
+            "[watch-on] {item}: {outcome:?} in {} ms, {} in / {} out",
+            t0.elapsed().as_millis(),
+            after.0 - before.0,
+            after.1 - before.1
+        );
+        let Some(mut f) = followed else { continue };
+        println!("  first stretch: {} steps; more: {:?}", f.digest.steps.len(), f.more);
+        show(&f, 0);
+        for _ in 0..times {
+            if f.more.is_none() {
+                break;
+            }
+            let (t1, before, had) = (Instant::now(), tokens(&mut *router.lock().await), f.digest.steps.len());
+            match super::watch_on(&router, &mut f).await {
+                Ok(w) => {
+                    let after = tokens(&mut *router.lock().await);
+                    println!(
+                        "  watched on {}-{} s: {} steps added in {} ms, {} in / {} out; more: {:?}",
+                        w.from_s,
+                        w.to_s,
+                        w.added,
+                        t1.elapsed().as_millis(),
+                        after.0 - before.0,
+                        after.1 - before.1,
+                        f.more
+                    );
+                    show(&f, had);
+                }
+                Err(code) => {
+                    println!("  watching on failed: {code}");
+                    break;
+                }
+            }
+        }
+        let id: String = item.rsplit(['=', '/', '\\']).next().unwrap_or("video").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        std::fs::write(out.join(format!("watch-on-{id}.json")), serde_json::to_string_pretty(&f.digest).unwrap()).expect("write digest");
     }
 }
 

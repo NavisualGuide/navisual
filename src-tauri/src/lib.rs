@@ -7950,7 +7950,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             tutorial::for_log(base.as_str()),
             page.title
         );
-        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None });
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None });
         Ok(Some(page))
     }
     #[cfg(not(windows))]
@@ -8047,7 +8047,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
             shown.millis,
             started.elapsed().as_millis()
         );
-        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None });
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None });
         Ok(page)
     }
     #[cfg(not(windows))]
@@ -8117,7 +8117,7 @@ async fn attach_tutorial_file(state: State<'_, AppState>, path: String) -> Resul
         started.elapsed().as_millis(),
         page.title
     );
-    *state.pasted_page.lock() = Some(tutorial::Attached { doc: f.doc, taken: f.taken, prepared: None });
+    *state.pasted_page.lock() = Some(tutorial::Attached { doc: f.doc, taken: f.taken, prepared: None, more: None });
     Ok(Some(page))
 }
 
@@ -8131,7 +8131,7 @@ async fn attach_tutorial_video(
     name: String,
 ) -> Result<Option<PastedPage>, String> {
     let started = std::time::Instant::now();
-    let read = match tokio::task::spawn_blocking(move || tutorial::read_video(&path)).await {
+    let read = match tokio::task::spawn_blocking(move || tutorial::read_video(&path, 0, 1)).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             log::info!("[tutorial] video {name:?}: {e:#}");
@@ -8140,8 +8140,10 @@ async fn attach_tutorial_video(
         Err(_) => return Err("video_unreadable".into()),
     };
     let (secs, sampled, kept, pieces) = read.summary();
+    let (_, _, length) = read.stretch();
     log::info!(
-        "[tutorial] video {name:?}: {secs} s, {sampled} frames compared, {kept} kept, {pieces} pieces of sound, {} ms",
+        "[tutorial] video {name:?}: {secs} s read of {:?} s, {sampled} frames compared, {kept} kept, {pieces} pieces of sound, {} ms",
+        length.map(|ms| ms / 1000),
         started.elapsed().as_millis()
     );
     let (heard, managed) = {
@@ -8205,6 +8207,53 @@ async fn drop_tutorial(state: State<'_, AppState>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct WatchedOnReply {
+    card: tutorial::route::Card,
+    added: usize,
+    /// The stretch taken in, in seconds of video counted together.
+    from_s: u64,
+    to_s: u64,
+}
+
+/// The card's "watch on" (`tutorial::watch_on`; the founder, 2026-12-08): the next stretch of the
+/// tutorial's videos taken in and its steps added to the list later turns carry. Returns the card
+/// as it now stands; an error is a code the panel translates. The router is not held while a
+/// video file is read, so a turn can run meanwhile; the result is dropped when the task or its
+/// tutorial changed in the meantime.
+#[tauri::command]
+async fn watch_on_tutorial(state: State<'_, AppState>) -> Result<WatchedOnReply, String> {
+    let (id, mut followed) = {
+        let router = state.ai_router.lock().await;
+        let Some(s) = router.session_manager.current_session.as_ref() else { return Err("tutorial_more_none".into()) };
+        let Some(f) = s.tutorial.clone() else { return Err("tutorial_more_none".into()) };
+        (s.id, f)
+    };
+    let done = tutorial::watch_on(&state.ai_router, &mut followed).await.map_err(str::to_string)?;
+    let mut router = state.ai_router.lock().await;
+    let same = router
+        .session_manager
+        .current_session
+        .as_ref()
+        .is_some_and(|s| s.id == id && s.tutorial.as_ref().is_some_and(|t| t.url == followed.url));
+    if !same {
+        log::info!("[tutorial] the task or its tutorial changed while watching on; the new steps are dropped");
+        return Err("tutorial_more_stale".into());
+    }
+    if let Some(page) = &done.page {
+        let wanted: Vec<u32> = followed.step_pictures().into_iter().filter(|n| !followed.pictures.contains(n)).collect();
+        let kept = keep_tutorial_pictures(&router, page, &wanted);
+        followed.pictures.extend(kept);
+    }
+    let session = router.session_manager.current_session.as_mut().expect("checked");
+    // A part chosen on the card meanwhile stays chosen.
+    followed.chosen = session.tutorial.as_ref().and_then(|t| t.chosen);
+    let card = followed.card();
+    session.tutorial = Some(followed);
+    router.session_manager.save_session(None);
+    Ok(WatchedOnReply { card, added: done.added, from_s: done.from_s, to_s: done.to_s })
 }
 
 /// The part of a tutorial with alternative parts the user chose on the card (plan 3.6), or
@@ -10334,6 +10383,7 @@ pub fn run() {
             browser_page_offer,
             read_open_page,
             attach_tutorial_file,
+            watch_on_tutorial,
             drop_tutorial,
             choose_tutorial_part,
             tutorial_picture,

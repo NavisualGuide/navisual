@@ -137,6 +137,22 @@ pub struct PictureIn<'a> {
     pub text: &'a [String],
 }
 
+const CONTINUED_NOTE: &str = "\n\nThis is a later stretch of a video read in parts: the steps already taken from the stretches before are listed first. Give only the steps this stretch adds after those, numbered on from them; do not repeat a step already listed.";
+
+/// A digest request ([`messages`]) for a later stretch of a video file (the card's "watch on"):
+/// the steps so far go first, and only the steps after them are asked for.
+pub fn continued(mut messages: Vec<Value>, so_far: &str, last_step: u32) -> Vec<Value> {
+    if let Some(system) = messages.first_mut().and_then(|m| m.get_mut("content")) {
+        if let Some(text) = system.as_str() {
+            *system = json!(format!("{text}{CONTINUED_NOTE}"));
+        }
+    }
+    if let Some(content) = messages.get_mut(1).and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut) {
+        content.insert(0, json!({"type": "text", "text": format!("[Steps already taken, 1 to {last_step}]\n{so_far}")}));
+    }
+    messages
+}
+
 /// The request's messages, in the chat form the relay takes.
 pub fn messages(doc: &TutorialDoc, pictures: &[PictureIn]) -> Vec<Value> {
     use base64::Engine as _;
@@ -366,6 +382,40 @@ impl Digest {
         }
     }
 
+    /// A later part's steps added after this one's (the card's "watch on"), numbered on from the
+    /// last step whatever the model numbered them, and its cautions and prerequisites added when
+    /// new. Its alternative parts are kept, numbered on, only when this one has alternatives too:
+    /// a later stretch of one video does not make the steps before it optional. How many steps
+    /// were added.
+    pub fn extend_with(&mut self, more: Digest) -> usize {
+        let next_step = self.steps.iter().map(|s| s.n).max().unwrap_or(0);
+        let next_part = self.sections.iter().map(|s| s.n).max().unwrap_or(0);
+        let parts: std::collections::HashMap<u32, u32> = if self.kind == Kind::Sections {
+            more.sections.iter().enumerate().map(|(i, s)| (s.n, next_part + i as u32 + 1)).collect()
+        } else {
+            Default::default()
+        };
+        for s in more.sections {
+            if let Some(&n) = parts.get(&s.n) {
+                self.sections.push(Section { n, title: s.title });
+            }
+        }
+        let added = more.steps.len();
+        for (i, mut s) in more.steps.into_iter().enumerate() {
+            s.n = next_step + i as u32 + 1;
+            s.section = s.section.and_then(|n| parts.get(&n).copied());
+            self.steps.push(s);
+        }
+        for (mine, theirs) in [(&mut self.cautions, more.cautions), (&mut self.prerequisites, more.prerequisites)] {
+            for c in theirs {
+                if !mine.contains(&c) {
+                    mine.push(c);
+                }
+            }
+        }
+        added
+    }
+
     /// One step as the guide reads it: the action, then its names and values quoted exactly.
     pub fn step_line(&self, s: &Step) -> String {
         let quoted = |v: &[String]| v.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(" > ");
@@ -485,6 +535,29 @@ screen, and say which in one short clause; if none clearly fits, ask the user wh
 mod tests {
     use super::*;
     use crate::tutorial::{Block, ImageRef, Source};
+
+    #[test]
+    fn a_later_part_is_numbered_on_from_the_steps_before() {
+        let step = |n: u32, section: Option<u32>, action: &str| Step { n, section, action: action.into(), ..Default::default() };
+        let mut d = Digest { kind: Kind::Tutorial, cautions: vec!["Save first".into()], steps: vec![step(1, None, "a"), step(2, None, "b")], ..Default::default() };
+        let more = Digest {
+            kind: Kind::Sections,
+            cautions: vec!["Save first".into(), "Close Word".into()],
+            sections: vec![Section { n: 1, title: "x".into() }],
+            steps: vec![step(1, Some(1), "c"), step(7, None, "d")],
+            ..Default::default()
+        };
+        assert_eq!(d.extend_with(more.clone()), 2);
+        assert_eq!(d.steps.iter().map(|s| (s.n, s.section, s.action.as_str())).collect::<Vec<_>>(), [(1, None, "a"), (2, None, "b"), (3, None, "c"), (4, None, "d")]);
+        assert_eq!(d.cautions, ["Save first", "Close Word"]);
+        // A plain tutorial stays plain: a later stretch adds no alternatives.
+        assert_eq!((d.kind, d.sections.len()), (Kind::Tutorial, 0));
+        // One with alternatives keeps the later ones, numbered on.
+        let mut s = Digest { kind: Kind::Sections, sections: vec![Section { n: 1, title: "w".into() }, Section { n: 2, title: "v".into() }], steps: vec![step(1, Some(2), "a")], ..Default::default() };
+        s.extend_with(more);
+        assert_eq!(s.sections.iter().map(|x| x.n).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(s.steps.iter().map(|x| (x.n, x.section)).collect::<Vec<_>>(), [(1, Some(2)), (2, Some(3)), (3, None)]);
+    }
 
     #[test]
     fn a_messy_answer_reads_without_failing() {

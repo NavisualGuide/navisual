@@ -108,6 +108,8 @@ windows = { version = "0.62", features = [
   # Media Foundation -- a tutorial video decoded on this machine: frames where something happens,
   # and its sound for a transcript (tutorial::video). Built into Windows; no ffmpeg (decision 6).
   "Win32_Media_MediaFoundation",
+  # PROPVARIANT -- a video read from a point in it (the card's "watch on") and its length
+  "Win32_System_Com_StructuredStorage",
   # Language -- choosing the OCR recognizer by the target's script (a CJK target on an
   # English-first profile needs the installed Chinese/Japanese/Korean recognizer)
   "Globalization",

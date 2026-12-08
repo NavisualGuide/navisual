@@ -89,6 +89,8 @@ pub struct ReadPage {
     pub doc: TutorialDoc,
     #[cfg(windows)]
     pub pictures: images::Pictures,
+    /// The rest of a video file past the stretch read (`video`), for the card's "watch on".
+    pub more: Option<route::More>,
 }
 
 /// Download the page, then its pictures (text read by OCR). Only the page itself can fail; a
@@ -112,6 +114,7 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
             doc,
             #[cfg(windows)]
             pictures: Default::default(),
+            more: None,
         });
     }
     #[allow(unused_mut)]
@@ -166,6 +169,7 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
         doc,
         #[cfg(windows)]
         pictures,
+        more: None,
     })
 }
 
@@ -177,6 +181,8 @@ pub struct Attached {
     pub doc: TutorialDoc,
     pub taken: std::collections::HashMap<String, Vec<u8>>,
     pub prepared: Option<Prepared>,
+    /// A video file's rest past the stretch read (`ReadPage::more`).
+    pub more: Option<route::More>,
 }
 
 #[cfg(windows)]
@@ -190,6 +196,9 @@ pub type Prepared = ();
 pub struct VideoRead {
     video: video::Video,
     pieces: Vec<(u64, u64, Vec<u8>)>,
+    path: std::path::PathBuf,
+    /// The number of the stretch's first frame as a picture: 1, or on from an earlier part's.
+    first_picture: usize,
 }
 
 #[cfg(windows)]
@@ -197,6 +206,11 @@ impl VideoRead {
     /// (seconds of video, frames compared, frames kept, pieces of sound to hear)
     pub fn summary(&self) -> (u64, usize, usize, usize) {
         (self.video.duration_ms / 1000, self.video.sampled, self.video.kept.len(), self.pieces.len())
+    }
+
+    /// The stretch read and the whole video's length, in ms, for the log.
+    pub fn stretch(&self) -> (u64, u64, Option<u64>) {
+        (self.video.start_ms, self.video.duration_ms, self.video.length_ms)
     }
 }
 
@@ -222,12 +236,14 @@ pub fn is_video(path: &std::path::Path) -> bool {
     }
 }
 
-/// Step 1 of a video: its frames and sound, read on this machine. Blocking; seconds a minute.
+/// Step 1 of a video: its frames and sound from `from_ms` on, one stretch
+/// (`watch::WATCH_BUDGET_S`), read on this machine, the frames numbered from `first_picture`.
+/// Blocking; seconds a minute.
 #[cfg(windows)]
-pub fn read_video(path: &std::path::Path) -> anyhow::Result<VideoRead> {
-    let video = video::read(path)?;
-    let pieces = video::sound_pieces(&video.audio)?;
-    Ok(VideoRead { video, pieces })
+pub fn read_video(path: &std::path::Path, from_ms: u64, first_picture: usize) -> anyhow::Result<VideoRead> {
+    let video = video::read(path, from_ms)?;
+    let pieces = video::sound_pieces(&video.audio, video.start_ms)?;
+    Ok(VideoRead { video, pieces, path: path.to_path_buf(), first_picture })
 }
 
 /// Step 2: the sound written down by the model in use, when it hears.
@@ -243,15 +259,31 @@ pub fn finish_video(name: &str, read: VideoRead, heard: &transcribe::Heard) -> A
         transcribe::Heard::Said { lang: Some(l), .. } if l.starts_with("zh") || l.starts_with("ja") => Some("中文"),
         _ => None,
     };
-    let read_pictures = video::pictures(&read.video, hint);
-    let mut doc = video::doc(name, &read.video, heard);
+    let read_pictures = video::pictures(&read.video, read.first_picture, hint);
+    let mut doc = video::doc(name, &read.video, read.first_picture, heard);
     doc.source.url = file::address_of(name);
-    Attached { doc, taken: Default::default(), prepared: Some(images::Pictures { read: read_pictures, skipped: Vec::new() }) }
+    // A cut stretch ran to its end; the next starts there.
+    let end_ms = read.video.start_ms + watch::WATCH_BUDGET_S * 1000;
+    let more = read.video.cut.then(|| route::More {
+        watched_s: end_ms / 1000,
+        from: route::MoreFrom::File {
+            path: Some(read.path.clone()),
+            name: name.to_string(),
+            next_ms: end_ms,
+            next_picture: read.first_picture + read.video.kept.len(),
+        },
+    });
+    Attached {
+        doc,
+        taken: Default::default(),
+        prepared: Some(images::Pictures { read: read_pictures, skipped: Vec::new() }),
+        more,
+    }
 }
 
 /// An attached tutorial: already converted, so only its pictures are read.
 pub async fn read_attached(a: Attached) -> ReadPage {
-    let Attached { doc, taken, prepared } = a;
+    let Attached { doc, taken, prepared, more } = a;
     #[cfg(windows)]
     let pictures = {
         let started = std::time::Instant::now();
@@ -276,6 +308,7 @@ pub async fn read_attached(a: Attached) -> ReadPage {
         doc,
         #[cfg(windows)]
         pictures,
+        more,
     }
 }
 
@@ -352,29 +385,45 @@ pub async fn first_turn_block(
     // A YouTube video is watched by Gemini from its address (plan 4.4): BYOK Gemini only, since
     // no other model takes a video address and the relay does not pass one on yet.
     let youtube = watch::youtube_address(url);
-    if youtube.is_some() {
-        if router.gemini().is_none() {
-            log::info!("[tutorial] YouTube needs BYOK Gemini; provider is {}, guided by the screen", router.config.api_provider);
-            return (String::new(), None, Outcome::YoutubeNeedsGemini);
-        }
-        log::info!("[tutorial] YouTube watched by Gemini {} (first {} s at most)", router.active_model(), watch::MAX_WATCH_S);
+    if youtube.is_some() && router.gemini().is_none() {
+        log::info!("[tutorial] YouTube needs BYOK Gemini; provider is {}, guided by the screen", router.config.api_provider);
+        return (String::new(), None, Outcome::YoutubeNeedsGemini);
     }
-    // A page that plays a YouTube video: Gemini watches the first one with the page; any other
-    // provider reads the page alone (the text usually says what the video shows).
-    let embedded = if youtube.is_none() { page.doc.videos().next().map(str::to_string) } else { None };
-    let watches_embedded = embedded.is_some() && router.gemini().is_some();
-    if let Some(v) = &embedded {
-        let n = page.doc.videos().count();
-        if watches_embedded {
-            log::info!("[tutorial] the page plays {n} YouTube video(s); Gemini watches {v:?} with it");
-        } else {
-            log::info!("[tutorial] the page plays {n} YouTube video(s), not watched: provider is {}", router.config.api_provider);
-        }
+    // The videos Gemini watches: the YouTube address, or the ones a page plays, in page order,
+    // until `WATCH_BUDGET_S` of them is taken (the founder, 2026-12-08); the card offers the rest.
+    // Any other provider reads a page alone (the text usually says what its videos show).
+    let videos: Vec<String> = match &youtube {
+        Some(v) => vec![v.clone()],
+        None => page.doc.videos().map(str::to_string).collect(),
+    };
+    let watches = !videos.is_empty() && router.gemini().is_some();
+    let (mut clips, mut parts, mut next) = (Vec::new(), Vec::new(), None);
+    if watches {
+        clips = watch::clips(&videos).await;
+        (parts, next) = watch::plan(&clips, (0, 0), watch::WATCH_BUDGET_S);
+        let shown: Vec<String> = parts.iter().map(|p| format!("{} {}-{} s", p.url, p.from_s, p.to_s)).collect();
+        log::info!(
+            "[tutorial] {} video(s), {} looked at; Gemini {} watches {} now{}",
+            videos.len(),
+            clips.len(),
+            router.active_model(),
+            shown.join(", "),
+            if next.is_some() { "; more after" } else { "" }
+        );
+    } else if !videos.is_empty() && youtube.is_none() {
+        log::info!("[tutorial] the page plays {} YouTube video(s), not watched: provider is {}", videos.len(), router.config.api_provider);
     }
-    let messages = match (&youtube, &embedded) {
-        (Some(v), _) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
-        (None, Some(v)) if watches_embedded => watch::with_embedded(digest::messages(&page.doc, &pictures), v),
-        _ => digest::messages(&page.doc, &pictures),
+    let messages = match &youtube {
+        Some(v) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
+        None if watches => watch::with_embedded(digest::messages(&page.doc, &pictures), &parts),
+        None => digest::messages(&page.doc, &pictures),
+    };
+    let more = match next {
+        Some(n) => Some(route::More {
+            watched_s: parts.iter().map(|p| p.to_s - p.from_s).sum(),
+            from: route::MoreFrom::Watch { videos: std::mem::take(&mut clips), next: n },
+        }),
+        None => page.more.clone(),
     };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
@@ -399,7 +448,7 @@ platform {:?}, {} ms (attempt {attempt})",
                 if d.kind == digest::Kind::NotTutorial {
                     log::info!("[tutorial] not a tutorial: {}", d.not_tutorial_reason);
                     // A page that is mostly its video: say what would read it.
-                    if embedded.is_some() && !watches_embedded {
+                    if !videos.is_empty() && !watches {
                         return (String::new(), None, Outcome::YoutubeNeedsGemini);
                     }
                     return (String::new(), None, Outcome::NotTutorial);
@@ -408,7 +457,8 @@ platform {:?}, {} ms (attempt {attempt})",
                     let mut block = d.prompt_block(url);
                     let each_turn = router.config.tutorial_list_each_turn;
                     log::info!("[tutorial] later turns carry the list: {each_turn}");
-                    let followed = route::Followed::new(url, d, each_turn);
+                    let mut followed = route::Followed::new(url, d, each_turn);
+                    followed.more = more;
                     let card = followed.card();
                     if let Some(m) = card.mismatch {
                         // Says the card and the prompt flagged it: the comparison is local code's.
@@ -427,6 +477,97 @@ platform {:?}, {} ms (attempt {attempt})",
     }
     log::warn!("[tutorial] no usable digest; the page text goes instead");
     (stopgap_prompt(&page.doc), None, Outcome::NotDigested)
+}
+
+/// What the card's "watch on" came to.
+pub struct WatchedOn {
+    /// Steps added after the ones before.
+    pub added: usize,
+    /// The stretch taken in, in seconds of video counted together (from, to).
+    pub from_s: u64,
+    pub to_s: u64,
+    /// A video file's stretch as read, for keeping the pictures its steps show.
+    pub page: Option<ReadPage>,
+}
+
+/// The card's "watch on" (the founder, 2026-12-08: the budget reached, the user can go on): the
+/// next stretch of the tutorial's videos taken in, as the first one was, and the steps it adds
+/// put after the ones before (`Digest::extend_with`); `followed.more` moves on, or is cleared at
+/// the end. The router is locked only for requests, so reading a video file blocks no turn. An
+/// error is a code the panel translates.
+pub async fn watch_on(
+    router: &tokio::sync::Mutex<crate::ai::router::AiRouter>,
+    followed: &mut route::Followed,
+) -> Result<WatchedOn, &'static str> {
+    let Some(more) = followed.more.clone().filter(route::More::available) else { return Err("tutorial_more_none") };
+    let last = followed.digest.steps.iter().map(|s| s.n).max().unwrap_or(0);
+    let so_far = followed.digest.list_text();
+    let (messages, page, next, to_s) = match &more.from {
+        route::MoreFrom::Watch { videos, next } => {
+            if router.lock().await.gemini().is_none() {
+                return Err("tutorial_youtube_needs_gemini");
+            }
+            let (parts, after) = watch::plan(videos, *next, watch::WATCH_BUDGET_S);
+            if parts.is_empty() {
+                followed.more = None;
+                return Err("tutorial_more_none");
+            }
+            let taken: u64 = parts.iter().map(|p| p.to_s - p.from_s).sum();
+            let shown: Vec<String> = parts.iter().map(|p| format!("{} {}-{} s", p.url, p.from_s, p.to_s)).collect();
+            log::info!("[tutorial] watching on: {}{}", shown.join(", "), if after.is_some() { "; more after" } else { "" });
+            let next = after.map(|n| route::More {
+                watched_s: more.watched_s + taken,
+                from: route::MoreFrom::Watch { videos: videos.clone(), next: n },
+            });
+            (watch::continued(&followed.digest.title, &so_far, last, &parts), None, next, more.watched_s + taken)
+        }
+        #[cfg(windows)]
+        route::MoreFrom::File { path: Some(path), name, next_ms, next_picture } => {
+            let (p, from, first) = (path.clone(), *next_ms, *next_picture);
+            let started = std::time::Instant::now();
+            let read = tokio::task::spawn_blocking(move || read_video(&p, from, first))
+                .await
+                .map_err(|_| "video_unreadable")?
+                .map_err(|e| {
+                    log::info!("[tutorial] video {name:?} from {} ms: {e:#}", from);
+                    "video_unreadable"
+                })?;
+            let (start, end, length) = read.stretch();
+            log::info!("[tutorial] watching on: {name:?} {start}-{end} ms of {length:?}, {} ms to read", started.elapsed().as_millis());
+            let heard = hear_video(&mut *router.lock().await, &read).await;
+            let n = name.clone();
+            let attached = tokio::task::spawn_blocking(move || finish_video(&n, read, &heard)).await.map_err(|_| "video_unreadable")?;
+            let page = read_attached(attached).await;
+            let messages = digest::continued(digest::messages(&page.doc, &page.picture_inputs()), &so_far, last);
+            let next = page.more.clone().map(|mut m| {
+                // A later stretch's own count starts at its start; the card counts from the video's.
+                m.watched_s = m.watched_s.max(end / 1000);
+                m
+            });
+            (messages, Some(page), next, end / 1000)
+        }
+        _ => return Err("tutorial_more_none"),
+    };
+    let tier = {
+        let r = router.lock().await;
+        if r.config.api_provider == "managed" { digest_tier(&r.config.managed_tier) } else { None }
+    };
+    for attempt in 1..=2 {
+        let started = std::time::Instant::now();
+        let sent = router.lock().await.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
+        let ms = started.elapsed().as_millis();
+        match sent {
+            Ok((args, _, _)) => {
+                let d = digest::parse(&args);
+                let added = if matches!(d.kind, digest::Kind::NotTutorial | digest::Kind::Reference) { 0 } else { followed.digest.extend_with(d) };
+                log::info!("[tutorial] watched on to {to_s} s: {added} steps added, {ms} ms (attempt {attempt})");
+                followed.more = next;
+                return Ok(WatchedOn { added, from_s: more.watched_s, to_s, page });
+            }
+            Err(e) => log::warn!("[tutorial] watching on failed after {ms} ms (attempt {attempt}): {e:#}"),
+        }
+    }
+    Err("tutorial_more_failed")
 }
 
 /// How reading a tutorial ended, for the panel: a card ([`route::Card`]) when it is ready, a

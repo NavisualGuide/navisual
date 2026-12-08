@@ -99,6 +99,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     /** `system` / `windows_version` when the tutorial may not match this computer. */
     mismatch: "system" | "windows_version" | null;
     this_os: string;
+    /** Seconds of video taken in so far when there is more to watch (the "Keep watching" row). */
+    more_after_s: number | null;
   };
   type AppPhase = "idle" | "thinking" | "guiding" | "needs_input" | "error";
   // "completed" is the user's own action -- the machine-built `[User completed: "..."]`
@@ -398,6 +400,16 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   let tutorialChosenTitle = $derived(
     tutorialCard?.chosen != null ? (tutorialCard.sections.find((p) => p.n === tutorialCard?.chosen)?.title ?? null) : null,
   );
+  // "Keep watching" is running: the next stretch of the tutorial's videos is being taken in.
+  let watchingOn = $state(false);
+  // What the backend says when watching on did not add to the list. `tutorial_more_stale` (the
+  // task changed meanwhile) is not here: it is said nowhere.
+  const WATCH_ON_ERRORS: Record<string, MessageKey> = {
+    tutorial_more_none: "tut.moreNone",
+    tutorial_more_failed: "tut.moreFailed",
+    tutorial_youtube_needs_gemini: "tut.noteYoutubeNeedsGemini",
+    video_unreadable: "err.videoUnreadable",
+  };
   let tutorialRiskyCount = $derived(tutorialCard ? tutorialCard.steps.filter((s) => s.risk.length > 0).length : 0);
   // The backend's codes for how reading a tutorial ended (`tutorial_stage`), as one line in
   // the history. Literal keys, so a typo is a compile error (the ERROR_CODES rule).
@@ -3589,6 +3601,27 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     addToHistory("system", "📖 " + t("tut.dropped"));
   }
 
+  // "Keep watching" (the founder, 2026-12-08): a tutorial's videos are taken in 15 minutes at a
+  // time, together; the next stretch's steps join the list the card shows and later turns carry.
+  async function watchOn() {
+    if (watchingOn || !tutorialCard) return;
+    watchingOn = true;
+    try {
+      const r = await invoke<{ card: TutorialCard; added: number; from_s: number; to_s: number }>("watch_on_tutorial");
+      tutorialCard = r.card;
+      const min = Math.round(r.to_s / 60);
+      addToHistory("system", "📖 " + (r.added > 0 ? t("tut.moreAdded", { min, n: r.added }) : t("tut.moreNoSteps", { min })));
+    } catch (e) {
+      const code = String(e);
+      if (code !== "tutorial_more_stale") {
+        addToHistory("system", "📖 " + t(WATCH_ON_ERRORS[code] ?? "tut.moreFailed"));
+      }
+      if (code === "tutorial_more_none" && tutorialCard) tutorialCard = { ...tutorialCard, more_after_s: null };
+    } finally {
+      watchingOn = false;
+    }
+  }
+
   // A part of the tutorial chosen on the card (or null: let Navisual pick from the screen).
   // Takes effect from the next turn; the card comes back as it now stands.
   async function chooseTutorialPart(part: number | null) {
@@ -4941,6 +4974,16 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
           </button>
           <button class="tut-drop" onclick={dropTutorial} title={t("tut.dropTitle")}>{t("tut.drop")}</button>
         </div>
+        {#if tutorialCard.more_after_s != null}
+          <!-- Always visible, not under the chevron (rule 18): the rest of the video is the
+               user's to ask for. -->
+          <div class="tut-more">
+            <span class="tut-more-text">{t("tut.moreWatched", { min: Math.round(tutorialCard.more_after_s / 60) })}</span>
+            <button class="tut-drop" onclick={watchOn} disabled={watchingOn} title={t("tut.moreTitle")}>
+              {watchingOn ? t("tut.moreBusy") : t("tut.moreButton")}
+            </button>
+          </div>
+        {/if}
         {#if tutorialExpanded}
           <div class="tut-body">
             {#if tutorialCard.kind === "reference"}
@@ -8163,6 +8206,22 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     font-size: 11px;
     color: var(--warning);
     overflow-wrap: anywhere;
+  }
+  .tut-more {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 8px 10px 40px;
+  }
+  .tut-more-text {
+    flex: 1;
+    min-width: 0;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .tut-drop:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
   .tut-drop {
     flex-shrink: 0;
