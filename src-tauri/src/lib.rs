@@ -7956,32 +7956,27 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
 /// The tutorial file dialog's own memory of the last folder (`pick_file_of`).
 const TUTORIAL_PICKER: u128 = 0x6e3b1c9a_4d2f_4b7e_9a51_2c8f0d7e1a43;
 
-/// A file as a tutorial (plan 4.3): the panel's 📎 (`path` none: the file dialog, its filter
-/// named in the panel's language by `label`) or a file dropped on the panel. Read and converted
-/// here, kept like a pasted page for the next request; `None` when the dialog was cancelled.
-/// An unreadable file is an error code the panel translates (`ERROR_CODES`). Nothing is sent or
-/// logged anywhere but the local log, which names the file and never its folder.
+/// The panel's 📎: the file dialog, its filter named in the panel's language by `label`. `None`
+/// when it was cancelled. Apart from reading, so the panel can say it is reading while a PDF's
+/// pages are read (about half a second a page).
 #[tauri::command]
-async fn attach_tutorial_file(
-    state: State<'_, AppState>,
-    path: Option<String>,
-    label: String,
-) -> Result<Option<PastedPage>, String> {
-    let path = match path {
-        Some(p) => std::path::PathBuf::from(p),
-        None => {
-            let picked = tokio::task::spawn_blocking(move || {
-                session_export::pick_file_of(None, &label, tutorial::file::EXTENSIONS, Some(TUTORIAL_PICKER))
-            })
-            .await
-            .ok()
-            .flatten();
-            match picked {
-                Some(p) => p,
-                None => return Ok(None),
-            }
-        }
-    };
+async fn pick_tutorial_file(label: String) -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(move || {
+        session_export::pick_file_of(None, &label, tutorial::file::EXTENSIONS, Some(TUTORIAL_PICKER))
+    })
+    .await
+    .ok()
+    .flatten();
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// A file as a tutorial (plan 4.3), from the 📎 (`pick_tutorial_file`) or dropped on the panel.
+/// Read and converted here, kept like a pasted page for the next request. An unreadable file is
+/// an error code the panel translates (`ERROR_CODES`). Nothing is sent or logged anywhere but
+/// the local log, which names the file and never its folder.
+#[tauri::command]
+async fn attach_tutorial_file(state: State<'_, AppState>, path: String) -> Result<Option<PastedPage>, String> {
+    let path = std::path::PathBuf::from(path);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let started = std::time::Instant::now();
     let read = tokio::task::spawn_blocking(move || tutorial::file::read_file(&path))
@@ -10161,6 +10156,7 @@ pub fn run() {
             tutorial_entry,
             paste_tutorial,
             drop_pasted_tutorial,
+            pick_tutorial_file,
             attach_tutorial_file,
             drop_tutorial,
             choose_tutorial_part,

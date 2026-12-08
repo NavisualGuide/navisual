@@ -284,7 +284,47 @@ fn line_results(words: &[(String, PxBox)]) -> Vec<OcrResult> {
 /// `run_ocr` with the recognizer chosen for `text_hint`'s script (`recognizer_for_script`).
 /// Returns the results and the recognizer's language tag, which the locate trace records.
 pub fn run_ocr_for(image_bytes: &[u8], text_hint: Option<&str>) -> Result<(Vec<OcrResult>, String)> {
-    let engine = engine_for(text_hint)?;
+    recognize(engine_for(text_hint)?, image_bytes)
+}
+
+/// Whether a recognizer's language tag is Chinese, Japanese or Korean.
+pub fn is_cjk_recognizer(tag: &str) -> bool {
+    matches!(tag.split('-').next().unwrap_or("").to_ascii_lowercase().as_str(), "zh" | "ja" | "ko")
+}
+
+/// A document's two candidate recognizers: the profile default, and the first installed one of
+/// the other kind (a CJK one beside a Latin default, or a Latin one beside a CJK default). Each
+/// reads the other's script badly -- a Chinese recognizer turns "Click" into "CIick" and "to"
+/// into "tO" -- so a document is read with whichever suits it (`tutorial::pdf`).
+pub fn document_recognizers() -> Result<(String, Option<String>)> {
+    let default = OcrEngine::TryCreateFromUserProfileLanguages()
+        .map_err(|e| anyhow!("OCR engine init: {e}"))?
+        .RecognizerLanguage()
+        .and_then(|l| l.LanguageTag())
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    let available: Vec<String> = OcrEngine::AvailableRecognizerLanguages()
+        .map(|v| v.into_iter().filter_map(|l| l.LanguageTag().ok().map(|t| t.to_string())).collect())
+        .unwrap_or_default();
+    let want_cjk = !is_cjk_recognizer(&default);
+    // Beside a CJK default, English first: tutorials not in the user's language mostly are.
+    let other = available
+        .iter()
+        .find(|t| is_cjk_recognizer(t) == want_cjk && (want_cjk || t.starts_with("en")))
+        .or_else(|| available.iter().find(|t| is_cjk_recognizer(t) == want_cjk))
+        .cloned();
+    Ok((default, other))
+}
+
+/// OCR with the recognizer for `tag` (one `document_recognizers` gave).
+pub fn run_ocr_in(image_bytes: &[u8], tag: &str) -> Result<Vec<OcrResult>> {
+    let lang = windows::Globalization::Language::CreateLanguage(&windows::core::HSTRING::from(tag))
+        .map_err(|e| anyhow!("language {tag}: {e}"))?;
+    let engine = OcrEngine::TryCreateFromLanguage(&lang).map_err(|e| anyhow!("recognizer {tag}: {e}"))?;
+    Ok(recognize(engine, image_bytes)?.0)
+}
+
+fn recognize(engine: OcrEngine, image_bytes: &[u8]) -> Result<(Vec<OcrResult>, String)> {
     let recognizer = engine
         .RecognizerLanguage()
         .and_then(|l| l.LanguageTag())

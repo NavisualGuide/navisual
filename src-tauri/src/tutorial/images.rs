@@ -179,7 +179,7 @@ fn fit(w: u32, h: u32, side: u32, scale: f64) -> (u32, u32) {
     (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1))
 }
 
-fn decoder_for(bytes: &[u8]) -> Result<BitmapDecoder> {
+pub(crate) fn decoder_for(bytes: &[u8]) -> Result<BitmapDecoder> {
     let stream = InMemoryRandomAccessStream::new().map_err(|e| anyhow!("stream: {e}"))?;
     let out = stream.GetOutputStreamAt(0).map_err(|e| anyhow!("output stream: {e}"))?;
     let writer = DataWriter::CreateDataWriter(&out).map_err(|e| anyhow!("writer: {e}"))?;
@@ -194,7 +194,7 @@ fn decoder_for(bytes: &[u8]) -> Result<BitmapDecoder> {
         .map_err(|e| anyhow!("not a picture Windows can decode: {e}"))
 }
 
-fn pixels(decoder: &BitmapDecoder, (w, h): (u32, u32)) -> Result<image::RgbaImage> {
+pub(crate) fn pixels(decoder: &BitmapDecoder, (w, h): (u32, u32)) -> Result<image::RgbaImage> {
     let t = BitmapTransform::new().map_err(|e| anyhow!("transform: {e}"))?;
     t.SetScaledWidth(w)?;
     t.SetScaledHeight(h)?;

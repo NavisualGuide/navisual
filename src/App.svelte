@@ -374,6 +374,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number } | null>(null);
   // A file is being dragged over the panel: the drop hint shows.
   let dragActive = $state(false);
+  /// The name of a file being read (a PDF takes about half a second a page), else null.
+  let attaching = $state<string | null>(null);
   // Removed with the panel, so a reloaded panel never handles one drop twice.
   let stopDragDrop: (() => void) | null = null;
   let tutorialAsk = $state<{ host: string; task: string; isReply: boolean; userEntryId: number; prevPhase: AppPhase } | null>(null);
@@ -3356,6 +3358,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     stream_runaway: "err.streamRunaway",
     file_unsupported: "err.fileUnsupported",
     file_old_office: "err.fileOldOffice",
+    file_locked: "err.fileLocked",
     file_too_large: "err.fileTooLarge",
     file_unreadable: "err.fileUnreadable",
     file_no_text: "err.fileNoText",
@@ -3449,8 +3452,12 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   /// pasted page it waits for the next message; it replaces a prefilled suggestion, which must
   /// not go out as the task beside it.
   async function attachFile(path: string | null) {
+    if (attaching) return;
     try {
-      const page = await invoke<typeof pastedPage>("attach_tutorial_file", { path, label: t("tut.fileFilter") });
+      if (!path) path = await invoke<string | null>("pick_tutorial_file", { label: t("tut.fileFilter") });
+      if (!path) return;
+      attaching = path.split(/[\\/]/).pop() || path;
+      const page = await invoke<typeof pastedPage>("attach_tutorial_file", { path });
       if (!page) return;
       pastedPage = page;
       if (prefillActive) {
@@ -3460,6 +3467,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       }
     } catch (e) {
       addToHistory("system", "📎 " + errText(String(e), "err.fileUnreadable"));
+    } finally {
+      attaching = null;
     }
   }
 
@@ -5436,7 +5445,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       {#if dragActive}
         <div class="drop-hint" role="status">{t("tut.dropHint")}</div>
       {/if}
-      {#if pastedPage}
+      {#if attaching}
+        <div class="pasted-chip" role="status">
+          <span class="pasted-chip-text">{t("tut.fileReading", { name: attaching })}</span>
+        </div>
+      {:else if pastedPage}
         <div class="pasted-chip" role="status">
           <span class="pasted-chip-text">
             {#if pastedPage.file}

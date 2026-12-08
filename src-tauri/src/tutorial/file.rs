@@ -8,6 +8,8 @@
 //!   HTML file names beside it are read from its own folder, never from anywhere else.
 //! - `.docx`, `.pptx`: unzipped and read here, with no Office (design decision 6, and rule 23:
 //!   Office is never started for this). Numbering, headings, slide titles and speaker notes kept.
+//! - `.pdf`: each page drawn by Windows and read with OCR, its screenshots cut out as pictures
+//!   ([`super::pdf`]).
 //!
 //! Text a reader of the file would not see is dropped, as for a pasted page: Word's hidden runs,
 //! white text on no background, 1 pt type; hidden slides and hidden shapes.
@@ -25,7 +27,7 @@ use quick_xml::Reader;
 use super::{Block, ImageRef, Source, TutorialDoc};
 
 /// What the 📎 offers and a drop accepts.
-pub const EXTENSIONS: &[&str] = &["md", "markdown", "txt", "html", "htm", "docx", "pptx"];
+pub const EXTENSIONS: &[&str] = &["md", "markdown", "txt", "html", "htm", "docx", "pptx", "pdf"];
 const MAX_OFFICE_BYTES: u64 = 50_000_000;
 const MAX_TEXT_BYTES: u64 = 3_000_000;
 /// One part inside a .docx or .pptx, unpacked: a guard against a file that expands without end.
@@ -50,6 +52,8 @@ pub struct FileDoc {
 pub enum FileError {
     /// Not a format this reads (the extension, lowercase).
     Unsupported(String),
+    /// A PDF that opens only with a password.
+    Locked,
     /// A .doc or .ppt: Word or PowerPoint can save it as .docx / .pptx.
     OldOffice,
     TooLarge,
@@ -65,6 +69,7 @@ impl FileError {
         match self {
             FileError::Unsupported(_) => "file_unsupported",
             FileError::OldOffice => "file_old_office",
+            FileError::Locked => "file_locked",
             FileError::TooLarge => "file_too_large",
             FileError::Unreadable(_) => "file_unreadable",
             FileError::TooLittleText => "file_no_text",
@@ -77,6 +82,7 @@ impl std::fmt::Display for FileError {
         match self {
             FileError::Unsupported(e) => write!(f, "not a format read as a tutorial (.{e})"),
             FileError::OldOffice => write!(f, "an old Office format (.doc/.ppt)"),
+            FileError::Locked => write!(f, "a PDF with a password"),
             FileError::TooLarge => write!(f, "too large"),
             FileError::Unreadable(why) => write!(f, "could not be read: {why}"),
             FileError::TooLittleText => write!(f, "almost no text"),
@@ -94,7 +100,7 @@ pub fn read_file(path: &Path) -> Result<FileDoc, FileError> {
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
     let size = std::fs::metadata(path).map_err(|e| FileError::Unreadable(e.kind().to_string()))?.len();
-    let office = matches!(ext.as_str(), "docx" | "pptx");
+    let office = matches!(ext.as_str(), "docx" | "pptx" | "pdf");
     if size > if office { MAX_OFFICE_BYTES } else { MAX_TEXT_BYTES } {
         return Err(FileError::TooLarge);
     }
@@ -104,7 +110,11 @@ pub fn read_file(path: &Path) -> Result<FileDoc, FileError> {
         "txt" => plain(&text_of(&bytes)),
         "html" | "htm" => html(&bytes, path),
         "docx" => docx(&bytes)?,
-        _ => pptx(&bytes)?,
+        "pptx" => pptx(&bytes)?,
+        #[cfg(windows)]
+        _ => super::pdf::read(&bytes)?,
+        #[cfg(not(windows))]
+        _ => return Err(FileError::Unsupported(ext)),
     };
     let stem = path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
     out.doc.source.title = out.doc.source.title.take().filter(|t| !t.trim().is_empty()).or(stem);
@@ -172,7 +182,7 @@ fn plain(text: &str) -> FileDoc {
 }
 
 /// "3. Open", "3) Open", "3、打开", "第3步 打开", "Step 3: Open".
-fn numbered_line(line: &str) -> Option<(u32, &str)> {
+pub(super) fn numbered_line(line: &str) -> Option<(u32, &str)> {
     let lower = line.to_ascii_lowercase();
     let (body, after_word) = if let Some(r) = line.strip_prefix('第') {
         (r, true)

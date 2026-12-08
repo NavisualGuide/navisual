@@ -26,6 +26,8 @@ mod eval;
 #[cfg(windows)]
 pub mod images;
 pub mod paste;
+#[cfg(windows)]
+mod pdf;
 pub mod route;
 pub mod web;
 
