@@ -8157,6 +8157,9 @@ async fn attach_tutorial_video(
         tutorial::transcribe::Heard::CannotHear => Some("video_not_heard"),
         tutorial::transcribe::Heard::Failed => Some("video_heard_failed"),
     };
+    if let Some(note) = video_note {
+        log::info!("[tutorial] video {name:?}: the panel notes {note}");
+    }
     let n = name.clone();
     let attached = tokio::task::spawn_blocking(move || tutorial::finish_video(&n, read, &heard))
         .await
