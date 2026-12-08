@@ -694,7 +694,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.referenceNote": "这个网页没有步骤；讲到这个软件的要点会留给带路参考。",
   "tut.openSource": "打开网页",
   "tut.askText": "把 {host} 上的网页当教程，按它一步步带你吗？",
-  "tut.askRead": "当教程读",
+  "tut.askRead": "读取链接教程内容",
   "tut.askSkip": "只是提到了这个网址",
   "tut.pastedChip": "📋 粘贴的网页：{title}",
   "tut.pastedPictures": "{n} 张图",

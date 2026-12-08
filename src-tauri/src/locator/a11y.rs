@@ -1713,6 +1713,13 @@ fn collect_visible_top_windows(our_pid: u32, max: usize, scope: Option<Rect>) ->
     out
 }
 
+/// Whether a box's centre lies on the screen region.
+fn centre_inside(b: &Rect, region: &Rect) -> bool {
+    let cx = b.x + b.width as i32 / 2;
+    let cy = b.y + b.height as i32 / 2;
+    cx >= region.x && cx < region.x + region.width as i32 && cy >= region.y && cy < region.y + region.height as i32
+}
+
 /// Does a window rect overlap the captured screen region at all?
 #[cfg(windows)]
 fn rect_intersects(w: &RECT, region: &Rect) -> bool {
@@ -2140,7 +2147,18 @@ pub fn find_element(
         roots
     } else {
         let (fg_hwnd, fg_pid) = foreground_pid();
-        if fg_pid != 0 && fg_pid != our_pid {
+        // In screen scope the window in front counts only if it is on that screen. The
+        // founder's run of 2026-12-08: the primary screen shared, the other screen's taskbar
+        // in front, so it was the one root -- its Start button was the only "Start", and the
+        // pointer went to the other screen while the model had boxed the right one.
+        let fg_on_screen = opts.screen_scope.is_none_or(|s| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(fg_hwnd, &mut r) }.is_ok() && rect_intersects(&r, &s)
+        });
+        if fg_pid != 0 && fg_pid != our_pid && !fg_on_screen {
+            log::info!("[a11y] screen scope: the window in front is on another screen -- searching the shared screen's windows");
+        }
+        if fg_pid != 0 && fg_pid != our_pid && fg_on_screen {
             framework_hwnd = Some(fg_hwnd.0 as usize);
             match automation.element_from_handle(fg_hwnd.into()) {
                 Ok(el) => vec![el],
@@ -2419,6 +2437,22 @@ pub fn find_element(
             aw.describe(ai),
             candidates.len()
         );
+    }
+
+    // In screen scope nothing off the shared screen is an answer, whatever root it came from.
+    if let Some(scope) = opts.screen_scope {
+        let (inside, outside): (Vec<_>, Vec<_>) =
+            candidates.into_iter().partition(|c| centre_inside(&c.bbox, &scope));
+        for c in outside {
+            trace.candidates.push(A11yCandidate {
+                name: c.name,
+                role: c.role,
+                bbox: (c.bbox.x, c.bbox.y, c.bbox.width, c.bbox.height),
+                selected: false,
+                reject_reason: Some("off the shared screen".to_string()),
+            });
+        }
+        candidates = inside;
     }
 
     // "Wrong spot" memory: drop candidates centred inside any bbox the user has
@@ -3722,6 +3756,17 @@ mod label_tests {
         assert!(!label_apart_from_box(&found("Button", 395, 284, 851, 20), Some(ControlType::Button), ai));
         assert!(!label_apart_from_box(&heading, None, ai));
         assert!(!label_apart_from_box(&heading, Some(ControlType::Text), ai));
+    }
+
+    /// 2026-12-08: the primary screen shared, "Start" found on the other screen's taskbar.
+    #[test]
+    fn a_match_on_another_screen_is_off_the_shared_one() {
+        let primary = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        assert!(!super::centre_inside(&Rect { x: -1290, y: 1032, width: 46, height: 49 }, &primary));
+        assert!(super::centre_inside(&Rect { x: 630, y: 1032, width: 46, height: 49 }, &primary));
+        // A box straddling the edge belongs where its centre is.
+        assert!(!super::centre_inside(&Rect { x: -40, y: 10, width: 60, height: 20 }, &primary));
+        assert!(super::centre_inside(&Rect { x: -10, y: 10, width: 60, height: 20 }, &primary));
     }
 }
 

@@ -718,7 +718,7 @@ export const en = {
   "tut.referenceNote": "No steps on this page; what it says about the program is kept for the guidance.",
   "tut.openSource": "Open the page",
   "tut.askText": "Read the page on {host} as a tutorial to follow?",
-  "tut.askRead": "Read it as a tutorial",
+  "tut.askRead": "Fetch the linked tutorial",
   "tut.askSkip": "I only mentioned it",
   "tut.pastedChip": "📋 Pasted page: {title}",
   "tut.pastedPictures": "{n} pictures",

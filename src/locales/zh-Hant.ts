@@ -695,7 +695,7 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "tut.referenceNote": "這個網頁沒有步驟；講到這個軟體的要點會留給帶路參考。",
   "tut.openSource": "開啟網頁",
   "tut.askText": "把 {host} 上的網頁當教學，按它一步步帶你嗎？",
-  "tut.askRead": "當教學讀",
+  "tut.askRead": "讀取連結教學內容",
   "tut.askSkip": "只是提到了這個網址",
   "tut.pastedChip": "📋 貼上的網頁：{title}",
   "tut.pastedPictures": "{n} 張圖",
