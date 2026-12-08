@@ -48,6 +48,7 @@ struct MfSession;
 
 impl MfSession {
     fn start() -> Result<Self> {
+        crate::locator::ocr::keep_mta();
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).context("MFStartup")?;
@@ -464,6 +465,11 @@ mod tests {
                     if let (Some(d), Ok(m)) = (&dump, super::mp3(&v.audio)) {
                         let stem = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().to_string();
                         std::fs::write(format!("{d}/{stem}.mp3"), m).ok();
+                    }
+                    if std::env::var("NAVISUAL_VIDEO_OCR").is_ok() {
+                        let t2 = std::time::Instant::now();
+                        let p = super::pictures(&v, None);
+                        println!("  text of {} frames read in {} ms", p.len(), t2.elapsed().as_millis());
                     }
                     let stem = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().to_string();
                     for (i, k) in v.kept.iter().enumerate() {

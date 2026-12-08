@@ -10144,6 +10144,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let _ = APP_HANDLE.set(app.handle().clone());
+            #[cfg(windows)]
+            crate::locator::ocr::keep_mta();
             // Show panel after a short delay — the JS onMount also calls show() once
             // it has positioned the window, but this Rust fallback ensures the panel
             // is visible even if the WebView2 JS execution is delayed (production builds).

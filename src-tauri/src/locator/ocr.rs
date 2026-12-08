@@ -283,7 +283,23 @@ fn line_results(words: &[(String, PxBox)]) -> Vec<OcrResult> {
 
 /// `run_ocr` with the recognizer chosen for `text_hint`'s script (`recognizer_for_script`).
 /// Returns the results and the recognizer's language tag, which the locate trace records.
+/// Keeps the process's multithreaded COM apartment alive from the first call on, whatever thread
+/// comes and goes. The `windows` crate caches WinRT class factories process-wide; when the last
+/// thread in the apartment leaves (tokio drops a blocking thread idle for 10 s), the apartment is
+/// torn down and a cached factory then points at freed memory. Seen 2026-12-08: a second video
+/// attached in one process crashed (access violation) in its first OCR call, every time, once
+/// the first video's narration and digest requests had left the pool idle for that long; with the
+/// apartment kept, three videos in a row read clean.
+pub fn keep_mta() {
+    static KEPT: std::sync::Once = std::sync::Once::new();
+    KEPT.call_once(|| match unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() } {
+        Ok(_) => log::info!("[com] multithreaded apartment kept for the process"),
+        Err(e) => log::warn!("[com] could not keep the multithreaded apartment: {e}"),
+    });
+}
+
 pub fn run_ocr_for(image_bytes: &[u8], text_hint: Option<&str>) -> Result<(Vec<OcrResult>, String)> {
+    keep_mta();
     recognize(engine_for(text_hint)?, image_bytes)
 }
 
@@ -318,6 +334,7 @@ pub fn document_recognizers() -> Result<(String, Option<String>)> {
 
 /// OCR with the recognizer for `tag` (one `document_recognizers` gave).
 pub fn run_ocr_in(image_bytes: &[u8], tag: &str) -> Result<Vec<OcrResult>> {
+    keep_mta();
     let lang = windows::Globalization::Language::CreateLanguage(&windows::core::HSTRING::from(tag))
         .map_err(|e| anyhow!("language {tag}: {e}"))?;
     let engine = OcrEngine::TryCreateFromLanguage(&lang).map_err(|e| anyhow!("recognizer {tag}: {e}"))?;
