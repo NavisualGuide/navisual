@@ -377,3 +377,66 @@ async fn youtube_watch_live() {
         }
     }
 }
+
+/// Plan 4.4: can Qwen watch a video itself, as Gemini does? Each file in NAVISUAL_VIDEO
+/// (`;`-separated, small enough to go inline: DashScope takes base64 under 10 MB) is sent to
+/// BYOK Qwen (NAVISUAL_DIGEST_MODELS=qwen:<omni model>) as a `video_url` data URL in the digest
+/// request Gemini gets (`watch::messages`), its JSON mode and thinking off as the app sends it.
+/// NAVISUAL_QWEN_PREFIX: the data URL's start (default `data:video/mp4;base64,`). Prints the
+/// time, the usage by kind and the steps with their times; writes the digest to
+/// NAVISUAL_DIGEST_OUT.
+#[tokio::test]
+#[ignore]
+async fn qwen_watch_live() {
+    use base64::Engine as _;
+    let out = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
+    std::fs::create_dir_all(&out).expect("out dir");
+    let model = env("NAVISUAL_DIGEST_MODELS");
+    let (provider, name) = model.split_once(':').expect("provider:model");
+    assert_eq!(provider, "qwen", "this measures Qwen");
+    let prefix = std::env::var("NAVISUAL_QWEN_PREFIX").unwrap_or_else(|_| "data:video/mp4;base64,".into());
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let config = Config::load(Some(&env_path));
+    let key = config.qwen_api_key.clone().expect("a Qwen key");
+    let url = format!("{}/chat/completions", config.qwen_base_url.trim_end_matches('/'));
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build().unwrap();
+    for path in env("NAVISUAL_VIDEO").split(';') {
+        let path = PathBuf::from(path);
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        let bytes = std::fs::read(&path).expect("read video");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let mut msgs = super::watch::messages(&file, None, "x", None, None);
+        let parts = msgs[1]["content"].as_array_mut().unwrap();
+        parts[1] = json!({"type": "video_url", "video_url": {"url": format!("{prefix}{b64}")}});
+        let mut body = crate::ai::one_call::chat_json_body(name, &msgs, &digest::tool(), true, true, Some(digest::MAX_TOKENS));
+        body["enable_thinking"] = json!(false);
+        let t0 = Instant::now();
+        let resp = match http.post(&url).bearer_auth(&key).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                println!("[qwen-watch] {file}: request failed after {} ms: {e}", t0.elapsed().as_millis());
+                continue;
+            }
+        };
+        let status = resp.status();
+        let answer: serde_json::Value = resp.json().await.unwrap_or_default();
+        let ms = t0.elapsed().as_millis();
+        if !status.is_success() {
+            println!("[qwen-watch] {file}: HTTP {status} after {ms} ms: {}", answer["error"]);
+            continue;
+        }
+        println!("[qwen-watch] {file}: {:.1} MB inline ({:.1} MB base64), {ms} ms, usage {}", bytes.len() as f64 / 1e6, b64.len() as f64 / 1e6, answer["usage"]);
+        match crate::ai::one_call::chat_answer(&answer, "Qwen") {
+            Ok((args, _, _)) => {
+                let d = digest::parse(&args);
+                println!("[qwen-watch] {file}: digest {:?}, {} steps", d.kind, d.steps.len());
+                for s in args["steps"].as_array().into_iter().flatten() {
+                    println!("    {} | {}", s["at"].as_str().unwrap_or("-"), s["action"].as_str().unwrap_or(""));
+                }
+                std::fs::write(out.join(format!("{file}.qwen-watch.json")), serde_json::to_string_pretty(&args).unwrap())
+                    .expect("write digest");
+            }
+            Err(e) => println!("[qwen-watch] {file}: unreadable answer: {e:#}; content {}", answer["choices"][0]["message"]["content"]),
+        }
+    }
+}
