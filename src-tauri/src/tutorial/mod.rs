@@ -24,6 +24,8 @@ pub mod hidden;
 #[cfg(all(test, windows))]
 mod eval;
 #[cfg(windows)]
+mod animation;
+#[cfg(windows)]
 pub mod images;
 #[cfg(windows)]
 pub mod open_page;

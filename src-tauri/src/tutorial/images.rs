@@ -32,10 +32,10 @@ const SEND_SIDE: u32 = 1024;
 /// OCR reads text about 30 px tall best, and tutorial screenshots are often already shrunk
 /// (Baidu Jingyan serves them 500 px wide), so small pictures are read at twice their size --
 /// at 1x the inspect tool lost "File" from a menu bar -- up to this long side.
-const OCR_SIDE: u32 = 3000;
+pub(crate) const OCR_SIDE: u32 = 3000;
 /// Smaller than this is an icon or a decoration, whatever its markup said.
-const MIN_W: u32 = 100;
-const MIN_H: u32 = 60;
+pub(crate) const MIN_W: u32 = 100;
+pub(crate) const MIN_H: u32 = 60;
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Navisual";
 
@@ -147,6 +147,11 @@ async fn download(client: &reqwest::Client, url: &str, referer: &str) -> Result<
 
 /// Decode, size-check, shrink a copy for sending, and read the text. Blocking (WinRT).
 pub(crate) fn prepare(n: usize, bytes: &[u8], ocr_hint: Option<&str>) -> Result<Picture> {
+    // An animation: the frames where something happens, as one numbered picture (plan 4.5).
+    // `None` for a GIF of one frame, or one too large to unpack, which is read as a still.
+    if let Some(p) = super::animation::read(n, bytes, ocr_hint)? {
+        return Ok(p);
+    }
     let decoder = decoder_for(bytes)?;
     let (w, h) = (decoder.PixelWidth()?, decoder.PixelHeight()?);
     if w < MIN_W || h < MIN_H {
@@ -159,26 +164,55 @@ pub(crate) fn prepare(n: usize, bytes: &[u8], ocr_hint: Option<&str>) -> Result<
         .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80))
         .context("encode jpeg")?;
 
-    let ocr_size = fit(w, h, OCR_SIDE, 2.0);
-    let big = pixels(&decoder, ocr_size)?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    big.write_to(&mut png, image::ImageFormat::Png).context("encode png")?;
-    let (results, _) = crate::locator::ocr::run_ocr_for(png.get_ref(), ocr_hint)?;
-    let (ow, oh) = ocr_size;
-    let k = |v: i32, n: u32| ((v.max(0) as f64 / n as f64 * 1000.0).round() as u32).min(1000);
-    let text = results
-        .iter()
-        .filter(|r| r.confidence >= 1.0)
-        .map(|r| {
-            let (x, y, bw, bh) = r.bbox;
-            format!("[{},{},{},{}] {}", k(x, ow), k(y, oh), k(x + bw as i32, ow), k(y + bh as i32, oh), r.text)
-        })
-        .collect();
+    let big = pixels(&decoder, fit(w, h, OCR_SIDE, 2.0))?;
+    let text = ocr_lines(&big, ocr_hint)?.into_iter().map(|l| l.to_string()).collect();
     Ok(Picture { n, width: w, height: h, jpeg, text })
 }
 
+/// One OCR line of a picture, its box in the picture's 0-1000 space.
+pub(crate) struct OcrLine {
+    pub b: [u32; 4],
+    pub text: String,
+}
+
+impl std::fmt::Display for OcrLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{},{},{},{}] {}", self.b[0], self.b[1], self.b[2], self.b[3], self.text)
+    }
+}
+
+/// The text Windows OCR reads in `img` (already at the size to read it at), in reading order.
+pub(crate) fn ocr_lines(img: &image::RgbaImage, ocr_hint: Option<&str>) -> Result<Vec<OcrLine>> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).context("encode png")?;
+    let (results, _) = crate::locator::ocr::run_ocr_for(png.get_ref(), ocr_hint)?;
+    let (ow, oh) = img.dimensions();
+    let k = |v: i32, n: u32| ((v.max(0) as f64 / n as f64 * 1000.0).round() as u32).min(1000);
+    Ok(results
+        .into_iter()
+        .filter(|r| r.confidence >= 1.0)
+        .map(|r| {
+            let (x, y, bw, bh) = r.bbox;
+            OcrLine { b: [k(x, ow), k(y, oh), k(x + bw as i32, ow), k(y + bh as i32, oh)], text: r.text }
+        })
+        .collect())
+}
+
+/// A JPEG of `img` at most `SEND_SIDE` on the long side: the copy a model may see.
+pub(crate) fn send_jpeg(img: &image::RgbaImage) -> Result<Vec<u8>> {
+    let (w, h) = img.dimensions();
+    let (sw, sh) = fit(w, h, SEND_SIDE, 1.0);
+    let small = image::imageops::resize(img, sw, sh, image::imageops::FilterType::Triangle);
+    let mut jpeg = Vec::new();
+    image::DynamicImage::ImageRgba8(small)
+        .to_rgb8()
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80))
+        .context("encode jpeg")?;
+    Ok(jpeg)
+}
+
 /// The size to decode at: `scale` times the original, kept within `side` on the long edge.
-fn fit(w: u32, h: u32, side: u32, scale: f64) -> (u32, u32) {
+pub(crate) fn fit(w: u32, h: u32, side: u32, scale: f64) -> (u32, u32) {
     let long = w.max(h) as f64;
     let s = scale.min(side as f64 / long);
     (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1))

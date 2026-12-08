@@ -1012,7 +1012,7 @@ fn yaml_scalar(s: &str) -> String {
 /// `None` when the font cannot be read, in which case captions are silently
 /// skipped: a missing caption is a far better outcome than a failed export.
 #[cfg(windows)]
-fn caption_font() -> Option<&'static ab_glyph::FontVec> {
+pub(crate) fn caption_font() -> Option<&'static ab_glyph::FontVec> {
     use std::sync::OnceLock;
     static FONT: OnceLock<Option<ab_glyph::FontVec>> = OnceLock::new();
     FONT.get_or_init(|| {
@@ -1039,7 +1039,7 @@ fn caption_font() -> Option<&'static ab_glyph::FontVec> {
 }
 
 #[cfg(not(windows))]
-fn caption_font() -> Option<&'static ab_glyph::FontVec> {
+pub(crate) fn caption_font() -> Option<&'static ab_glyph::FontVec> {
     None
 }
 
