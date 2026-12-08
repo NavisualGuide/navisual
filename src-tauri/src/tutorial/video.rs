@@ -44,10 +44,10 @@ pub(super) struct Video {
     pub cut: bool,
 }
 
-struct MfSession;
+pub(super) struct MfSession;
 
 impl MfSession {
-    fn start() -> Result<Self> {
+    pub(super) fn start() -> Result<Self> {
         crate::locator::ocr::keep_mta();
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

@@ -34,6 +34,8 @@ pub mod paste;
 mod pdf;
 #[cfg(windows)]
 mod video;
+#[cfg(all(test, windows))]
+mod compress;
 pub mod route;
 pub mod transcribe;
 pub mod watch;

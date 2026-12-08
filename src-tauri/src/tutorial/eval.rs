@@ -440,3 +440,51 @@ async fn qwen_watch_live() {
         }
     }
 }
+
+/// The Windows-only compressor (`compress`) on each video in NAVISUAL_VIDEO: NAVISUAL_COMPRESS is
+/// `max_width,interval_ms,video_bps,aac|mp3|none[,hw|sw[,quality[,gop]]]` (default `1280,500,150000,mp3`); the MP4s go to
+/// NAVISUAL_DIGEST_OUT. Prints the size, frames and time.
+#[test]
+#[ignore]
+fn compress_live() {
+    let out = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
+    std::fs::create_dir_all(&out).expect("out dir");
+    let spec = std::env::var("NAVISUAL_COMPRESS").unwrap_or_else(|_| "1280,500,150000,mp3".into());
+    let f: Vec<&str> = spec.split(',').collect();
+    let settings = super::compress::Settings {
+        max_width: f[0].parse().unwrap(),
+        interval_ms: f[1].parse().unwrap(),
+        video_bps: f[2].parse().unwrap(),
+        sound: match f[3] {
+            "aac" => super::compress::Sound::Aac,
+            "mp3" => super::compress::Sound::Mp3,
+            _ => super::compress::Sound::None,
+        },
+        hardware: f.get(4).is_some_and(|v| *v == "hw"),
+        quality: f.get(5).and_then(|v| v.parse().ok()),
+        gop: f.get(6).and_then(|v| v.parse().ok()),
+    };
+    for path in env("NAVISUAL_VIDEO").split(';') {
+        let path = PathBuf::from(path);
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+        let target = out.join(format!("{stem}.mp4"));
+        let t0 = Instant::now();
+        match super::compress::compress(&path, &target, settings) {
+            Ok(m) => {
+                let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+                println!(
+                    "[compress] {stem}: {:.1} MB -> {:.2} MB ({:.2} MB/min), {}x{}, {} frames over {} s, {} ms ({spec})",
+                    std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / 1e6,
+                    size as f64 / 1e6,
+                    size as f64 / 1e6 / (m.duration_ms as f64 / 60_000.0),
+                    m.width,
+                    m.height,
+                    m.frames,
+                    m.duration_ms / 1000,
+                    t0.elapsed().as_millis()
+                );
+            }
+            Err(e) => println!("[compress] {stem}: failed: {e:#}"),
+        }
+    }
+}
