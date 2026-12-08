@@ -387,6 +387,13 @@ function Invoke-L1Run($task, [int]$rep) {
         }
         $appPids = @([uint32]$targetPid)
         if ($tw) { $appPids += [uint32]$tw.Pid }
+        # Processes the app started itself are the app: GIMP shows its PNG export options from a
+        # plug-in process (file-png.exe), and the guard refused the click on its Export as another
+        # app's (2026-12-07). One level down, never Navisual.
+        foreach ($__l1p in @($appPids)) {
+            Get-CimInstance Win32_Process -Filter "ParentProcessId=$__l1p" -ErrorAction SilentlyContinue |
+                ForEach-Object { if ([uint32]$_.ProcessId -ne $navPid -and $appPids -notcontains [uint32]$_.ProcessId) { $appPids += [uint32]$_.ProcessId } }
+        }
         $blocked = $false
         # The step asks the user to move Navisual's panel out of the way: a person drags it aside.
         if ([string]$s.instruction -match '(?i)\b(move|drag)\b.{0,40}\bnavisual\b|\bnavisual\b.{0,40}\b(aside|away|out of the way)\b|(\u8BF4\u660E\u9762\u677F|\u6307\u5F15\u9762\u677F|navisual).{0,12}(\u79FB\u5F00|\u62D6\u5F00|\u632A\u5F00|\u79FB\u5230|\u62D6\u5230)') {
