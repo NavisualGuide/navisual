@@ -105,6 +105,9 @@ windows = { version = "0.62", features = [
   "Storage_Streams",
   # Windows.Data.Pdf -- a PDF attached as a tutorial, drawn page by page for OCR (tutorial::pdf)
   "Data_Pdf",
+  # Media Foundation -- a tutorial video decoded on this machine: frames where something happens,
+  # and its sound for a transcript (tutorial::video). Built into Windows; no ffmpeg (decision 6).
+  "Win32_Media_MediaFoundation",
   # Language -- choosing the OCR recognizer by the target's script (a CJK target on an
   # English-first profile needs the installed Chinese/Japanese/Korean recognizer)
   "Globalization",

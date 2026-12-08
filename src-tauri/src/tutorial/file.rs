@@ -130,7 +130,7 @@ pub fn read_file(path: &Path) -> Result<FileDoc, FileError> {
 }
 
 /// `file:///<name>`, the name only.
-fn address_of(name: &str) -> String {
+pub(super) fn address_of(name: &str) -> String {
     let mut u = url::Url::parse("file:///").expect("a valid address");
     u.set_path(&format!("/{name}"));
     u.to_string()

@@ -34,14 +34,21 @@ const CHANGED: i16 = 14;
 const MIN_CHANGED_SHARE: f32 = 0.002;
 /// A patch of change no wider and no taller than this (frame pixels) is the mouse pointer.
 const POINTER: u32 = 32;
-/// A frame shown this long has settled: whatever the demo was showing, it is showing it.
+/// A GIF frame shown this long has settled: whatever the demo was showing, it is showing it.
+/// A narrated video holds a screen for seconds and passes its own (`tutorial::video`).
 const SETTLED_MS: u32 = 250;
 
-/// The frames kept, the change that made each one worth keeping, and how many frames there were.
-struct Kept {
-    frame: RgbaImage,
+/// A frame kept, and the change that made it worth keeping. `F` is how the frame is held: a
+/// GIF's as pixels; a video's compressed, since it may keep dozens of full-screen frames.
+pub(super) struct Kept<F = RgbaImage> {
+    pub frame: F,
+    /// The frame's width and height.
+    pub size: (u32, u32),
+    thumb: RgbaImage,
+    /// When it is shown, from the start (ms).
+    pub at_ms: u64,
     /// The box that changed since the frame kept before, in the frame's pixels.
-    change: Option<[u32; 4]>,
+    pub change: Option<[u32; 4]>,
     /// How much changed (thumbnail pixels): which frames stay when there are too many.
     score: usize,
 }
@@ -59,15 +66,18 @@ pub(super) fn read(n: usize, bytes: &[u8], ocr_hint: Option<&str>) -> Result<Opt
     if (w as u64) * (h as u64) > MAX_CANVAS || w < images::MIN_W || h < images::MIN_H {
         return Ok(None);
     }
-    let frames = decoder.into_frames().take(MAX_FRAMES).map_while(|f| f.ok()).map(|f| {
+    let mut at = 0u64;
+    let frames = decoder.into_frames().take(MAX_FRAMES).map_while(|f| f.ok()).map(move |f| {
         let (num, den) = f.delay().numer_denom_ms();
-        (f.into_buffer(), num / den.max(1))
+        let ms = num / den.max(1);
+        at += ms as u64;
+        (f.into_buffer(), ms, at - ms as u64)
     });
-    let (kept, total) = key_frames(frames);
+    let (kept, total) = key_frames(frames, SETTLED_MS, MAX_KEPT, |f| f);
     if total < 2 || kept.len() < 2 {
         return Ok(None);
     }
-    let mut kept = trim(kept);
+    let mut kept = trim(kept, MAX_KEPT);
     rebox(&mut kept);
     let sheet = sheet(&kept);
     let mut text = vec![format!(
@@ -111,7 +121,7 @@ pub(super) fn read(n: usize, bytes: &[u8], ocr_hint: Option<&str>) -> Result<Opt
 
 /// The OCR lines in `area` of `frame` (`[x0,y0,x1,y1]` in its pixels), read at up to twice
 /// their size, with their boxes in the whole frame's 0-1000 space.
-fn read_text(frame: &RgbaImage, area: [u32; 4], ocr_hint: Option<&str>) -> Result<Vec<images::OcrLine>> {
+pub(super) fn read_text(frame: &RgbaImage, area: [u32; 4], ocr_hint: Option<&str>) -> Result<Vec<images::OcrLine>> {
     let (fw, fh) = frame.dimensions();
     let (aw, ah) = (area[2] - area[0], area[3] - area[1]);
     if aw < 8 || ah < 8 {
@@ -194,74 +204,90 @@ fn meaningful(changed: usize, thumb: &RgbaImage) -> bool {
 }
 
 /// The frames to keep, and how many there were. The first frame always; then, after each change
-/// from the last frame kept, the frame where the picture has held still for `SETTLED_MS`
+/// from the last frame kept, the frame where the picture has held still for `settled_ms`
 /// (counting the frames after it that differ from it by no more than the pointer) -- the last
 /// of those frames, so a word being typed is kept once it is all there. The animation's last
-/// frame is kept if it changed, held still or not. Each frame comes with how long it is shown;
-/// a GIF writer merges identical frames into one shown longer.
-fn key_frames(frames: impl Iterator<Item = (RgbaImage, u32)>) -> (Vec<Kept>, usize) {
-    let mut kept: Vec<Kept> = Vec::new();
+/// frame is kept if it changed, held still or not. Each frame comes with how long it stands for
+/// (a GIF writer merges identical frames into one shown longer) and when it is shown. `store`
+/// holds a frame worth keeping; past twice `cap` the list is trimmed to `cap` on the way, so a
+/// long video never holds more than that.
+pub(super) fn key_frames<F>(
+    frames: impl Iterator<Item = (RgbaImage, u32, u64)>,
+    settled_ms: u32,
+    cap: usize,
+    mut store: impl FnMut(RgbaImage) -> F,
+) -> (Vec<Kept<F>>, usize) {
+    let mut kept: Vec<Kept<F>> = Vec::new();
     let mut kept_thumb: Option<RgbaImage> = None;
-    // The frame changed from the last kept, its thumbnail, and how long the picture has held.
-    let mut pending: Option<(Kept, RgbaImage, u32)> = None;
+    // The frame changed from the last kept, and how long the picture has held. Held as pixels:
+    // most are never kept, and `store` may be costly (a video's compresses).
+    let mut pending: Option<(Kept<RgbaImage>, u32)> = None;
     let mut per = 1.0;
     let mut total = 0;
-    for (frame, ms) in frames {
+    for (frame, ms, now) in frames {
         total += 1;
         let t = thumb(&frame);
+        let size = frame.dimensions();
         let Some(last) = kept_thumb.as_ref() else {
-            per = frame.width() as f32 / t.width() as f32;
-            kept.push(Kept { frame, change: None, score: usize::MAX });
-            kept_thumb = Some(t);
+            per = size.0 as f32 / t.width() as f32;
+            kept_thumb = Some(t.clone());
+            kept.push(Kept { frame: store(frame), size, thumb: t, at_ms: now, change: None, score: usize::MAX });
             continue;
         };
         let held = match pending.take() {
-            Some((_, pt, held)) if !meaningful(diff(&pt, &t, per).0, &t) => held,
+            Some((p, held)) if !meaningful(diff(&p.thumb, &t, per).0, &t) => held,
             _ => 0,
         };
         let (changed, change) = diff(last, &t, per);
         if !meaningful(changed, &t) {
             continue;
         }
-        let k = Kept { change: scale(change, &t, &frame), frame, score: changed };
-        if held + ms >= SETTLED_MS {
-            kept.push(k);
-            kept_thumb = Some(t);
+        let k = Kept { change: scale(change, &t, size), frame, size, thumb: t, at_ms: now, score: changed };
+        if held + ms >= settled_ms {
+            kept_thumb = Some(k.thumb.clone());
+            kept.push(k.map(&mut store));
+            if kept.len() > cap.saturating_mul(2) {
+                kept = trim(kept, cap);
+            }
         } else {
-            pending = Some((k, t, held + ms));
+            pending = Some((k, held + ms));
         }
     }
-    kept.extend(pending.map(|(k, _, _)| k));
+    kept.extend(pending.map(|(k, _)| k.map(&mut store)));
     (kept, total)
 }
 
+impl Kept<RgbaImage> {
+    fn map<F>(self, store: &mut impl FnMut(RgbaImage) -> F) -> Kept<F> {
+        Kept { frame: store(self.frame), size: self.size, thumb: self.thumb, at_ms: self.at_ms, change: self.change, score: self.score }
+    }
+}
+
 /// The change from each kept frame to the next, once `trim` has dropped some between them.
-fn rebox(kept: &mut [Kept]) {
+pub(super) fn rebox<F>(kept: &mut [Kept<F>]) {
     let Some(first) = kept.first() else { return };
-    let mut last = thumb(&first.frame);
-    let per = first.frame.width() as f32 / last.width() as f32;
+    let mut last = first.thumb.clone();
+    let per = first.size.0 as f32 / last.width() as f32;
     for k in kept.iter_mut().skip(1) {
-        let t = thumb(&k.frame);
-        k.change = scale(diff(&last, &t, per).1, &t, &k.frame);
-        last = t;
+        k.change = scale(diff(&last, &k.thumb, per).1, &k.thumb, k.size);
+        last = k.thumb.clone();
     }
 }
 
 /// A thumbnail box in the frame's own pixels.
-fn scale(b: Option<[u32; 4]>, thumb: &RgbaImage, frame: &RgbaImage) -> Option<[u32; 4]> {
+fn scale(b: Option<[u32; 4]>, thumb: &RgbaImage, (fw, fh): (u32, u32)) -> Option<[u32; 4]> {
     let (tw, th) = thumb.dimensions();
-    let (fw, fh) = frame.dimensions();
     b.map(|[x0, y0, x1, y1]| [x0 * fw / tw, y0 * fh / th, (x1 * fw).div_ceil(tw).min(fw), (y1 * fh).div_ceil(th).min(fh)])
 }
 
-/// At most `MAX_KEPT`: the first, then the biggest changes, in their order.
-fn trim(mut kept: Vec<Kept>) -> Vec<Kept> {
-    if kept.len() <= MAX_KEPT {
+/// At most `max`: the first, then the biggest changes, in their order.
+pub(super) fn trim<F>(mut kept: Vec<Kept<F>>, max: usize) -> Vec<Kept<F>> {
+    if kept.len() <= max {
         return kept;
     }
     let mut order: Vec<usize> = (1..kept.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(kept[i].score));
-    let mut keep: Vec<usize> = order.into_iter().take(MAX_KEPT - 1).collect();
+    let mut keep: Vec<usize> = order.into_iter().take(max - 1).collect();
     keep.push(0);
     keep.sort();
     let mut out = Vec::new();
@@ -343,7 +369,7 @@ mod tests {
 
     #[test]
     fn keeps_the_first_frame_and_the_settled_menu_not_the_pointer() {
-        let (kept, total) = key_frames(demo().into_iter().map(|f| (f, 100)));
+        let (kept, total) = key_frames(demo().into_iter().zip(0..).map(|(f, i)| (f, 100, i * 100)), SETTLED_MS, MAX_KEPT, |f| f);
         assert_eq!(total, 20);
         assert_eq!(kept.len(), 2, "{:?}", kept.iter().map(|k| k.change).collect::<Vec<_>>());
         let c = kept[1].change.expect("a change box");
@@ -357,7 +383,7 @@ mod tests {
     /// the next: a frame shown long enough has settled.
     #[test]
     fn a_frame_shown_long_has_settled() {
-        let frames: Vec<(RgbaImage, u32)> = (0..5)
+        let frames: Vec<(RgbaImage, u32, u64)> = (0..5)
             .map(|k| {
                 let mut f = RgbaImage::from_pixel(400, 250, Rgba([235, 235, 235, 255]));
                 for line in 0..k {
@@ -367,19 +393,19 @@ mod tests {
                         }
                     }
                 }
-                (f, 300)
+                (f, 300, k as u64 * 300)
             })
             .collect();
-        let (kept, total) = key_frames(frames.into_iter());
+        let (kept, total) = key_frames(frames.into_iter(), SETTLED_MS, MAX_KEPT, |f| f);
         assert_eq!((kept.len(), total), (5, 5));
     }
 
     #[test]
     fn trims_to_the_biggest_changes_in_order() {
         let kept: Vec<Kept> = (0..9)
-            .map(|i| Kept { frame: RgbaImage::new(1, 1), change: None, score: if i == 0 { usize::MAX } else { i * 7 % 10 } })
+            .map(|i| Kept { frame: RgbaImage::new(1, 1), size: (1, 1), thumb: RgbaImage::new(1, 1), at_ms: 0, change: None, score: if i == 0 { usize::MAX } else { i * 7 % 10 } })
             .collect();
-        let scores: Vec<usize> = trim(kept).iter().map(|k| k.score).collect();
+        let scores: Vec<usize> = trim(kept, MAX_KEPT).iter().map(|k| k.score).collect();
         assert_eq!(scores.len(), MAX_KEPT);
         assert_eq!(scores[0], usize::MAX);
         assert!(!scores.contains(&0) && !scores.contains(&4), "{scores:?}");

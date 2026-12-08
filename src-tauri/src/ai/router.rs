@@ -138,6 +138,17 @@ impl AiRouter {
         }
     }
 
+    /// Whether the model in use can be sent sound: a tutorial video's narration is transcribed
+    /// by it (`tutorial::transcribe`). Gemini hears; of Qwen, the omni models. The relay
+    /// carries no sound yet, and the others hear nothing; a video is then read from its frames.
+    pub fn hears(&self) -> bool {
+        match self.config.api_provider.as_str() {
+            "gemini" => true,
+            "qwen" => self.config.qwen_model.contains("omni"),
+            _ => false,
+        }
+    }
+
     /// Returns the number of free requests remaining for the managed provider,
     /// or None if the provider is not managed or no request has been made yet.
     pub fn get_managed_free_remaining(&self) -> Option<u32> {

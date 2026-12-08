@@ -7882,6 +7882,9 @@ struct PastedPage {
     pictures: usize,
     /// Read from the page open in the user's browser (`read_open_page`).
     browser: bool,
+    /// A video whose narration was not written down: `video_not_heard` (the model in use is
+    /// not sent sound) or `video_heard_failed`. The panel says so; `None` otherwise.
+    video_note: Option<&'static str>,
 }
 
 /// A copied page larger than this is not read: a page download stops at 3 MB too (plan 5).
@@ -7937,6 +7940,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             chars: doc.text_len(),
             pictures: doc.images().count(),
             browser: false,
+            video_note: None,
         };
         log::info!(
             "[tutorial] paste: {} chars, {} pictures, {} hidden passages dropped, from {} (title {:?})",
@@ -7946,7 +7950,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             tutorial::for_log(base.as_str()),
             page.title
         );
-        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default() });
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None });
         Ok(Some(page))
     }
     #[cfg(not(windows))]
@@ -8032,6 +8036,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
             chars: doc.text_len(),
             pictures: doc.images().count(),
             browser: true,
+            video_note: None,
         };
         log::info!(
             "[tutorial] open page {}: {how}; {} chars, {} pictures, {} elements read in {} ms, {} ms in all",
@@ -8042,7 +8047,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
             shown.millis,
             started.elapsed().as_millis()
         );
-        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default() });
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None });
         Ok(page)
     }
     #[cfg(not(windows))]
@@ -8058,7 +8063,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
 #[tauri::command]
 async fn pick_tutorial_file(label: String) -> Result<Option<String>, String> {
     let picked = tokio::task::spawn_blocking(move || {
-        session_export::pick_file_of(None, &label, tutorial::file::EXTENSIONS, Some(TUTORIAL_PICKER))
+        session_export::pick_file_of(None, &label, &tutorial::picker_extensions(), Some(TUTORIAL_PICKER))
     })
     .await
     .ok()
@@ -8075,6 +8080,10 @@ async fn attach_tutorial_file(state: State<'_, AppState>, path: String) -> Resul
     let path = std::path::PathBuf::from(path);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let started = std::time::Instant::now();
+    #[cfg(windows)]
+    if tutorial::is_video(&path) {
+        return attach_tutorial_video(&state, path, name).await;
+    }
     let read = tokio::task::spawn_blocking(move || tutorial::file::read_file(&path))
         .await
         .map_err(|_| "file_unreadable".to_string())?;
@@ -8096,6 +8105,7 @@ async fn attach_tutorial_file(state: State<'_, AppState>, path: String) -> Resul
         chars: f.doc.text_len(),
         pictures: f.doc.images().count(),
         browser: false,
+        video_note: None,
     };
     log::info!(
         "[tutorial] file {name:?}: {} chars, {} blocks, {} pictures ({} unpacked), {} hidden passages dropped, {} ms (title {:?})",
@@ -8107,7 +8117,66 @@ async fn attach_tutorial_file(state: State<'_, AppState>, path: String) -> Resul
         started.elapsed().as_millis(),
         page.title
     );
-    *state.pasted_page.lock() = Some(tutorial::Attached { doc: f.doc, taken: f.taken });
+    *state.pasted_page.lock() = Some(tutorial::Attached { doc: f.doc, taken: f.taken, prepared: None });
+    Ok(Some(page))
+}
+
+/// A video as a tutorial (plan 4.4, the general way): its frames read here, its narration
+/// written down by the model in use when that model hears (one request per ten minutes, BYOK
+/// only for now), then kept like a file. Logged locally: the name, never the folder.
+#[cfg(windows)]
+async fn attach_tutorial_video(
+    state: &State<'_, AppState>,
+    path: std::path::PathBuf,
+    name: String,
+) -> Result<Option<PastedPage>, String> {
+    let started = std::time::Instant::now();
+    let read = match tokio::task::spawn_blocking(move || tutorial::read_video(&path)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            log::info!("[tutorial] video {name:?}: {e:#}");
+            return Err("video_unreadable".into());
+        }
+        Err(_) => return Err("video_unreadable".into()),
+    };
+    let (secs, sampled, kept, pieces) = read.summary();
+    log::info!(
+        "[tutorial] video {name:?}: {secs} s, {sampled} frames compared, {kept} kept, {pieces} pieces of sound, {} ms",
+        started.elapsed().as_millis()
+    );
+    let heard = {
+        let mut router = state.ai_router.lock().await;
+        tutorial::hear_video(&mut router, &read).await
+    };
+    let video_note = match &heard {
+        tutorial::transcribe::Heard::Said { segments, lang } => {
+            log::info!("[tutorial] video {name:?}: {} parts of narration ({lang:?})", segments.len());
+            None
+        }
+        tutorial::transcribe::Heard::NothingSaid => None,
+        tutorial::transcribe::Heard::CannotHear => Some("video_not_heard"),
+        tutorial::transcribe::Heard::Failed => Some("video_heard_failed"),
+    };
+    let n = name.clone();
+    let attached = tokio::task::spawn_blocking(move || tutorial::finish_video(&n, read, &heard))
+        .await
+        .map_err(|_| "video_unreadable".to_string())?;
+    let page = PastedPage {
+        title: attached.doc.source.title.clone(),
+        file: Some(name.clone()),
+        host: String::new(),
+        chars: attached.doc.text_len(),
+        pictures: attached.doc.images().count(),
+        browser: false,
+        video_note,
+    };
+    log::info!(
+        "[tutorial] video {name:?}: attached, {} chars, {} screens, {} ms in all",
+        page.chars,
+        page.pictures,
+        started.elapsed().as_millis()
+    );
+    *state.pasted_page.lock() = Some(attached);
     Ok(Some(page))
 }
 

@@ -371,7 +371,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   // no request is spent and the first step never comes before the tutorial.
   // A page pasted into the task box (plan 4.2) or a file attached with 📎 or dropped on the
   // panel (plan 4.3), held by the backend until the message goes. `file` is set for a file.
-  let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number; browser: boolean } | null>(null);
+  let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number; browser: boolean; video_note: string | null } | null>(null);
   /// The site of the page open in the target window when it is a browser (plan 3.4): the panel
   /// offers to follow it. Checked when the target changes and when the panel takes focus.
   let browserOffer = $state<string | null>(null);
@@ -3367,6 +3367,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     file_too_large: "err.fileTooLarge",
     file_unreadable: "err.fileUnreadable",
     file_no_text: "err.fileNoText",
+    video_unreadable: "err.videoUnreadable",
   };
   // Nothing was open to guide. Not an error to report -- a scope to offer. One helper so
   // the three callers cannot drift (rule 18); each passes what to re-run afterwards.
@@ -3461,10 +3462,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     try {
       if (!path) path = await invoke<string | null>("pick_tutorial_file", { label: t("tut.fileFilter") });
       if (!path) return;
-      attaching = t("tut.fileReading", { name: path.split(/[\\/]/).pop() || path });
+      const name = path.split(/[\\/]/).pop() || path;
+      // The same list as the backend's `tutorial::video::EXTENSIONS`; only the wording differs.
+      const video = /\.(mp4|m4v|mov|webm|mkv|avi|wmv)$/i.test(name);
+      attaching = t(video ? "tut.videoReading" : "tut.fileReading", { name });
       const page = await invoke<typeof pastedPage>("attach_tutorial_file", { path });
       if (!page) return;
       pastedPage = page;
+      if (page.video_note === "video_not_heard") addToHistory("system", t("tut.videoNotHeard"));
+      else if (page.video_note === "video_heard_failed") addToHistory("system", t("tut.videoHeardFailed"));
       if (prefillActive) {
         task = "";
         clearPrefill();

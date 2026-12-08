@@ -163,3 +163,68 @@ async fn digest_the_test_set() {
     }
     println!("[digest] results appended to {}", out_path.display());
 }
+
+/// A tutorial video end to end, the app's own way: read on this machine, heard by the model,
+/// frames read, digested. Env: `NAVISUAL_VIDEO` (paths, `;`-separated), `NAVISUAL_DIGEST_MODELS`
+/// (one `provider:model`, used to hear and to digest), `NAVISUAL_DIGEST_OUT` (a folder: each
+/// video's tutorial text and digest are written there).
+#[tokio::test]
+#[ignore]
+async fn video_digest_live() {
+    let out = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
+    std::fs::create_dir_all(&out).expect("out dir");
+    let model = env("NAVISUAL_DIGEST_MODELS");
+    let (provider, name) = model.split_once(':').expect("provider:model");
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let mut config = Config::load(Some(&env_path));
+    config.api_provider = provider.to_string();
+    match provider {
+        "gemini" => config.gemini_model = name.into(),
+        "qwen" => config.qwen_model = name.into(),
+        "openai" => config.openai_model = name.into(),
+        "deepseek" => config.deepseek_model = name.into(),
+        other => panic!("unknown provider {other:?}"),
+    }
+    let session_dir = std::env::temp_dir().join(format!("navisual-video-{}", std::process::id()));
+    let mut router = AiRouter::new(config, CostTracker::new(None), SessionManager::new(session_dir), None);
+    for path in env("NAVISUAL_VIDEO").split(';') {
+        let path = PathBuf::from(path);
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        let t0 = Instant::now();
+        let p = path.clone();
+        let read = tokio::task::spawn_blocking(move || super::read_video(&p)).await.expect("join").expect("read video");
+        let (secs, sampled, kept, pieces) = read.summary();
+        let t_read = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        let heard = super::hear_video(&mut router, &read).await;
+        let t_hear = t1.elapsed().as_millis();
+        let t2 = Instant::now();
+        let f = file.clone();
+        let h = heard.clone();
+        let attached = tokio::task::spawn_blocking(move || super::finish_video(&f, read, &h)).await.expect("join");
+        let page = super::read_attached(attached).await;
+        let t_frames = t2.elapsed().as_millis();
+        let said = match &heard {
+            super::transcribe::Heard::Said { lang, segments } => format!("{} segments ({lang:?})", segments.len()),
+            other => format!("{other:?}"),
+        };
+        println!(
+            "[video] {file}: {secs} s, {sampled} frames compared, {kept} kept, {pieces} pieces of sound; read {t_read} ms, heard {t_hear} ms ({said}), frames {t_frames} ms"
+        );
+        let mut text = page.doc.to_text();
+        for p in &page.pictures.read {
+            text.push_str(&format!("\n\n[Image {} machine-read]\n{}", p.n, p.text.join("\n")));
+        }
+        std::fs::write(out.join(format!("{file}.txt")), &text).expect("write text");
+        let pictures = page.picture_inputs();
+        let t3 = Instant::now();
+        match router.send_tool_request(digest::messages(&page.doc, &pictures), digest::tool(), digest::MAX_TOKENS, None).await {
+            Ok((args, input, output)) => {
+                let d = digest::parse(&args);
+                println!("[video] {file}: digest {:?}, {} steps, {} ms, {input} in / {output} out", d.kind, d.steps.len(), t3.elapsed().as_millis());
+                std::fs::write(out.join(format!("{file}.digest.json")), serde_json::to_string_pretty(&args).unwrap()).expect("write digest");
+            }
+            Err(e) => println!("[video] {file}: digest failed: {e:#}"),
+        }
+    }
+}

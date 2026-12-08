@@ -170,6 +170,11 @@ pub fn gemini_body(messages: &[Value], tool: &Value, thinking: Option<Value>) ->
                         let (mime, data) = data_url(p["image_url"]["url"].as_str()?)?;
                         Some(json!({"inlineData": {"mimeType": mime, "data": data}}))
                     }
+                    // A tutorial video's sound, for its transcript (`tutorial::transcribe`).
+                    Some("input_audio") => {
+                        let (mime, data) = data_url(p["input_audio"]["data"].as_str()?)?;
+                        Some(json!({"inlineData": {"mimeType": mime, "data": data}}))
+                    }
                     _ => None,
                 })
                 .collect();

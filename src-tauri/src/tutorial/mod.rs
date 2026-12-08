@@ -32,7 +32,10 @@ pub mod open_page;
 pub mod paste;
 #[cfg(windows)]
 mod pdf;
+#[cfg(windows)]
+mod video;
 pub mod route;
+pub mod transcribe;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
@@ -145,19 +148,95 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
 }
 
 /// A tutorial the user handed over in the panel -- a pasted page (`paste`) or a file (`file`) --
-/// already converted; the file's own pictures come with it as bytes.
+/// already converted; the file's own pictures come with it as bytes. A video's frames come
+/// already read (`prepared`): their text is what changed on screen, which only the reader of
+/// the video knows (`video`).
 pub struct Attached {
     pub doc: TutorialDoc,
     pub taken: std::collections::HashMap<String, Vec<u8>>,
+    pub prepared: Option<Prepared>,
+}
+
+#[cfg(windows)]
+pub type Prepared = images::Pictures;
+#[cfg(not(windows))]
+pub type Prepared = ();
+
+/// A video read on this machine, waiting for its sound to be heard (`hear_video`) and its
+/// frames read (`finish_video`).
+#[cfg(windows)]
+pub struct VideoRead {
+    video: video::Video,
+    pieces: Vec<(u64, u64, Vec<u8>)>,
+}
+
+#[cfg(windows)]
+impl VideoRead {
+    /// (seconds of video, frames compared, frames kept, pieces of sound to hear)
+    pub fn summary(&self) -> (u64, usize, usize, usize) {
+        (self.video.duration_ms / 1000, self.video.sampled, self.video.kept.len(), self.pieces.len())
+    }
+}
+
+/// What the 📎 dialog offers: the files `file` reads, and videos.
+pub fn picker_extensions() -> Vec<&'static str> {
+    let mut v = file::EXTENSIONS.to_vec();
+    #[cfg(windows)]
+    v.extend_from_slice(video::EXTENSIONS);
+    v
+}
+
+/// Whether `path` is read as a video (`video::EXTENSIONS`).
+pub fn is_video(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        video::EXTENSIONS.contains(&ext.as_str())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Step 1 of a video: its frames and sound, read on this machine. Blocking; seconds a minute.
+#[cfg(windows)]
+pub fn read_video(path: &std::path::Path) -> anyhow::Result<VideoRead> {
+    let video = video::read(path)?;
+    let pieces = video::sound_pieces(&video.audio)?;
+    Ok(VideoRead { video, pieces })
+}
+
+/// Step 2: the sound written down by the model in use, when it hears.
+#[cfg(windows)]
+pub async fn hear_video(router: &mut crate::ai::router::AiRouter, read: &VideoRead) -> transcribe::Heard {
+    transcribe::run(router, &read.pieces).await
+}
+
+/// Step 3: the frames' text read and the tutorial put together. Blocking (OCR).
+#[cfg(windows)]
+pub fn finish_video(name: &str, read: VideoRead, heard: &transcribe::Heard) -> Attached {
+    let hint = match heard {
+        transcribe::Heard::Said { lang: Some(l), .. } if l.starts_with("zh") || l.starts_with("ja") => Some("中文"),
+        _ => None,
+    };
+    let read_pictures = video::pictures(&read.video, hint);
+    let mut doc = video::doc(name, &read.video, heard);
+    doc.source.url = file::address_of(name);
+    Attached { doc, taken: Default::default(), prepared: Some(images::Pictures { read: read_pictures, skipped: Vec::new() }) }
 }
 
 /// An attached tutorial: already converted, so only its pictures are read.
 pub async fn read_attached(a: Attached) -> ReadPage {
-    let Attached { doc, taken } = a;
+    let Attached { doc, taken, prepared } = a;
     #[cfg(windows)]
     let pictures = {
         let started = std::time::Instant::now();
-        let p = images::read_pictures(&doc, &taken).await;
+        let p = match prepared {
+            Some(p) => p,
+            None => images::read_pictures(&doc, &taken).await,
+        };
         log::info!(
             "[tutorial] attached: {} of {} pictures read in {} ms",
             p.read.len(),
@@ -170,7 +249,7 @@ pub async fn read_attached(a: Attached) -> ReadPage {
         p
     };
     #[cfg(not(windows))]
-    let _ = taken;
+    let _ = (taken, prepared);
     ReadPage {
         doc,
         #[cfg(windows)]
