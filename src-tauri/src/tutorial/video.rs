@@ -394,7 +394,7 @@ impl Frames<'_> {
             self.next_ms = (ms / SAMPLE_MS + 1) * SAMPLE_MS;
             Some((bgrx_to_rgba(bytes, self.w, self.h, self.stride), since, ms))
         } else {
-            self.audio.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+            self.audio.extend(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
             None
         };
         unsafe { buffer.Unlock()? };
@@ -428,7 +428,7 @@ fn bgrx_to_rgba(bytes: &[u8], w: u32, h: u32, stride: i32) -> RgbaImage {
     for y in 0..h as usize {
         let src_y = if stride < 0 { h as usize - 1 - y } else { y };
         let Some(line) = bytes.get(src_y * row..src_y * row + w as usize * 4) else { break };
-        for (x, px) in line.chunks_exact(4).enumerate() {
+        for (x, px) in line.as_chunks::<4>().0.iter().enumerate() {
             out.put_pixel(x as u32, y as u32, image::Rgba([px[2], px[1], px[0], 255]));
         }
     }
