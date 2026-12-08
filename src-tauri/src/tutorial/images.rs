@@ -89,6 +89,11 @@ pub async fn read_pictures(doc: &TutorialDoc, taken: &std::collections::HashMap<
                 let r = async {
                     let bytes = match have {
                         Some(b) => b,
+                        // A picture known only by its description (a page read from the
+                        // user's browser) has nothing to download.
+                        None if !url.starts_with("http://") && !url.starts_with("https://") => {
+                            return Err(anyhow!("no picture, only its description"));
+                        }
                         None => download(&client, &url, &referer).await?,
                     };
                     tokio::task::spawn_blocking(move || prepare(n, &bytes, hint.as_deref()))

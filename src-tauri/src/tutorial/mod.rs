@@ -25,6 +25,8 @@ pub mod hidden;
 mod eval;
 #[cfg(windows)]
 pub mod images;
+#[cfg(windows)]
+pub mod open_page;
 pub mod paste;
 #[cfg(windows)]
 mod pdf;

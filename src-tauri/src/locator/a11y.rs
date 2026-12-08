@@ -42,7 +42,7 @@ const CHROMIUM_RETRY_DELAY_MS: u64 = 250;
 
 /// True when `hwnd_raw`'s window is a Chromium/Electron host (`Chrome_WidgetWin_1`) —
 /// these build their UIA tree lazily, so a 0-candidate first pass is worth retrying.
-fn window_class_is_chromium(hwnd_raw: usize) -> bool {
+pub(crate) fn window_class_is_chromium(hwnd_raw: usize) -> bool {
     if hwnd_raw == 0 {
         return false;
     }

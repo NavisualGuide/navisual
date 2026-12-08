@@ -371,7 +371,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   // no request is spent and the first step never comes before the tutorial.
   // A page pasted into the task box (plan 4.2) or a file attached with 📎 or dropped on the
   // panel (plan 4.3), held by the backend until the message goes. `file` is set for a file.
-  let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number } | null>(null);
+  let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number; browser: boolean } | null>(null);
+  /// The site of the page open in the target window when it is a browser (plan 3.4): the panel
+  /// offers to follow it. Checked when the target changes and when the panel takes focus.
+  let browserOffer = $state<string | null>(null);
   // A file is being dragged over the panel: the drop hint shows.
   let dragActive = $state(false);
   /// The name of a file being read (a PDF takes about half a second a page), else null.
@@ -3359,6 +3362,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     file_unsupported: "err.fileUnsupported",
     file_old_office: "err.fileOldOffice",
     file_locked: "err.fileLocked",
+    open_page_none: "err.openPageNone",
+    open_page_unreadable: "err.openPageUnreadable",
     file_too_large: "err.fileTooLarge",
     file_unreadable: "err.fileUnreadable",
     file_no_text: "err.fileNoText",
@@ -3456,7 +3461,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     try {
       if (!path) path = await invoke<string | null>("pick_tutorial_file", { label: t("tut.fileFilter") });
       if (!path) return;
-      attaching = path.split(/[\\/]/).pop() || path;
+      attaching = t("tut.fileReading", { name: path.split(/[\\/]/).pop() || path });
       const page = await invoke<typeof pastedPage>("attach_tutorial_file", { path });
       if (!page) return;
       pastedPage = page;
@@ -3483,6 +3488,42 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       }
     }
     return t("tut.pastedSource");
+  }
+
+  async function refreshBrowserOffer() {
+    const hwnd = sharedApp?.hwnd;
+    if (!hwnd) {
+      browserOffer = null;
+      return;
+    }
+    try {
+      const host = await invoke<string | null>("browser_page_offer", { hwnd });
+      if (sharedApp?.hwnd === hwnd) browserOffer = host;
+    } catch {
+      browserOffer = null;
+    }
+  }
+
+  /// "Follow the page open in Chrome": read it like a pasted page, for the next request.
+  async function followOpenPage() {
+    const hwnd = sharedApp?.hwnd;
+    if (!hwnd || attaching) return;
+    const app = friendlyName(sharedApp!.exe_name) || sharedApp!.app_name;
+    try {
+      attaching = t("tut.pageReading", { app });
+      const page = await invoke<NonNullable<typeof pastedPage>>("read_open_page", { hwnd });
+      pastedPage = page;
+      if (prefillActive) {
+        task = "";
+        clearPrefill();
+        autoGrowTaskInput();
+      }
+    } catch (e) {
+      addToHistory("system", "🌐 " + errText(String(e), "err.openPageUnreadable"));
+      refreshBrowserOffer();
+    } finally {
+      attaching = null;
+    }
   }
 
   function dropPastedPage() {
@@ -4327,6 +4368,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       const next = event.payload ?? null;
       sharedApp = next;
       maybeShowTargetHint();
+      refreshBrowserOffer();
       // Re-check on ANY target change, not just a different exe: switching from one
       // Blender to another (5.1 closed, 3.6 opened) keeps exe_name "blender", and the
       // exe-only guard skipped the check entirely (live 2026-07-19). The status call
@@ -4352,6 +4394,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
         sharedApp = initial;
         maybeShowTargetHint();
         maybeOfferBlenderAddon();
+        refreshBrowserOffer();
       }
     } catch (_) {}
     // Workstream P: first cold-start prefill once the shared-app info settled.
@@ -4454,6 +4497,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       })
       .then((un) => (stopDragDrop = un))
       .catch(() => {});
+    // The browser may have moved from a new tab to a page since the target last changed.
+    window.addEventListener("focus", refreshBrowserOffer);
 
     listen("panel:collapse_requested", () => {
       if (iconMode) expandToPanel(); else collapseToIcon();
@@ -4556,6 +4601,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   onDestroy(async () => {
     stopAutopilotPolling();
     stopDragDrop?.();
+    window.removeEventListener("focus", refreshBrowserOffer);
     await unregisterAll().catch(() => {});
   });
 </script>
@@ -5445,15 +5491,23 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       {#if dragActive}
         <div class="drop-hint" role="status">{t("tut.dropHint")}</div>
       {/if}
+      {#if browserOffer && !pastedPage && !attaching && phase === "idle" && sharedApp}
+        <button class="open-page-offer" onclick={followOpenPage} title={browserOffer}>
+          {t("tut.openPageOffer", { app: friendlyName(sharedApp.exe_name) || sharedApp.app_name })}
+          <span class="pasted-chip-meta"> · {browserOffer}</span>
+        </button>
+      {/if}
       {#if attaching}
         <div class="pasted-chip" role="status">
-          <span class="pasted-chip-text">{t("tut.fileReading", { name: attaching })}</span>
+          <span class="pasted-chip-text">{attaching}</span>
         </div>
       {:else if pastedPage}
         <div class="pasted-chip" role="status">
           <span class="pasted-chip-text">
             {#if pastedPage.file}
               {t("tut.fileChip", { name: pastedPage.file })}
+            {:else if pastedPage.browser}
+              {t("tut.browserChip", { title: pastedPage.title || pastedPage.host || t("tut.pastedUntitled") })}
             {:else}
               {t("tut.pastedChip", { title: pastedPage.title || pastedPage.host || t("tut.pastedUntitled") })}
             {/if}
@@ -8675,6 +8729,22 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     white-space: nowrap;
   }
   .pasted-chip-meta { color: var(--text-tertiary); }
+  .open-page-offer {
+    display: block;
+    width: 100%;
+    padding: 5px 8px;
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    background: transparent;
+    font-size: 12px;
+    color: var(--text-secondary);
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .open-page-offer:hover { border-color: var(--accent-500); color: var(--text-primary); }
   .drop-hint {
     padding: 10px;
     border: 1.5px dashed var(--accent-500);

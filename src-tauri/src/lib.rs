@@ -7880,6 +7880,8 @@ struct PastedPage {
     host: String,
     chars: usize,
     pictures: usize,
+    /// Read from the page open in the user's browser (`read_open_page`).
+    browser: bool,
 }
 
 /// A copied page larger than this is not read: a page download stops at 3 MB too (plan 5).
@@ -7934,6 +7936,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             host: base.host_str().unwrap_or("").trim_start_matches("www.").to_string(),
             chars: doc.text_len(),
             pictures: doc.images().count(),
+            browser: false,
         };
         log::info!(
             "[tutorial] paste: {} chars, {} pictures, {} hidden passages dropped, from {} (title {:?})",
@@ -7955,6 +7958,99 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
 
 /// The tutorial file dialog's own memory of the last folder (`pick_file_of`).
 const TUTORIAL_PICKER: u128 = 0x6e3b1c9a_4d2f_4b7e_9a51_2c8f0d7e1a43;
+
+/// The site of the page open in window `hwnd`, when it is a browser showing a web page: the
+/// panel then offers to follow that page (plan 3.4). `None` for any other window.
+#[tauri::command]
+async fn browser_page_offer(hwnd: u64) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let address = tokio::task::spawn_blocking(move || tutorial::open_page::address_of(hwnd as usize))
+            .await
+            .ok()
+            .flatten();
+        Ok(address.and_then(|a| Some(url::Url::parse(&a).ok()?.host_str()?.trim_start_matches("www.").to_string())))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Ok(None)
+    }
+}
+
+/// The page open in the user's browser window `hwnd`, kept like a pasted page for the next
+/// request (plan 4.2 item 3). Read as the browser shows it (text, headings, picture
+/// descriptions); the address is downloaded too when that is safe -- a public page, no query
+/// string (a one-time or signed link would be spent or leaked, plan 3.5) -- and the download,
+/// which carries the pictures, is kept unless it has under half the text the user sees (a
+/// sign-in wall, a page built by its scripts). Error codes for `ERROR_CODES`.
+#[tauri::command]
+async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedPage, String> {
+    #[cfg(windows)]
+    {
+        let hwnd = hwnd as usize;
+        let started = std::time::Instant::now();
+        let Some(address) = tokio::task::spawn_blocking(move || tutorial::open_page::address_of(hwnd)).await.ok().flatten()
+        else {
+            return Err("open_page_none".into());
+        };
+        let a = address.clone();
+        let shown = match tokio::task::spawn_blocking(move || tutorial::open_page::read(hwnd, &a)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                log::info!("[tutorial] open page: {e}");
+                return Err("open_page_unreadable".into());
+            }
+            Err(_) => return Err("open_page_unreadable".into()),
+        };
+        let shown_chars = shown.doc.text_len();
+        let safe = url::Url::parse(&address).is_ok_and(|u| u.query().is_none())
+            && !matches!(tutorial::entry::classify(&address), tutorial::entry::Entry::Skip(_));
+        let (doc, how) = if !safe {
+            (shown.doc, "as shown (not downloaded: a local, file or query address)".to_string())
+        } else {
+            match tutorial::web::read(&address).await {
+                Ok(d) if d.text_len() * 2 >= shown_chars => {
+                    let how = format!("downloaded ({} chars; the browser shows {shown_chars})", d.text_len());
+                    (d, how)
+                }
+                Ok(d) => {
+                    let how = format!("as shown (the download had {} chars of {shown_chars})", d.text_len());
+                    (shown.doc, how)
+                }
+                Err(e) => (shown.doc, format!("as shown (the download met {e})")),
+            }
+        };
+        let host = url::Url::parse(&address)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+            .unwrap_or_default();
+        let page = PastedPage {
+            title: doc.source.title.clone().or(Some(shown.title.clone())).filter(|t| !t.is_empty()),
+            file: None,
+            host,
+            chars: doc.text_len(),
+            pictures: doc.images().count(),
+            browser: true,
+        };
+        log::info!(
+            "[tutorial] open page {}: {how}; {} chars, {} pictures, {} elements read in {} ms, {} ms in all",
+            tutorial::for_log(&address),
+            page.chars,
+            page.pictures,
+            shown.elements,
+            shown.millis,
+            started.elapsed().as_millis()
+        );
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default() });
+        Ok(page)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, hwnd);
+        Err("open_page_none".into())
+    }
+}
 
 /// The panel's 📎: the file dialog, its filter named in the panel's language by `label`. `None`
 /// when it was cancelled. Apart from reading, so the panel can say it is reading while a PDF's
@@ -7999,6 +8095,7 @@ async fn attach_tutorial_file(state: State<'_, AppState>, path: String) -> Resul
         host: String::new(),
         chars: f.doc.text_len(),
         pictures: f.doc.images().count(),
+        browser: false,
     };
     log::info!(
         "[tutorial] file {name:?}: {} chars, {} blocks, {} pictures ({} unpacked), {} hidden passages dropped, {} ms (title {:?})",
@@ -10157,6 +10254,8 @@ pub fn run() {
             paste_tutorial,
             drop_pasted_tutorial,
             pick_tutorial_file,
+            browser_page_offer,
+            read_open_page,
             attach_tutorial_file,
             drop_tutorial,
             choose_tutorial_part,
