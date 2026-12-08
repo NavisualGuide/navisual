@@ -110,6 +110,11 @@ windows = { version = "0.62", features = [
   "Win32_Media_MediaFoundation",
   # PROPVARIANT -- a video read from a point in it (the card's "watch on") and its length
   "Win32_System_Com_StructuredStorage",
+  # Direct3D 11 -- a video decoded and scaled on the graphics card (tutorial::video::open_reader):
+  # a 4K recording read on the processor took 23 s a minute of video
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
   # Language -- choosing the OCR recognizer by the target's script (a CJK target on an
   # English-first profile needs the installed Chinese/Japanese/Korean recognizer)
   "Globalization",

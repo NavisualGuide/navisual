@@ -47,12 +47,7 @@ const HNS: i64 = 10_000;
 pub fn compress(input: &std::path::Path, output: &std::path::Path, s: Settings) -> Result<Made> {
     let _mf = MfSession::start()?;
     unsafe {
-        let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 2)?;
-        let attrs = attrs.ok_or_else(|| anyhow!("no attributes"))?;
-        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(input.as_os_str()), &attrs).context("open video")?;
+        let reader = super::video::open_reader(input)?;
         let (mut video, mut audio) = (None, None);
         for i in 0..16u32 {
             let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };

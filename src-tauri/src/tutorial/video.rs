@@ -71,19 +71,75 @@ impl Drop for MfSession {
 }
 
 
+/// A source reader for `path`, decoding and scaling on the graphics card when one can (a D3D11
+/// device handed to Media Foundation), on the processor otherwise. The reader converts colour
+/// and size itself either way (advanced video processing). A 4K VP9 recording read on the
+/// processor took 23 s a minute of video (2026-12-08).
+pub(super) fn open_reader(path: &std::path::Path) -> Result<IMFSourceReader> {
+    let open = |gpu: Option<&IMFDXGIDeviceManager>| -> Result<IMFSourceReader> {
+        unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 3)?;
+            let attrs = attrs.ok_or_else(|| anyhow!("no attributes"))?;
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            if let Some(m) = gpu {
+                attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m)?;
+            }
+            MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs).context("open video")
+        }
+    };
+    if gpu_wanted() {
+        match gpu_manager() {
+            Ok(m) => match open(Some(&m)) {
+                Ok(r) => return Ok(r),
+                Err(e) => log::info!("[tutorial] video on the graphics card failed ({e:#}); on the processor"),
+            },
+            Err(e) => log::info!("[tutorial] no graphics card for video ({e:#}); on the processor"),
+        }
+    }
+    open(None)
+}
+
+/// The eval can measure the processor alone (`NAVISUAL_VIDEO_CPU`); the app always tries the card.
+fn gpu_wanted() -> bool {
+    !(cfg!(test) && std::env::var_os("NAVISUAL_VIDEO_CPU").is_some())
+}
+
+fn gpu_manager() -> Result<IMFDXGIDeviceManager> {
+    use windows::core::Interface as _;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::*;
+    unsafe {
+        let mut device: Option<ID3D11Device> = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .context("D3D11 device")?;
+        let device = device.ok_or_else(|| anyhow!("no device"))?;
+        // Media Foundation uses the device from its own threads.
+        let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        let (mut token, mut manager) = (0u32, None);
+        MFCreateDXGIDeviceManager(&mut token, &mut manager).context("device manager")?;
+        let manager = manager.ok_or_else(|| anyhow!("no device manager"))?;
+        manager.ResetDevice(&device, token).context("hand over the device")?;
+        Ok(manager)
+    }
+}
+
 /// Read `path` from `from_ms` on, one stretch (`WINDOW_MS`): the screens to keep and the sound.
 /// Blocking; minutes of video take seconds.
 pub(super) fn read(path: &std::path::Path, from_ms: u64) -> Result<Video> {
     let _mf = MfSession::start()?;
-    let reader = unsafe {
-        let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 2)?;
-        let attrs = attrs.ok_or_else(|| anyhow!("no attributes"))?;
-        // Colour conversion and resizing in the reader, from whatever the decoder gives.
-        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-        MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs).context("open video")?
-    };
+    let reader = open_reader(path)?;
     // The first picture and the first sound, by their index in the file, which is how
     // `ReadSample` says which one a sample came from.
     let (mut video, mut audio) = (None, None);
