@@ -31,7 +31,8 @@ use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOTOWNER,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint,
+    GA_ROOT,
     GWL_STYLE, GW_CHILD, GW_HWNDNEXT, GW_OWNER, WS_CAPTION, WS_POPUP,
 };
 
@@ -1476,6 +1477,108 @@ pub fn verify_context_element(snap: &super::ContextElement) -> (Option<Rect>, St
     )
 }
 
+/// The label a small control really has, when its accessible name belongs to some other text.
+///
+/// OrcaSlicer's Create Filament dialog (a web page in a WebView) names each checkbox and radio
+/// after the text BEFORE it: the checkbox under "Vendor" is called "Vendor", the first radio
+/// "Filament Preset" (the row's caption), the second "Create Based on Current Filament" (the
+/// first radio's text). A search by name then lands on the wrong control, and the pointer sat on
+/// the checkbox for "type into Vendor" in the founder's own tests (2026-12-06/07).
+///
+/// What a person reads as a toggle's label is the text right beside it. So: for a control of
+/// toggle size, read the Text element just to its right on the same row; when that text is not
+/// the control's name, AND the control's name is itself the name of a Text element elsewhere in
+/// the window, the name is borrowed and the text beside it is the label. Both must hold: an icon
+/// button whose name differs from a neighbouring caption ("Bold" beside "Font size") has no Text
+/// named "Bold" anywhere, and keeps its name. No app identity (rule 16): two UIA reads, any app.
+///
+/// `Some(label)` when the name is borrowed; `None` when it is the control's own, or unknown.
+pub fn borrowed_toggle_label(control: Rect, name: &str) -> Option<String> {
+    if control.width == 0 || control.height == 0 || control.width > 32 || control.height > 32 {
+        return None;
+    }
+    let own = context_display_name(name).to_lowercase();
+    if own.is_empty() {
+        return None;
+    }
+    let automation = UIAutomation::new().ok()?;
+    let top = control.y;
+    let bottom = control.y + control.height as i32;
+    let cy = top + control.height as i32 / 2;
+    let right = control.x + control.width as i32;
+    let reach = (control.width as i32 * 3 / 2).max(24);
+    // The control must be what is on screen at its own centre: one scrolled out of a list keeps
+    // its rect, and the row read beside it is then some other text ("Select visible" beside a
+    // vendor checkbox scrolled under the toolbar, OrcaSlicer's filament picker, 2026-12-07).
+    let cx = control.x + control.width as i32 / 2;
+    let at_centre = automation.element_from_point(Point::new(cx, cy)).ok()?;
+    let r = at_centre.get_bounding_rectangle().ok()?;
+    if (r.get_left() - control.x).abs() > 2
+        || (r.get_top() - control.y).abs() > 2
+        || (r.get_width() - control.width as i32).abs() > 2
+        || (r.get_height() - control.height as i32).abs() > 2
+    {
+        return None;
+    }
+    let mut label: Option<String> = None;
+    for dx in [6, reach / 2, reach] {
+        let Ok(el) = automation.element_from_point(Point::new(right + dx, cy)) else {
+            continue;
+        };
+        if !matches!(el.get_control_type(), Ok(ControlType::Text)) {
+            continue;
+        }
+        let text = context_display_name(&el.get_name().unwrap_or_default());
+        if text.is_empty() {
+            continue;
+        }
+        let Ok(r) = el.get_bounding_rectangle() else {
+            continue;
+        };
+        let (l, t, b) = (r.get_left(), r.get_top(), r.get_top() + r.get_height());
+        // Starts beside the control (not a text the point merely falls inside of, running in
+        // from the left), and shares its row.
+        if l < right - 2 || l > right + reach || b <= top || t >= bottom {
+            continue;
+        }
+        label = Some(text);
+        break;
+    }
+    let label = label?;
+    let l = label.to_lowercase();
+    // The name is the control's own when its label is that name or starts with it ("Wrap" beside
+    // "Wrap text"). A word inside the label is not: "Vendor" sits in "Can't find vendor I want",
+    // and is the caption above.
+    if l.starts_with(&own) || own.starts_with(&l) {
+        return None;
+    }
+    // Is the control's name some other text's? Searched in the control's own top-level window.
+    let root_hwnd = unsafe {
+        let h = WindowFromPoint(windows::Win32::Foundation::POINT { x: control.x + 2, y: cy });
+        GetAncestor(h, GA_ROOT)
+    };
+    if root_hwnd.0.is_null() {
+        return None;
+    }
+    let root = automation.element_from_handle(root_hwnd.into()).ok()?;
+    let wanted = own.clone();
+    let elsewhere = automation
+        .create_matcher()
+        .from_ref(&root)
+        .depth(30)
+        .timeout(100)
+        .filter_fn(Box::new(move |el: &UIElement| {
+            let n = el.get_name().unwrap_or_default();
+            if n.is_empty() || context_display_name(&n).to_lowercase() != wanted {
+                return Ok(false);
+            }
+            Ok(matches!(el.get_control_type(), Ok(ControlType::Text)))
+        }))
+        .find_first()
+        .is_ok();
+    elsewhere.then_some(label)
+}
+
 /// Our own process ID (for "foreground is us" detection).
 fn own_pid() -> u32 {
     std::process::id()
@@ -1662,6 +1765,21 @@ fn element_to_result_cached(el: &UIElement) -> Option<LocateResult> {
     })
 }
 
+/// The end of `hwnd`'s owner chain, by `GW_OWNER`. `GetAncestor(GA_ROOTOWNER)` walks `GetParent`,
+/// which returns the owner of a POPUP window only: GIMP's dialogs are overlapped windows owned by
+/// the image window, so it answered with the dialog itself, and the dialog was taken for a window
+/// of its own -- never searched, never the window in front (live 2026-12-07, Export Image).
+unsafe fn root_owner_of(hwnd: HWND) -> HWND {
+    let mut h = hwnd;
+    for _ in 0..16 {
+        match GetWindow(h, GW_OWNER) {
+            Ok(o) if !o.0.is_null() => h = o,
+            _ => break,
+        }
+    }
+    h
+}
+
 /// Collect visible, non-minimised top-level windows that are OWNED by another
 /// window and belong to the same process as `target` — i.e. modal dialogs and
 /// popups (Excel's "PivotTable from table or range", Word's Find/Font/Save As,
@@ -1717,7 +1835,7 @@ fn collect_owned_popups(target: HWND) -> Vec<HWND> {
         let owned = GetWindow(hwnd, GW_OWNER)
             .map(|o| !o.0.is_null())
             .unwrap_or(false);
-        let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
+        let root_owner = root_owner_of(hwnd);
         let owned_by_target = root_owner.0 as isize == state.target;
         let owner_visible = owned && IsWindowVisible(root_owner).as_bool();
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
@@ -1738,6 +1856,90 @@ fn collect_owned_popups(target: HWND) -> Vec<HWND> {
         let _ = EnumWindows(Some(callback), LPARAM(&mut state as *mut State as isize));
     }
     state.hwnds
+}
+
+/// The target and its own windows (`is_targets_popup`, the set `find_element` searches), top of
+/// the z-order first, with where each is and whether it is a dialog -- for `front::AppWindows`.
+/// `None` when the target is gone or hidden.
+pub(crate) fn app_windows(target_raw: usize) -> Option<super::front::AppWindows> {
+    use super::front::{AppWindow, AppWindows};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    let target = HWND(target_raw as *mut _);
+    let mut target_pid: u32 = 0;
+    unsafe {
+        if target.0.is_null() || !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
+            return None;
+        }
+        GetWindowThreadProcessId(target, Some(&mut target_pid));
+    }
+    if target_pid == 0 {
+        return None;
+    }
+    struct State {
+        pid: u32,
+        target: isize,
+        stack: Vec<AppWindow>,
+    }
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let state = &mut *(lparam.0 as *mut State);
+        let is_target = hwnd.0 as isize == state.target;
+        if !is_target {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return TRUE;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != state.pid || is_shell_window(hwnd) || crate::capture::is_cloaked(hwnd) {
+                return TRUE;
+            }
+        }
+        let owner = GetWindow(hwnd, GW_OWNER).ok().filter(|o| !o.0.is_null());
+        let owned = owner.is_some();
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
+        if !is_target {
+            let root_owner = root_owner_of(hwnd);
+            let owned_by_target = root_owner.0 as isize == state.target;
+            let owner_visible = owned && IsWindowVisible(root_owner).as_bool();
+            let is_popup = style & WS_POPUP.0 != 0;
+            if !is_targets_popup(owned, owned_by_target, owner_visible, is_popup, has_caption) {
+                return TRUE;
+            }
+        }
+        let Some(rect) = crate::capture::frame_rect_of(hwnd) else {
+            return TRUE;
+        };
+        // A shadow or a border strip: nothing to work in, nothing that covers.
+        if !is_target && (rect.width < 24 || rect.height < 24) {
+            return TRUE;
+        }
+        state.stack.push(AppWindow {
+            hwnd: hwnd.0 as usize,
+            rect,
+            caption: has_caption,
+            owned,
+            enabled: IsWindowEnabled(hwnd).as_bool(),
+        });
+        TRUE
+    }
+    let mut state = State {
+        pid: target_pid,
+        target: target.0 as isize,
+        stack: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(callback), LPARAM(&mut state as *mut State as isize));
+    }
+    let main_disabled = state
+        .stack
+        .iter()
+        .find(|w| w.hwnd == target_raw)
+        .map(|w| !w.enabled)?;
+    Some(AppWindows {
+        stack: state.stack,
+        main: target_raw,
+        main_disabled,
+    })
 }
 
 /// Whether a visible top-level window of the target's process is one of the target's own popups.
@@ -1812,6 +2014,26 @@ unsafe fn popup_root_elements(automation: &UIAutomation, popup: HWND) -> Vec<UIE
     roots
 }
 
+/// The bbox probe's element under `front`'s rules. It is read at a point, so it is whatever is on
+/// top there; a dialog in front can still rule it out (the model's box beside a modal dialog).
+fn probe_in_front(opts: &super::orchestrator::LocateOptions, hit: &LocateResult, target_text: &str) -> bool {
+    let Some(aw) = opts.app_windows.as_ref() else {
+        return true;
+    };
+    let ai = if opts.bbox_decisive { opts.ai_bbox } else { None };
+    let verdict = aw.judge(super::front::centre(&hit.bbox), super::front::Own::Unknown, ai);
+    if verdict != super::front::Verdict::Keep {
+        log::info!(
+            "[front] a11y {target_text:?}: bbox probe {:?} at {:?} dropped, {}; {}",
+            hit.name,
+            hit.bbox,
+            verdict.reason(),
+            aw.describe(ai)
+        );
+    }
+    verdict == super::front::Verdict::Keep
+}
+
 /// Public entry point. Returns the first element whose accessible name
 /// satisfies the anchored regex and whose role matches (when specified),
 /// plus a trace recording every candidate considered.
@@ -1879,6 +2101,8 @@ pub fn find_element(
     // searched — for Excel that trailing walk is a 22-26s pathological scan for a name ("OK")
     // that isn't in its tree at all (live 2026-07-23), while the dialog find itself is ~1s.
     let mut popup_root_count = 0usize;
+    // The top-level window each root belongs to (0 = not known), for `front::AppWindows::judge`.
+    let mut root_hwnds: Vec<usize> = Vec::new();
     let search_roots: Vec<UIElement> = if let Some(hwnd_raw) = opts.target_hwnd {
         let hwnd = HWND(hwnd_raw as *mut _);
         let mut roots = Vec::new();
@@ -1891,11 +2115,13 @@ pub fn find_element(
             for popup in collect_owned_popups(hwnd) {
                 let els = popup_root_elements(&automation, popup);
                 popup_root_count += els.len();
+                root_hwnds.extend(std::iter::repeat_n(popup.0 as usize, els.len()));
                 roots.extend(els);
             }
             if !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
                 if let Ok(el) = automation.element_from_handle(hwnd.into()) {
                     roots.push(el);
+                    root_hwnds.push(hwnd_raw);
                 }
             }
         }
@@ -1924,6 +2150,7 @@ pub fn find_element(
         }
     };
     trace.search_roots_count = search_roots.len();
+    root_hwnds.resize(search_roots.len(), 0);
 
     if search_roots.is_empty() {
         trace.elapsed_ms = started.elapsed().as_millis() as u32;
@@ -1938,6 +2165,9 @@ pub fn find_element(
     let per_root_ms = ((timeout_ms / search_roots.len() as u64).max(250)).min(timeout_ms);
 
     let mut candidates: Vec<LocateResult> = Vec::new();
+    // The window each candidate came from (its root's), kept beside `candidates` until ranking.
+    let mut cand_own: Vec<usize> = Vec::new();
+    let mut cur_root_hwnd = 0usize;
     // Up to two attempts: Chromium/Electron apps build their UIA tree lazily, so the
     // first find can return 0 while the tree is still materialising — the query itself
     // wakes it. On a Chrome miss, wait briefly and find once more.
@@ -1950,12 +2180,14 @@ pub fn find_element(
             trace.retried = true;
         }
         candidates.clear();
+        cand_own.clear();
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         for (root_idx, root) in search_roots.iter().enumerate() {
             if Instant::now() > deadline {
                 trace.timed_out = true;
                 break;
             }
+            cur_root_hwnd = root_hwnds[root_idx];
             // For the off-window filter below: everything this root's passes add is
             // checked against the root's own on-screen rect.
             let candidates_before_root = candidates.len();
@@ -2104,6 +2336,7 @@ pub fn find_element(
                     }
                 }
             }
+            cand_own.resize(candidates.len(), cur_root_hwnd);
             // Short-circuit: this root is an owned popup/dialog and it produced a surviving
             // candidate — that IS the target (the user is being guided within the dialog). Stop
             // before searching the main window behind it, whose tree is irrelevant here and, for
@@ -2113,6 +2346,8 @@ pub fn find_element(
                 break;
             }
         }
+        // A deadline break mid-root leaves that root's candidates unrecorded.
+        cand_own.resize(candidates.len(), cur_root_hwnd);
         if !candidates.is_empty() {
             break;
         }
@@ -2126,9 +2361,10 @@ pub fn find_element(
     // Skipped for known icon-only targets: a 2.5 s raw-view walk can't find a nameless glyph,
     // and template matching covers it — this is the bulk of the A11y-shorten win on sparse apps.
     if candidates.is_empty() && !is_chrome && !opts.icon_target {
-        for root in &search_roots {
+        for (root, &root_hwnd) in search_roots.iter().zip(&root_hwnds) {
             let mut n = 0;
             candidates.extend(pane_fallback_match(&automation, root, &name_re, &mut n));
+            cand_own.resize(candidates.len(), root_hwnd);
             trace.element_count = Some(trace.element_count.unwrap_or(0).max(n));
             if !candidates.is_empty() {
                 break; // first root with a hit wins — don't pay for the rest
@@ -2137,6 +2373,40 @@ pub fn find_element(
         if !candidates.is_empty() {
             trace.pane_fallback = true;
         }
+    }
+
+    // A dialog of the target app in front (`front`): drop what lies outside it while it is the
+    // window being worked in, and what it covers.
+    if let Some(aw) = opts.app_windows.as_ref().filter(|aw| aw.front().is_some()) {
+        let ai = if opts.bbox_decisive { opts.ai_bbox } else { None };
+        let known = cand_own.len() == candidates.len();
+        let before = candidates.len();
+        let mut kept = Vec::with_capacity(before);
+        for (i, c) in candidates.into_iter().enumerate() {
+            let own = match if known { cand_own[i] } else { 0 } {
+                0 => super::front::Own::Unknown,
+                h if h == aw.main => super::front::Own::Main,
+                h => super::front::Own::Window(h),
+            };
+            let verdict = aw.judge(super::front::centre(&c.bbox), own, ai);
+            if verdict == super::front::Verdict::Keep {
+                kept.push(c);
+            } else {
+                trace.candidates.push(A11yCandidate {
+                    name: c.name,
+                    role: c.role,
+                    bbox: (c.bbox.x, c.bbox.y, c.bbox.width, c.bbox.height),
+                    selected: false,
+                    reject_reason: Some(verdict.reason().to_string()),
+                });
+            }
+        }
+        candidates = kept;
+        log::info!(
+            "[front] a11y {target_text:?}: {}; kept {} of {before} candidates",
+            aw.describe(ai),
+            candidates.len()
+        );
     }
 
     // "Wrong spot" memory: drop candidates centred inside any bbox the user has
@@ -2205,6 +2475,7 @@ pub fn find_element(
                             && cy < av.y + av.height as i32
                     })
                 });
+                let probe_hit = probe_hit.filter(|hit| probe_in_front(opts, hit, target_text));
                 if let Some(hit) = probe_hit {
                     trace.candidates.push(A11yCandidate {
                         name: hit.name.clone(),
@@ -2299,6 +2570,7 @@ pub fn find_element(
                 // with the target at all (rule 14).
                 let probe_hit = probe_by_name(probe_hit, &mut probe, target_text);
                 trace.bbox_probe = Some(probe);
+                let probe_hit = probe_hit.filter(|hit| probe_in_front(opts, hit, target_text));
                 if let Some(hit) = probe_hit {
                     for c in &candidates {
                         trace.candidates.push(A11yCandidate {
@@ -3630,6 +3902,85 @@ mod tests {
             super::window_class_is_chromium(hwnd),
             "expected a Chromium (child) window to be detected"
         );
+    }
+
+    // Live diagnostic: every toggle-sized control in a window, and what `borrowed_toggle_label`
+    // makes of its name. Made for OrcaSlicer's Create Filament dialog (2026-12-07). The window
+    // must be on top: the label is read by point. Pass its handle (decimal) in NAVISUAL_TEST_HWND.
+    // Run: $env:NAVISUAL_TEST_HWND=<hwnd>; cargo test --lib borrowed_label_live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn borrowed_label_live() {
+        use super::{ControlType, Rect, UIElement};
+        use uiautomation::UIAutomation;
+        use windows::Win32::Foundation::HWND;
+        let hwnd_raw: usize = std::env::var("NAVISUAL_TEST_HWND")
+            .expect("set NAVISUAL_TEST_HWND")
+            .parse()
+            .expect("decimal hwnd");
+        let automation = UIAutomation::new().unwrap();
+        let root = automation
+            .element_from_handle(HWND(hwnd_raw as *mut core::ffi::c_void).into())
+            .unwrap();
+        let els = automation
+            .create_matcher()
+            .from_ref(&root)
+            .depth(40)
+            .timeout(3000)
+            .filter_fn(Box::new(|el: &UIElement| {
+                let Ok(r) = el.get_bounding_rectangle() else {
+                    return Ok(false);
+                };
+                let small = r.get_width() > 0 && r.get_width() <= 32 && r.get_height() > 0 && r.get_height() <= 32;
+                Ok(small && !matches!(el.get_control_type(), Ok(ControlType::Text)))
+            }))
+            .find_all()
+            .unwrap_or_default();
+        eprintln!("{} toggle-sized controls", els.len());
+        if let Ok(names) = std::env::var("NAVISUAL_TEST_NAMES") {
+            for want in names.split('|') {
+                let w = want.to_string();
+                let found = automation
+                    .create_matcher()
+                    .from_ref(&root)
+                    .depth(40)
+                    .timeout(2000)
+                    .filter_fn(Box::new(move |el: &UIElement| Ok(el.get_name().unwrap_or_default() == w)))
+                    .find_all()
+                    .unwrap_or_default();
+                for el in &found {
+                    eprintln!("  named {want:?}: {:?} {:?}", el.get_control_type(), el.get_bounding_rectangle());
+                }
+            }
+        }
+        if let Ok(pts) = std::env::var("NAVISUAL_TEST_POINTS") {
+            for pt in pts.split(';') {
+                let v: Vec<i32> = pt.split(',').filter_map(|x| x.parse().ok()).collect();
+                if let Ok(el) = automation.element_from_point(uiautomation::types::Point::new(v[0], v[1])) {
+                    eprintln!("  at {pt}: {:?} {:?} {:?}", el.get_control_type(), el.get_name(), el.get_bounding_rectangle());
+                }
+            }
+        }
+        for el in &els {
+            let name = el.get_name().unwrap_or_default();
+            let r = el.get_bounding_rectangle().unwrap();
+            let rect = Rect {
+                x: r.get_left(),
+                y: r.get_top(),
+                width: r.get_width() as u32,
+                height: r.get_height() as u32,
+            };
+            let t = std::time::Instant::now();
+            let got = super::borrowed_toggle_label(rect, &name);
+            eprintln!(
+                "  {:?} name={:?} at {:?} -> {:?} ({} ms)",
+                el.get_control_type(),
+                name,
+                rect,
+                got,
+                t.elapsed().as_millis()
+            );
+        }
     }
 
     // Live diagnostic against a running Lightroom — not part of CI.

@@ -22,6 +22,8 @@ public static class L1W {
     [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out L1Rect r);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(L1Point p);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);
@@ -114,12 +116,89 @@ function Get-PanelWindow([int]$NavPid) {
     Get-TopWindows { param($w) $w.Pid -eq $NavPid -and (($w.ExStyle -band 0x20) -eq 0) -and $w.Title -eq 'Navisual' } | Select-Object -First 1
 }
 
+# Input goes to the task app and to nothing else. On 2026-12-06 a Weixin window came up over both
+# screens in the middle of an overnight pass; the follower's focusing click on the task app's title
+# bar landed on Weixin instead, and two steps' text ("File Explorer", "Paint") was pasted there and
+# followed by Enter. Every click now checks which process owns the window under the point, and
+# every key checks which process owns the foreground window, before anything is sent.
+function Get-PidAt([int]$x, [int]$y) {
+    $p = New-Object L1Point
+    $p.X = $x; $p.Y = $y
+    $h = [L1W]::WindowFromPoint($p)
+    if ($h -eq [IntPtr]::Zero) { return [uint32]0 }
+    $root = [L1W]::GetAncestor($h, 2)   # GA_ROOT
+    $rp = [uint32]0
+    [L1W]::GetWindowThreadProcessId($root, [ref]$rp) | Out-Null
+    return $rp
+}
+# A person drags the Navisual panel aside when it covers what a step points at; the follower does
+# the same (founder, 2026-12-07). In the OrcaSlicer runs a dialog's Cancel sat under the panel, the
+# model said so and pointed there, and the follower, which never clicks another app's window, could
+# only stop. The panel goes to another monitor when there is one, else to the far side of this one,
+# and keeps its size. Returns whether the point is now clear of it.
+function Move-PanelAside([int]$NavPid, [int]$X, [int]$Y) {
+    $pw__l1 = Get-PanelWindow $NavPid
+    if (-not $pw__l1) { return $false }
+    $r__l1 = Get-WindowRect $pw__l1.Hwnd
+    $w__l1 = $r__l1.Right - $r__l1.Left; $h__l1 = $r__l1.Bottom - $r__l1.Top
+    Add-Type -AssemblyName System.Windows.Forms
+    $pt__l1 = New-Object System.Drawing.Point $X, $Y
+    $here__l1 = [System.Windows.Forms.Screen]::FromPoint($pt__l1).WorkingArea
+    $other__l1 = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.WorkingArea.Contains($pt__l1) } | Select-Object -First 1
+    if ($other__l1) {
+        $a__l1 = $other__l1.WorkingArea
+        $nx__l1 = $a__l1.Right - $w__l1; $ny__l1 = $a__l1.Top
+        $h__l1 = [math]::Min($h__l1, $a__l1.Height)
+    } else {
+        if ($X -gt ($here__l1.Left + $here__l1.Width / 2)) { $nx__l1 = $here__l1.Left } else { $nx__l1 = $here__l1.Right - $w__l1 }
+        $ny__l1 = $r__l1.Top
+    }
+    [L1W]::MoveWindow($pw__l1.Hwnd, [int]$nx__l1, [int]$ny__l1, $w__l1, $h__l1, $true) | Out-Null
+    Start-Sleep -Milliseconds 500
+    return ((Get-PidAt $X $Y) -ne $NavPid)
+}
+# A person drags the Navisual panel aside when it covers what a step points at; the follower does
+# the same (founder, 2026-12-07). In the OrcaSlicer runs a dialog's Cancel sat under the panel, the
+# model said so and pointed there, and the follower, which never clicks another app's window, could
+# only stop. The panel goes to another monitor when there is one, else to the far side of this one,
+# and keeps its size. Returns whether the point is now clear of it.
+function Move-PanelAside([int]$NavPid, [int]$X, [int]$Y) {
+    $pw__l1 = Get-PanelWindow $NavPid
+    if (-not $pw__l1) { return $false }
+    $r__l1 = Get-WindowRect $pw__l1.Hwnd
+    $w__l1 = $r__l1.Right - $r__l1.Left; $h__l1 = $r__l1.Bottom - $r__l1.Top
+    Add-Type -AssemblyName System.Windows.Forms
+    $pt__l1 = New-Object System.Drawing.Point $X, $Y
+    $here__l1 = [System.Windows.Forms.Screen]::FromPoint($pt__l1).WorkingArea
+    $other__l1 = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.WorkingArea.Contains($pt__l1) } | Select-Object -First 1
+    if ($other__l1) {
+        $a__l1 = $other__l1.WorkingArea
+        $nx__l1 = $a__l1.Right - $w__l1; $ny__l1 = $a__l1.Top
+        $h__l1 = [math]::Min($h__l1, $a__l1.Height)
+    } else {
+        if ($X -gt ($here__l1.Left + $here__l1.Width / 2)) { $nx__l1 = $here__l1.Left } else { $nx__l1 = $here__l1.Right - $w__l1 }
+        $ny__l1 = $r__l1.Top
+    }
+    [L1W]::MoveWindow($pw__l1.Hwnd, [int]$nx__l1, [int]$ny__l1, $w__l1, $h__l1, $true) | Out-Null
+    Start-Sleep -Milliseconds 500
+    return ((Get-PidAt $X $Y) -ne $NavPid)
+}
+function Get-ForegroundPid {
+    $fp = [uint32]0
+    [L1W]::GetWindowThreadProcessId([L1W]::GetForegroundWindow(), [ref]$fp) | Out-Null
+    return $fp
+}
+function Get-ForegroundTitle { return [L1W]::Title([L1W]::GetForegroundWindow()) }
+
 # Bring a window forward the way a person does: a real click on its title bar.
 function Focus-ByTitleBar([IntPtr]$h) {
     $r = Get-WindowRect $h
     $x = [int](($r.Left + $r.Right) / 2)
     $y = $r.Top + 12
-    Click-Point $x $y
+    $own = [uint32]0
+    [L1W]::GetWindowThreadProcessId($h, [ref]$own) | Out-Null
+    # Click the title bar only where it is this app's: something covering it would take the click.
+    if ((Get-PidAt $x $y) -eq $own) { Click-Point $x $y }
     Start-Sleep -Milliseconds 300
     if ([L1W]::GetForegroundWindow() -ne $h) {
         [L1W]::SetForegroundWindow($h) | Out-Null
@@ -222,8 +301,27 @@ function Get-VkCode([string]$k) {
     return $null
 }
 
-# "Ctrl+Shift+N", "Alt+F4", "Enter".
+# Keys that act on Windows rather than on the app in front: the Windows key with anything, window
+# switching (Alt+Tab, Alt+Esc), the Start menu (Ctrl+Esc) and Task Manager (Ctrl+Shift+Esc). The
+# foreground check cannot stop them, since they are sent while the task app is in front: on
+# 2026-12-06 a step's Alt+Tab then Win+D minimised every window on the founder's desktop.
+function Test-SystemCombo([string]$combo) {
+    $p = @($combo.ToLower() -split '\+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (@($p | Where-Object { $_ -in 'win', 'lwin', 'rwin', 'windows', 'meta', 'super', 'cmd', 'start' }).Count) { return $true }
+    if ($p -contains 'tab' -and $p -contains 'alt') { return $true }
+    if ($p -contains 'esc' -or $p -contains 'escape') { if ($p -contains 'alt' -or $p -contains 'ctrl' -or $p -contains 'control') { return $true } }
+    return $false
+}
+
+# Why a combo was not sent, for the run log.
+function Get-ComboFailText([string]$combo) {
+    if (Test-SystemCombo $combo) { return "keys $combo not sent: they act on Windows, not on the task app" }
+    return "keys not understood: $combo"
+}
+
+# "Ctrl+Shift+N", "Alt+F4", "Enter". System combos (Test-SystemCombo) are never sent.
 function Send-Combo([string]$combo) {
+    if (Test-SystemCombo $combo) { return $false }
     $parts = $combo -split '\+' | Where-Object { $_.Trim() -ne '' }
     if ($combo.Trim().EndsWith('++')) { $parts += '+' }
     $codes = @()
@@ -457,8 +555,69 @@ function Wait-FeedLine([string]$path, [int]$afterCount, [int]$timeoutSec) {
 # ---------------------------------------------------------------------------------------------
 # What a step asks the follower to do, read from the step alone.
 
+# A Chinese step, put into the words the parser below reads. The parser was written for English, and
+# on the tutorial pass of 2026-12-07 it misread Chinese in three ways: shuang-ji (double-click) was no
+# click, so "double-click Sheet1, paste 2026-11, press Enter" pasted into A1 (both tiers); a bare
+# "an Esc / an Enter / an Delete" (press) was no key, so the follower answered "I can't find that" to a
+# key-only step; and "an Enter" after a Name Box range was never pressed, so lo-valid's list went to
+# the wrong cells. Only verbs are rewritten -- the rest stays as the model wrote it -- and a verb
+# describing a state (yi xuan-zhong, "already selected") is left alone, as "the last click" is.
+function ConvertFrom-ZhStep([string]$ins) {
+    if ($ins -notmatch '[\u4E00-\u9FFF]') { return $ins }
+    $s = $ins
+    # .NET counts a Chinese character as a word character, so "Alt+Down" followed by Chinese has no
+    # word boundary and no rule below would see the key. A space between the scripts restores it.
+    $s = $s -replace '(?<=[A-Za-z0-9])(?=[\u4E00-\u9FFF])', ' ' -replace '(?<=[\u4E00-\u9FFF])(?=[A-Za-z0-9])', ' '
+    # Punctuation the English rules split on.
+    $s = $s -replace '\uFF0C', ', ' -replace '\u3002', '. ' -replace '\uFF1B', '; ' -replace '\u3001', ', ' -replace '\uFF1A', ': '
+    # Arrow keys by name: "Alt+xiang-xia-jian" (Alt+Down), "an xiang-xia-jian".
+    $s = $s -replace '(?:\u5411\u4E0B|\u4E0B\u65B9\u5411|\u4E0B)(?:\u7BAD\u5934)?\u952E(?!\u76D8)', 'Down' -replace '(?:\u5411\u4E0A|\u4E0A\u65B9\u5411|\u4E0A)(?:\u7BAD\u5934)?\u952E(?!\u76D8)', 'Up'
+    # Left and right only with xiang or fang-xiang: bare zuo-jian / you-jian are the mouse buttons.
+    $s = $s -replace '(?:\u5411\u5DE6|\u5DE6\u65B9\u5411)(?:\u7BAD\u5934)?\u952E', 'Left ' -replace '(?:\u5411\u53F3|\u53F3\u65B9\u5411)(?:\u7BAD\u5934)?\u952E', 'Right '
+    $s = $s -replace '(?<=\+\s*)\u7A7A\u683C\u952E?', 'Space '
+    $s = $s -replace '\u56DE\u8F66\u952E?', 'Enter' -replace '\u7A7A\u683C\u952E', 'Space' -replace '\u9000\u683C\u952E', 'Backspace' -replace '\u5220\u9664\u952E', 'Delete'
+    # Hold (an-zhu) before press, and never an-niu (button) or an-zhao (according to).
+    $s = $s -replace '\u6309\u4F4F', ' hold '
+    $s = $s -replace '(?<!\u6CA1\u6709|\u6CA1|\u672A)\u6309(?:\u4E0B|\u4E00\u4E0B|\u4E00\u6B21)?\s*(?:\u952E\u76D8(?:\u4E0A)?(?:\u7684)?|\u5FEB\u6377\u952E)?\s*(?=[A-Za-z0-9])', ' press '
+    # A key named after "press" is followed by jian (key): drop it so "press Esc" stands alone.
+    $s = $s -replace '(?<=\b(?:Esc|Enter|Delete|Tab|Backspace|Space|Home|End|Up|Down|F[0-9]{1,2}|[A-Z]))\s*\u952E', ' '
+    # Clicks. Double and right first, then the plain click verbs. Bare dian only as a verb: not yi-dian
+    # (a little), zhong-dian, di-dian, xiao-shu-dian, jiao-dian, and not dian-shu.
+    $s = $s -replace '\u53CC\u51FB', ' double-click ' -replace '\u53F3\u952E(?:\u5355\u51FB|\u70B9\u51FB)?|\u53F3\u51FB', ' right-click '
+    # "ni dian-zhong-le A1" (you clicked A1) and "gang-cai dian-dao-de" (what you clicked) describe a click.
+    $s = $s -replace '\u70B9\u51FB(?=\u4E86|\u5230\u7684|\u8FC7)', ' clicked '
+    # "gang-cai dian Filament mei qie guo-qu" (the click on Filament did not switch) and "qian ji-ci dian"
+    # (the last few clicks): told about, not ordered. The follower refused the Ctrl+Page Up that came
+    # after one as keys for a click it could not make (tut-orca-lumenfil re-run, 2026-12-07).
+    $s = $s -replace '(?<=[\u624D\u6B21]\s*)(?:\u70B9\u51FB|\u5355\u51FB|\u70B9)|(?:\u70B9\u51FB|\u5355\u51FB|\u70B9)(?=[^,.;\uFF0C\u3002\uFF1B]{0,24}?(?:\u6CA1|\u672A))', ' clicked '
+    $s = $s -replace '\u70B9\u51FB|\u5355\u51FB|\u70B9\u4E00\u4E0B|\u70B9\u9009|\u70B9\u5F00', ' click '
+    $s = $s -replace '(?<![\u4E00\u91CD\u5730\u6570\u7126\u8D77\u7EC8\u8282\u6807\u5706\u5C0F])\u70B9(?![\u6570\u513F]|\u4E2D\u4E86|\u4E86|\u5230\u7684|\u8FC7)', ' click '
+    $s = $s -replace '\u53D6\u6D88\u52FE\u9009', ' untick ' -replace '(?<![\u672A\u6CA1\u5DF2\u4E0D\u6709])\u52FE\u9009', ' tick '
+    # "bao-chi A1 xuan-zhong" (keep A1 selected) is a state, as in English.
+    $s = $s -replace '\u4FDD\u6301([^,.;]{0,20}?)\u9009\u4E2D', ' keep $1 selected '
+    # Select as an order, not as a state: not after yi/bao-chi/bei/dang-qian/reng/hai, not before de/zhuang-tai.
+    $s = $s -replace '(?<![\u5DF2\u4FDD\u6301\u88AB\u524D\u4ECD\u8FD8\u662F])\u9009(?:\u62E9|\u4E2D)(?![\u7684\u72B6])', ' select '
+    # "an Enter, xuan-zhong lei-bie" (press Enter, selecting the category cells): what the Enter does,
+    # as "press Enter to select". Read as an order it put the click after the keys, and the range
+    # went into A1 (tut-xl-expense-zh re-run, 2026-12-07). Also "que-ren xuan-zhong" (confirm it selects).
+    $s = $s -replace '(?i)(\bpress\s+Enter\b(?:\s*key)?)\s*,?\s*(?:\u6765|\u4EE5|\u5373\u53EF|\u786E\u8BA4)?\s*select\b', '$1 to select'
+    $s = $s -replace '\u786E\u8BA4\s*select\b', 'to select'
+    # Typing: paste and input as verbs, not the paste-options menu or an input box.
+    $s = $s -replace '\u7C98\u8D34(?![\u9009\u83DC\u677F])', ' paste ' -replace '\u8F93\u5165(?![\u6846\u9879\u680F\u6CD5])', ' type ' -replace '\u586B(?:\u5165|\u5199)?(?=\s*[\u201C"A-Za-z0-9])', ' type '
+    $s = $s -replace '\u62D6\u52A8|\u62D6\u62FD|\u62D6\u5230', ' drag '
+    $s = $s -replace '\u7136\u540E|\u518D', ' then '
+    $s = $s -replace '\u6216(?:\u8005|\u662F)?(?!\u8BB8)', ' or '
+    # A field named in Chinese before the text: "zai ... kuang-zhong paste" reads as "in the ... box".
+    # Only a field with a Latin name: the target is named in English, and a Chinese field name
+    # ("sou-suo kuang", the search box) could never match it, so its text would be skipped.
+    $s = $s -replace '\u5728([^,.;]{0,30}?[A-Za-z][^,.;]{0,30}?)(?:\u8F93\u5165)?(?:\u6846|\u680F)(?:\u4E2D|\u91CC|\u5185)', ' in the $1 box '
+    # Again at the end: a key the rules above named ("Alt+Down") can now touch Chinese.
+    $s = $s -replace '(?<=[A-Za-z0-9])(?=[\u4E00-\u9FFF])', ' '
+    return ($s -replace '\s{2,}', ' ').Trim()
+}
+
 function Get-StepActions($step) {
-    $ins = [string]$step.instruction
+    $ins = ConvertFrom-ZhStep ([string]$step.instruction)
     $a = [ordered]@{ click = $null; button = 'left'; double = $false; seq = @(); scroll = 0; scrollOnly = $false; unsupported = $null; clickPos = 0; named = $false }
     if ($step.located -and $step.located.bbox) {
         $b = $step.located.bbox
@@ -489,8 +648,12 @@ function Get-StepActions($step) {
     $dir = 0
     if ($ins -match '(?i)\bscroll\b(?:\s+[a-z]+){0,6}?\s+(down|up)\b') { if ($Matches[1] -ieq 'down') { $dir = -1 } else { $dir = 1 } }
     elseif ($ins -match '(?i)\bscroll\b(?:\s+[a-z]+){0,4}?\s+to\s+(?:the|its)\s+(bottom|end|top)\b') { if ($Matches[1] -ieq 'top') { $dir = 1 } else { $dir = -1 } }
+    # The same in Chinese: a Chinese "scroll down" went unread, so the follower clicked the open list
+    # instead and picked a wrong Type, five times in one run (tut-orca-lumenfil, 2026-12-06).
+    elseif ($ins -match '\u5411\u4E0B\u6EDA|\u5F80\u4E0B\u6EDA|\u5411\u4E0B\u7FFB|\u5F80\u4E0B\u7FFB|\u4E0B\u6ED1|\u6EDA\u5230\u5E95') { $dir = -1 }
+    elseif ($ins -match '\u5411\u4E0A\u6EDA|\u5F80\u4E0A\u6EDA|\u5411\u4E0A\u7FFB|\u5F80\u4E0A\u7FFB') { $dir = 1 }
     if ($dir -ne 0) {
-        $far = $ins -match '(?i)\b(all the way|to (the|its) (bottom|end|top)|until\b.{0,60}\b(bottom|end|footer|last))'
+        $far = $ins -match '(?i)\b(all the way|to (the|its) (bottom|end|top)|until\b.{0,60}\b(bottom|end|footer|last))|\u5230\u5E95|\u6700\u5E95'
         $a.scroll = $dir * $(if ($far) { 15 } else { 8 })
     }
     # "Scroll down over the report" with a pointer on the report: the act is the scroll, not a click.
@@ -502,7 +665,10 @@ function Get-StepActions($step) {
     $key = '(?:f[0-9]{1,2}|enter(?!\s*["\u201C\u2018''])|return|tab|esc|escape|delete|del|backspace|home|end|space|up|down|left|right|page ?up|page ?down|[a-z0-9`=\-])'
     $combo = '(?<combo>\b' + $mods + '(?:\s*\+\s*' + $mods + ')*\s*\+\s*' + $key + '\b)'
     # "press G, Z, 2, Enter": a run of keys after one verb, each pressed in turn.
-    $press = '(?<press>\b(?:press|presses|pressing|hit|tap)\s+(?:the\s+)?(?<pk>' + $key + '(?:\s*(?:,\s*(?:and\s+|then\s+)?|\s+then\s+|\s+and\s+)' + $key + ')*)(?:\s+key)?\b)'
+    # A chord can stand in the run: "press Ctrl+A, Backspace, then Enter" lost the Backspace when the
+    # run could not start at Ctrl (tutorial pass, 2026-12-07).
+    $kc = '(?:' + $mods + '\s*\+\s*)*' + $key
+    $press = '(?<press>\b(?:press|presses|pressing|hit|tap)\s+(?:the\s+)?(?<pk>' + $kc + '(?:\s*(?:,\s*(?:and\s+|then\s+)?|\s+then\s+|\s+and\s+)' + $kc + ')*)(?:\s+key)?\b)'
     # "press G, then Z": a lone capital after "then" is a key. Not "then press G" -- that belongs to
     # the press run, which would otherwise lose everything after G.
     # Only where the letter stands alone as a key ("then Z," / "then Z to"): "then I'll guide you"
@@ -548,7 +714,7 @@ function Get-StepActions($step) {
             $i = 0
             foreach ($k in ($m.Groups['pk'].Value -split '\s*,\s*(?:and\s+|then\s+)?|\s+then\s+|\s+and\s+')) {
                 # Sort-Object is not stable: keys of one run keep their order by a small step each.
-                if ($k.Trim()) { [void]$seq.Add(@{ kind = 'keys'; value = $k.Trim(); pos = $pos + 0.01 * $i }); $i++ }
+                if ($k.Trim()) { [void]$seq.Add(@{ kind = 'keys'; value = ($k.Trim() -replace '\s', ''); pos = $pos + 0.01 * $i }); $i++ }
             }
         }
         elseif ($m.Groups['then'].Success) { [void]$seq.Add(@{ kind = 'keys'; value = $m.Groups['tk'].Value; pos = $pos }) }
@@ -596,7 +762,10 @@ function Get-StepActions($step) {
         if ($first) { $first.kind = 'paste'; $first.value = [string]$step.clipboard }
         else {
             $pp = $clickPos + 1
-            if ($ins -match '(?i)\b(paste|type)\b') { $pp = $ins.IndexOf($Matches[1], [System.StringComparison]::OrdinalIgnoreCase) }
+            # "paste" before "type": in "press Alt+T to focus the Type box, then Ctrl+A and paste" the
+            # box's name came first, and the paste went before the select-all (re-run, 2026-12-07).
+            if ($ins -match '(?i)\bpaste\b') { $pp = $ins.IndexOf($Matches[0], [System.StringComparison]::OrdinalIgnoreCase) }
+            elseif ($ins -match '(?i)\btype\b') { $pp = $ins.IndexOf($Matches[0], [System.StringComparison]::OrdinalIgnoreCase) }
             # "press Ctrl+A, and replace it with colour": the text goes where "with" stands, after the
             # keys before it (pasting first, then selecting, was the trial's order).
             # Across a period that does not end a sentence: "replace only the name before ".zip" with
@@ -787,6 +956,59 @@ function Get-StepActions($step) {
         if ($a.click -and [double]$t.before.pos -ge $clickPos -and [double]$t.before.pos -lt $clickPos + 0.002) { $t.before.pos = $clickPos + 0.002 }
         $t.pos = [double]$t.before.pos - 0.001
     }
+    # Two ways offered, "press Ctrl+Shift+T, or click Total Row": a person takes one. Doing both
+    # toggles twice -- the shortcut ticks the box and the click unticks it (replay of the tutorial
+    # pass, 2026-12-07). With a pointer the follower takes the click and drops the keys on the other
+    # side of the "or", within that sentence; keys elsewhere in the step stay.
+    $om = [regex]::Match($ins, '(?i)\bor\s+(?:\S+\s+){0,3}?(?:click|press|use|hit|tick)\b')
+    if ($a.click -and $om.Success) {
+        $o = $om.Index
+        $sStart = 0; if ($o -gt 0) { $sStart = $ins.LastIndexOfAny([char[]]'.;', $o - 1) + 1 }
+        $sEnd = $ins.IndexOfAny([char[]]'.;', $o); if ($sEnd -lt 0) { $sEnd = $ins.Length }
+        foreach ($t in @($seq | Where-Object { $_.kind -eq 'keys' -and -not $_.before })) {
+            $p = [double]$t.pos
+            if ($p -lt $sStart -or $p -ge $sEnd) { continue }
+            if (($clickPos -lt $o -and $p -gt $o) -or ($clickPos -gt $o -and $p -lt $o)) {
+                $a.skipped += "key $($t.value) (the other way offered)"
+                [void]$seq.Remove($t)
+            }
+        }
+    }
     $a.seq = @($seq | Sort-Object { $_.pos })
+    # "Click the small box to the left of the text", in English or Chinese: a person clicks the box, not
+    # the label the pointer sits on. OrcaSlicer's checkboxes do not toggle from their label, and the
+    # follower clicked "Can't find vendor I want" ten times running while the model asked for the box
+    # (2026-12-06). The box sits just left of the label's first letter; a radio button's circle too.
+    # Since 2026-12-07 the app frames a toggle's text TOGETHER with its box (the box at the frame's
+    # left end), so a checkbox or radio step is clicked in the frame's leftmost square, where a
+    # person sees the box. The rule below it was for a frame on the text alone, and clicked 11 px
+    # left of the frame: on the widened frame that is empty space (seen live, founder, 2026-12-07).
+    $toggleRole = [string]$step.target_role -in 'Checkbox', 'Radio'
+    if ($a.click -and $toggleRole -and $step.located -and $step.located.bbox -and
+        [double]$step.located.bbox.height -lt 40 -and [double]$step.located.bbox.width -gt [double]$step.located.bbox.height * 1.5) {
+        $b = $step.located.bbox
+        $a.click = @([int]([double]$b.x + [double]$b.height / 2), [int]([double]$b.y + [double]$b.height / 2))
+        $a.boxLeft = $true
+    }
+    elseif ($a.click -and -not $toggleRole -and $step.located -and $step.located.bbox -and [double]$step.located.bbox.height -lt 40 -and
+        $ins -match '(?i)\b(?:check ?box|box|circle|radio(?: button)?)\b[^.]{0,30}?\bleft of\b|\bleft of\b[^.]{0,30}?\b(?:check ?box|box|circle|radio(?: button)?)\b|\u5DE6(?:\u4FA7|\u8FB9)[^\u3002]{0,8}?(?:\u65B9\u6846|\u590D\u9009\u6846|\u52FE\u9009\u6846|\u5C0F\u6846|\u5706\u5708|\u5706\u5F62|\u5355\u9009)') {
+        $a.click = @([int]([double]$step.located.bbox.x - 11), $a.click[1])
+        $a.boxLeft = $true
+    }
+    # A step that says to wait ("Wait a few seconds for it to finish loading"): a person waits, then
+    # goes on. Without this the follower clicked the pointer on OrcaSlicer's "Loading......" text and
+    # pressed Next at once, turn after turn, and the model had the window closed as stuck
+    # (2026-12-06; its filament list takes ~35 s to load). 15 s, or the step's own number up to 30;
+    # a step with nothing else to do then clicks nothing. Also the formal shao-hou ('please wait a
+    # moment'), which gemini used four times while the same list loaded and the follower read as
+    # a step it could not find (2026-12-06).
+    $a.wait = 0
+    if ($ins -match '(?i)\bwait\b|\bgive it\b[^.]{0,30}\bseconds?\b|\u7A0D\u7B49|\u7A0D\u5019|\u7B49\u5F85|\u7B49\u4E00\u4E0B|\u7B49\u51E0\u79D2|\u7B49\u5B83') {
+        $a.wait = 15
+        $mw = [regex]::Match($ins, '(?i)\b([0-9]{1,2})\s*(?:s|secs?|seconds?)\b|([0-9]{1,2})\s*\u79D2')
+        if ($mw.Success) { $n = [int]("$($mw.Groups[1].Value)$($mw.Groups[2].Value)"); $a.wait = [math]::Min(30, [math]::Max(5, $n)) }
+        $zhVerb = $ins -match '\u70B9|\u5355\u51FB|\u53CC\u51FB|\u9009|\u52FE|\u6309|\u8F93\u5165|\u586B'
+        if ($a.click -and -not $verb -and -not $zhVerb -and @($a.seq).Count -eq 0) { $a.click = $null; $a.pointerOnly = $true }
+    }
     return [pscustomobject]$a
 }

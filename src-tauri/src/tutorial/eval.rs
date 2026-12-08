@@ -1,0 +1,165 @@
+//! The digest over the tutorial test set (navisual-internal docs/tutorial-input-plan.md 9).
+//!
+//! Each page is read once, the app's own way (`read_page`: the page, its pictures, their OCR),
+//! then digested by every model named, through the managed client's own request
+//! (`send_tool_request`) -- pointed at the relay stand-in on this machine
+//! (`navisual-internal/eval/relay_standin.py`), which shapes the request as the relay does and
+//! forwards it on the BYOK key. Never the production relay: that would spend coins and write
+//! feedback rows. Every answer is kept whole in the results file, so scoring can change later
+//! without paying again.
+//!
+//! A `provider:model` entry (`gemini:gemini-3.8-flash`) goes instead through that BYOK client's
+//! own request (`ai::one_call`), on the installed app's key, with no stand-in.
+//!
+//! Test-only and `#[ignore]`d. Env:
+//!   NAVISUAL_EVAL_RELAY_URL  the stand-in, http://127.0.0.1:<port> (managed entries only)
+//!   NAVISUAL_DIGEST_SET      a JSON file: [{"id": "...", "url": "..."}]
+//!   NAVISUAL_DIGEST_MODELS   comma-separated, e.g. gemini-3.8-flash,gpt-6-luna,deepseek:deepseek-flash
+//!   NAVISUAL_DIGEST_ROUNDS   default 1
+//!   NAVISUAL_DIGEST_OUT      the results file (JSON lines, appended)
+//!   NAVISUAL_DIGEST_TEXT_ONLY=1  attach no pictures (their machine-read text still goes)
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use serde_json::json;
+
+use super::{digest, read_page, ReadPage};
+use crate::ai::config::Config;
+use crate::ai::cost_tracker::CostTracker;
+use crate::ai::router::AiRouter;
+use crate::ai::session::SessionManager;
+
+#[derive(serde::Deserialize)]
+struct Item {
+    id: String,
+    url: String,
+}
+
+fn env(key: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| panic!("{key} is not set"))
+}
+
+#[tokio::test]
+#[ignore]
+async fn digest_the_test_set() {
+    let relay = std::env::var("NAVISUAL_EVAL_RELAY_URL").ok();
+    if let Some(relay) = &relay {
+        assert!(
+            relay.starts_with("http://127.0.0.1:") || relay.starts_with("http://localhost:"),
+            "the digest check runs against the stand-in on this machine only, got {relay:?}"
+        );
+    }
+    let set: Vec<Item> = serde_json::from_str(&std::fs::read_to_string(env("NAVISUAL_DIGEST_SET")).expect("set file"))
+        .expect("set json");
+    let models: Vec<String> = env("NAVISUAL_DIGEST_MODELS").split(',').map(|s| s.trim().to_string()).collect();
+    let rounds: usize = std::env::var("NAVISUAL_DIGEST_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let text_only = std::env::var("NAVISUAL_DIGEST_TEXT_ONLY").is_ok_and(|v| v == "1");
+    let out_path = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
+    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&out_path).expect("results file");
+
+    // Read every page once; a page that cannot be read is a result too. What was read is kept
+    // beside the results, to score each digest against the text the model actually had.
+    let pages_dir = out_path.with_extension("pages");
+    std::fs::create_dir_all(&pages_dir).expect("pages dir");
+    let mut pages: Vec<(&Item, ReadPage, u128)> = Vec::new();
+    for item in &set {
+        let started = Instant::now();
+        match read_page(&item.url, None).await {
+            Ok(page) => {
+                let ms = started.elapsed().as_millis();
+                let mut text = page.doc.to_text();
+                for p in &page.pictures.read {
+                    text.push_str(&format!("\n\n[Image {} machine-read]\n{}", p.n, p.text.join("\n")));
+                }
+                std::fs::write(pages_dir.join(format!("{}.txt", item.id)), text).expect("page text");
+                println!(
+                    "[digest] read {:<22} {} chars, {} of {} pictures, {ms} ms",
+                    item.id,
+                    page.doc.text_len(),
+                    page.pictures.read.len(),
+                    page.doc.images().count()
+                );
+                pages.push((item, page, ms));
+            }
+            Err(e) => {
+                println!("[digest] read {:<22} FAILED: {e} [{}]", item.id, e.code());
+                let row = json!({"id": item.id, "read_error": e.code()});
+                writeln!(out, "{row}").expect("write");
+            }
+        }
+    }
+
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let session_dir = std::env::temp_dir().join(format!("navisual-digest-{}", std::process::id()));
+    let run_id = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    for model in &models {
+        let mut config = Config::load(Some(&env_path));
+        match model.split_once(':') {
+            // `provider:model`: the BYOK client's own request, on the installed app's key.
+            Some((provider, name)) => {
+                config.api_provider = provider.to_string();
+                let field = match provider {
+                    "anthropic" => &mut config.anthropic_model,
+                    "gemini" => &mut config.gemini_model,
+                    "openai" => &mut config.openai_model,
+                    "deepseek" => &mut config.deepseek_model,
+                    "qwen" => &mut config.qwen_model,
+                    "ollama" => &mut config.ollama_model,
+                    "custom" => &mut config.custom_model,
+                    other => panic!("unknown provider {other:?} in {model:?}"),
+                };
+                *field = name.to_string();
+            }
+            None => {
+                let relay = relay.clone().expect("a managed model needs NAVISUAL_EVAL_RELAY_URL");
+                config.api_provider = "managed".into();
+                config.supabase_url = Some(relay);
+                config.managed_model = model.clone();
+            }
+        }
+        let mut router = AiRouter::new(config, CostTracker::new(None), SessionManager::new(session_dir.clone()), None);
+        for round in 1..=rounds {
+            for (item, page, read_ms) in &pages {
+                let mut pictures = page.picture_inputs();
+                if text_only {
+                    pictures.iter_mut().for_each(|p| p.jpeg = None);
+                }
+                let attached = pictures.iter().filter(|p| p.jpeg.is_some()).count();
+                let started = Instant::now();
+                let sent = router
+                    .send_tool_request(digest::messages(&page.doc, &pictures), digest::tool(), digest::MAX_TOKENS, None)
+                    .await;
+                let ms = started.elapsed().as_millis();
+                let row = match sent {
+                    Ok((args, input, output)) => {
+                        let d = digest::parse(&args);
+                        println!(
+                            "[digest] {model:<18} r{round} {:<22} {:?} {} steps, {} sections, {ms} ms, {input} in / {output} out",
+                            item.id,
+                            d.kind,
+                            d.steps.len(),
+                            d.sections.len()
+                        );
+                        json!({
+                            "run": run_id, "id": item.id, "model": model, "round": round,
+                            "text_only": text_only, "attached": attached, "pictures": pictures.len(),
+                            "read_ms": read_ms, "ms": ms, "in": input, "out": output,
+                            "digest": d, "args": args,
+                        })
+                    }
+                    Err(e) => {
+                        println!("[digest] {model:<18} r{round} {:<22} FAILED after {ms} ms: {e:#}", item.id);
+                        json!({
+                            "run": run_id, "id": item.id, "model": model, "round": round,
+                            "text_only": text_only, "ms": ms, "error": format!("{e:#}"),
+                        })
+                    }
+                };
+                writeln!(out, "{row}").expect("write");
+            }
+        }
+    }
+    println!("[digest] results appended to {}", out_path.display());
+}

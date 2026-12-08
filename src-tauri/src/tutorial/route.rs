@@ -1,0 +1,412 @@
+//! The tutorial a session is following, kept after the first turn (plan 3.3).
+//!
+//! The digested list goes in front of the first request; the session stores only what the user
+//! typed, so from turn 2 on the model would never see the list again. The session keeps it here,
+//! and with `TUTORIAL_LIST_EACH_TURN` on (the default) every later turn carries the whole list
+//! again. Which step the user is on is the model's to judge, from the screen and the conversation.
+//!
+//! What was tried first and taken out (2026-12-05/06): every later turn carried only a stretch of
+//! the list around the step local code guessed the user was on, by matching the answer's target
+//! names against the steps. On a tutorial with alternative parts the guess went wrong in two live
+//! runs of two (wikiHow's "5 ways to check if your computer is 64-bit": the model chose the
+//! Windows 11 part, the guess sat in Windows 7's, because "System" is in both) and it needed a
+//! new rule after each. The whole list is ~700 tokens for 17 steps, about a tenth of a turn, and
+//! the model has the screen to judge by; the founder agreed to drop the guess (2026-12-06).
+//! The switch exists to measure whether later turns need the list at all.
+
+use serde::{Deserialize, Serialize};
+
+use super::digest::{Digest, Kind, Risk};
+
+/// What the panel's tutorial card shows (plan 3.6): the tutorial's own words, never a guess at
+/// which step the user is on -- that is the model's to judge. Risky steps carry their marks so the
+/// card can show them whatever the model remembers to say (plan 3.3: risk is local code's job).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Card {
+    /// `tutorial`, `sections` or `reference`.
+    pub kind: &'static str,
+    pub title: String,
+    pub url: String,
+    pub host: String,
+    pub platform: String,
+    pub steps: Vec<CardStep>,
+    pub sections: Vec<CardSection>,
+    /// The part the user chose to follow on the card; None while the model picks.
+    pub chosen: Option<u32>,
+    /// How many facts a help page gave (a reference has no steps).
+    pub facts: usize,
+    /// `system` or `windows_version` when the tutorial may not match this computer
+    /// ([`platform_mismatch`]); the card says so with `platform` and `this_os`.
+    pub mismatch: Option<&'static str>,
+    /// This computer's Windows, as a person names it ("Windows 11").
+    pub this_os: String,
+}
+
+/// This computer's Windows as a person names it ("Windows 11"), read once; empty when unreadable.
+fn this_os() -> &'static str {
+    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS.get_or_init(|| {
+        crate::capture::os_version()
+            .map(|v| v.split(" (").next().unwrap_or_default().to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// Whether a tutorial written for `written_for` (the digest's words: "macOS", "Windows 10",
+/// "Windows, macOS") may not match this computer (`this_os`, "Windows 11"), judged by local code
+/// so the card says it every time (plan 3.6, "这篇是写给 Mac 的"):
+/// - `system`: it names another system and not Windows;
+/// - `windows_version`: it names exactly one Windows version, and this computer runs another.
+///
+/// Nothing when it names no system, the web, or Windows among others.
+pub fn platform_mismatch(written_for: &str, this_os: &str) -> Option<&'static str> {
+    let lower = written_for.to_lowercase();
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let has = |names: &[&str]| tokens.iter().any(|t| names.contains(t));
+    if !has(&["windows", "win", "win10", "win11"]) {
+        let other = has(&[
+            "mac", "macos", "osx", "macbook", "imac", "linux", "ubuntu", "debian", "fedora", "android", "ios", "ipados",
+            "iphone", "ipad", "chromeos", "chromebook",
+        ]) || lower.contains("os x")
+            || lower.contains("chrome os");
+        return other.then_some("system");
+    }
+    let version = |t: &str| match t {
+        "win10" => Some("10"),
+        "win11" => Some("11"),
+        "7" | "8" | "10" | "11" | "xp" | "vista" => Some(match t {
+            "7" => "7",
+            "8" => "8",
+            "10" => "10",
+            "11" => "11",
+            "xp" => "xp",
+            _ => "vista",
+        }),
+        _ => None,
+    };
+    let mut named: Vec<&str> = tokens.iter().filter_map(|t| version(t)).collect();
+    named.sort_unstable();
+    named.dedup();
+    let ours = this_os.to_lowercase();
+    let ours = ours.split_whitespace().nth(1).and_then(version);
+    match (named.as_slice(), ours) {
+        ([theirs], Some(ours)) if *theirs != ours => Some("windows_version"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardSection {
+    pub n: u32,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardStep {
+    pub n: u32,
+    pub section: Option<u32>,
+    pub action: String,
+    pub risk: Vec<Risk>,
+    /// The tutorial's own picture of this step, when it was kept with the session
+    /// (`tutorial_picture` reads it), and where in it the control is.
+    pub image: Option<u32>,
+    pub where_in_image: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Followed {
+    /// Scheme, host and path (`for_log`): the query can hold a one-time token.
+    pub url: String,
+    pub digest: Digest,
+    /// Whether later turns carry the list (`Config::tutorial_list_each_turn`, read when the
+    /// tutorial was digested, so a session keeps the setting it started with).
+    #[serde(default = "yes")]
+    pub each_turn: bool,
+    /// The alternative part the user chose on the card (plan 3.6); None while the model picks
+    /// from the screen. Later turns carry only that part.
+    #[serde(default)]
+    pub chosen: Option<u32>,
+    /// The tutorial's pictures kept with the session (`tutorial-<n>.jpg` beside its frames), by
+    /// their number in the page: the ones a step shows (plan 3.3).
+    #[serde(default)]
+    pub pictures: Vec<u32>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Followed {
+    pub fn new(url: &str, digest: Digest, each_turn: bool) -> Self {
+        Self { url: super::for_log(url), digest, each_turn, chosen: None, pictures: Vec::new() }
+    }
+
+    pub fn card(&self) -> Card {
+        let d = &self.digest;
+        Card {
+            kind: match d.kind {
+                Kind::Reference => "reference",
+                Kind::Sections => "sections",
+                _ => "tutorial",
+            },
+            title: d.title.clone(),
+            url: self.url.clone(),
+            host: url::Url::parse(&self.url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+                .unwrap_or_default(),
+            platform: d.platform.clone(),
+            steps: d
+                .steps
+                .iter()
+                .map(|s| CardStep {
+                    n: s.n,
+                    section: s.section,
+                    action: s.action.clone(),
+                    risk: s.risk.clone(),
+                    image: s.image.filter(|n| self.pictures.contains(n)),
+                    where_in_image: s.where_in_image.clone(),
+                })
+                .collect(),
+            sections: d.sections.iter().map(|s| CardSection { n: s.n, title: s.title.clone() }).collect(),
+            chosen: self.chosen,
+            facts: d.facts.len(),
+            mismatch: platform_mismatch(&d.platform, this_os()),
+            // Unreadable: the system is still known to be Windows.
+            this_os: if this_os().is_empty() { "Windows".into() } else { this_os().to_string() },
+        }
+    }
+
+    /// The pictures the steps show, by number, each once: the ones worth keeping.
+    pub fn step_pictures(&self) -> Vec<u32> {
+        let mut n: Vec<u32> = self.digest.steps.iter().filter_map(|s| s.image).collect();
+        n.sort_unstable();
+        n.dedup();
+        n
+    }
+
+    /// The file a kept picture is stored under, beside the session's frames.
+    pub fn picture_file(n: u32) -> String {
+        format!("tutorial-{n}.jpg")
+    }
+
+    /// Follow one of the alternative parts (`Some(n)`, one the digest has), or let the model pick
+    /// again (`None`). False when there is no such part.
+    pub fn choose(&mut self, part: Option<u32>) -> bool {
+        match part {
+            Some(n) if self.digest.kind != Kind::Sections || !self.digest.sections.iter().any(|s| s.n == n) => false,
+            _ => {
+                self.chosen = part;
+                true
+            }
+        }
+    }
+
+    /// What a prompt says when the tutorial was written for another system: carry it over, say
+    /// so once. Judged here against this computer, not left to the model to notice. Empty
+    /// otherwise; another Windows version needs nothing, since every turn names this one
+    /// (`[System]`) and the screen decides.
+    pub fn system_line(&self, first: bool) -> String {
+        system_line(&self.digest.platform, this_os(), first)
+    }
+
+    /// What a turn after the first carries: the whole list with the rules the first request gave,
+    /// or a reference page's facts. Empty when the switch is off or there is nothing to carry.
+    pub fn turn_block(&self) -> String {
+        let d = &self.digest;
+        if !self.each_turn || !d.usable() {
+            return String::new();
+        }
+        if d.kind == Kind::Reference {
+            return format!(
+                "[Reference] Still at hand: the help page \"{}\" ({}), as in the first request. Use \
+these facts where they fit; the screen decides the route.\n{}[End of reference]",
+                d.title,
+                self.url,
+                d.list_text()
+            );
+        }
+        format!(
+            "[Tutorial] Still following the tutorial \"{}\" ({}), as in the first request. Work out \
+from the screen and the conversation which step the user is on, and guide from there in order, using \
+the names exactly as written; when the tutorial and the screen disagree, say so in one short clause and \
+guide by the screen. Before a step marked RISK, say what it does and let the user decide.\n{}{}[End of tutorial]",
+            d.title,
+            self.url,
+            self.system_line(false),
+            d.list_text_for(self.chosen)
+        )
+    }
+}
+
+/// [`Followed::system_line`] for a given computer. The first request asks the model to say it
+/// once; later turns only to keep carrying the steps over, so it is not said every turn.
+fn system_line(written_for: &str, this_os: &str, first: bool) -> String {
+    if platform_mismatch(written_for, this_os) != Some("system") {
+        return String::new();
+    }
+    let os = if this_os.is_empty() { "Windows" } else { this_os };
+    let say = if first { "Say so once, then carry" } else { "Keep carrying" };
+    format!(
+        "This computer runs {os}, and the tutorial is written for {written_for}. {say} each step over to how \
+it is done on {os}, its keys and menu names included; where {os} has no counterpart, say so.\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tutorial::digest::{Section, Step};
+
+    fn followed(n: usize, each_turn: bool) -> Followed {
+        let steps = (1..=n)
+            .map(|i| Step { n: i as u32, action: format!("Do {i}"), controls: vec![format!("C{i}")], ..Default::default() })
+            .collect();
+        Followed::new(
+            "https://example.com/how-to?token=secret",
+            Digest { title: "Replace text".into(), steps, ..Default::default() },
+            each_turn,
+        )
+    }
+
+    #[test]
+    fn a_later_turn_carries_the_whole_list_and_no_query() {
+        let mut f = followed(17, true);
+        f.digest.kind = Kind::Sections;
+        f.digest.sections = vec![Section { n: 1, title: "Windows 7".into() }, Section { n: 2, title: "Windows 11".into() }];
+        f.digest.steps[0].section = Some(1);
+        f.digest.steps[9].section = Some(2);
+        let block = f.turn_block();
+        assert!(block.starts_with("[Tutorial] Still following the tutorial \"Replace text\" (https://example.com/how-to)"), "{block}");
+        assert!(!block.contains("secret"), "no query in the prompt");
+        assert!(block.contains("## Part 1: Windows 7\n1. Do 1 | on screen: \"C1\"\n"), "{block}");
+        assert!(block.contains("## Part 2: Windows 11\n10. Do 10"), "{block}");
+        assert!(block.contains("17. Do 17") && block.contains("alternative parts"), "{block}");
+        assert!(block.ends_with("[End of tutorial]"), "{block}");
+    }
+
+    #[test]
+    fn a_part_chosen_on_the_card_is_the_only_part_carried() {
+        let mut f = followed(4, true);
+        f.digest.kind = Kind::Sections;
+        f.digest.sections = vec![Section { n: 1, title: "Zip".into() }, Section { n: 2, title: "Unzip".into() }];
+        f.digest.steps[0].section = None; // before every part
+        f.digest.steps[1].section = Some(1);
+        f.digest.steps[2].section = Some(2);
+        f.digest.steps[3].section = Some(2);
+        assert!(!f.choose(Some(3)), "no such part");
+        assert_eq!(f.chosen, None);
+        assert!(f.choose(Some(2)));
+        let b = f.turn_block();
+        assert!(b.contains("1. Do 1") && !b.contains("2. Do 2"), "the other part is left out: {b}");
+        assert!(b.contains("## Part 2: Unzip\n3. Do 3") && b.contains("4. Do 4"), "{b}");
+        assert!(b.contains("the user chose Part 2: Unzip. Guide by that part."), "{b}");
+        assert!(!b.contains("Pick the one"), "{b}");
+        let c = f.card();
+        assert_eq!(c.chosen, Some(2));
+        assert_eq!(c.sections[1].title, "Unzip");
+        // Back to the model's pick: every part again.
+        assert!(f.choose(None));
+        let b = f.turn_block();
+        assert!(b.contains("2. Do 2") && b.contains("Pick the one"), "{b}");
+        // A tutorial without alternative parts has nothing to choose.
+        let mut plain = followed(2, true);
+        assert!(!plain.choose(Some(1)));
+        // A session saved before the choice existed loads with none.
+        let mut v = serde_json::to_value(&f).unwrap();
+        v.as_object_mut().unwrap().remove("chosen");
+        assert_eq!(serde_json::from_value::<Followed>(v).unwrap().chosen, None);
+    }
+
+    #[test]
+    fn the_card_offers_a_steps_picture_only_when_it_was_kept() {
+        let mut f = followed(3, true);
+        f.digest.steps[0].image = Some(4);
+        f.digest.steps[0].where_in_image = "top right".into();
+        f.digest.steps[1].image = Some(2);
+        f.digest.steps[2].image = Some(4);
+        assert_eq!(f.step_pictures(), [2, 4], "each picture once, in order");
+        assert_eq!(Followed::picture_file(4), "tutorial-4.jpg");
+        assert!(crate::ai::session::safe_frame_name(&Followed::picture_file(4)));
+        f.pictures = vec![4];
+        let c = f.card();
+        assert_eq!((c.steps[0].image, c.steps[0].where_in_image.as_str()), (Some(4), "top right"));
+        assert_eq!(c.steps[1].image, None, "picture 2 was not kept");
+        // A session saved before pictures were kept loads with none.
+        let mut v = serde_json::to_value(&f).unwrap();
+        v.as_object_mut().unwrap().remove("pictures");
+        assert!(serde_json::from_value::<Followed>(v).unwrap().pictures.is_empty());
+    }
+
+    #[test]
+    fn the_switch_off_carries_nothing() {
+        assert_eq!(followed(3, false).turn_block(), "");
+        assert_eq!(followed(0, true).turn_block(), "");
+    }
+
+    #[test]
+    fn a_help_page_carries_its_facts() {
+        let mut f = followed(0, true);
+        f.digest.kind = Kind::Reference;
+        assert_eq!(f.turn_block(), "", "no facts, nothing");
+        f.digest.facts = vec!["Tools > Options > Load/Save".into()];
+        let b = f.turn_block();
+        assert!(b.starts_with("[Reference] Still at hand: the help page \"Replace text\" (https://example.com/how-to)"), "{b}");
+        assert!(b.ends_with("- Tools > Options > Load/Save\n[End of reference]"), "{b}");
+    }
+
+    #[test]
+    fn a_tutorial_kept_before_the_switch_existed_carries_the_list() {
+        let v = serde_json::json!({"url": "https://example.com/a", "digest": followed(2, true).digest, "last_guided": 1});
+        let f: Followed = serde_json::from_value(v).unwrap();
+        assert!(f.each_turn);
+    }
+
+    #[test]
+    fn the_card_shows_the_tutorials_own_steps_and_their_risks() {
+        let mut f = followed(3, true);
+        f.url = "https://www.example.com/how-to".into();
+        f.digest.steps[1].risk = vec![Risk::Install];
+        let c = f.card();
+        assert_eq!((c.kind, c.title.as_str(), c.host.as_str()), ("tutorial", "Replace text", "example.com"));
+        assert_eq!(c.steps.iter().map(|s| (s.n, s.action.as_str())).collect::<Vec<_>>(), [(1, "Do 1"), (2, "Do 2"), (3, "Do 3")]);
+        assert_eq!(c.steps[1].risk, [Risk::Install]);
+        assert!(c.steps[0].risk.is_empty());
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["steps"][1]["risk"][0], "install", "the panel reads snake_case risk names");
+        assert_eq!(c.mismatch, None, "no platform named, nothing flagged");
+    }
+
+    #[test]
+    fn a_tutorial_for_another_system_is_flagged_by_local_code() {
+        let w11 = "Windows 11";
+        for other in ["macOS", "Mac", "Mac OS X", "macOS Sonoma", "Linux (Ubuntu)", "Android", "iOS", "iPhone", "ChromeOS"] {
+            assert_eq!(platform_mismatch(other, w11), Some("system"), "{other}");
+        }
+        // Windows among others, the web, or nothing named: no flag.
+        for fine in ["Windows", "Windows, macOS", "Windows and Mac", "web", "", "Windows 11", "Windows 10 and 11"] {
+            assert_eq!(platform_mismatch(fine, w11), None, "{fine}");
+        }
+        // One other Windows version named.
+        assert_eq!(platform_mismatch("Windows 10", w11), Some("windows_version"));
+        assert_eq!(platform_mismatch("Win10", w11), Some("windows_version"));
+        assert_eq!(platform_mismatch("Windows 11 (24H2)", "Windows 10"), Some("windows_version"));
+        assert_eq!(platform_mismatch("Windows 7", "Windows 11"), Some("windows_version"));
+        // This computer's version unreadable: no version flag, a system flag still.
+        assert_eq!(platform_mismatch("Windows 10", ""), None);
+        assert_eq!(platform_mismatch("macOS", ""), Some("system"));
+        // "ios" is a word, not a substring of "Windows" or "studios".
+        assert_eq!(platform_mismatch("Adobe studios", w11), None);
+    }
+
+    #[test]
+    fn the_prompt_says_to_carry_a_mac_tutorial_over_once() {
+        let first = system_line("macOS", "Windows 11", true);
+        assert!(first.starts_with("This computer runs Windows 11, and the tutorial is written for macOS. Say so once"), "{first}");
+        let later = system_line("macOS", "Windows 11", false);
+        assert!(later.contains("Keep carrying") && !later.contains("Say so"), "{later}");
+        assert_eq!(system_line("Windows 10", "Windows 11", true), "", "a Windows version needs no line");
+        assert_eq!(system_line("", "Windows 11", true), "");
+        assert_eq!(system_line("macOS", "", true).matches("Windows").count(), 3, "unreadable: plain Windows");
+    }
+}

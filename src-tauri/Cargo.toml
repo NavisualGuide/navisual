@@ -66,6 +66,13 @@ eventsource-stream = "0.2.3"
 futures-util = "0.3.32"
 arboard = "3"
 font8x8 = "0.3"
+# Tutorial input (navisual-internal docs/tutorial-input-plan.md): an HTML parser and charset
+# decoding for reading a guide the user names. Both are already in the tree -- kuchikiki
+# (html5ever) via tauri-utils, encoding_rs via reqwest -- so declaring them adds no download
+# and no new vendor. A real parser, because the reader has to honour `hidden`, ARIA tab panels
+# and lazy-loaded image attributes, which a tag walker cannot do reliably.
+kuchikiki = "0.8.8-speedreader"
+encoding_rs = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 # Match uiautomation 0.24.x's windows version to avoid duplicate native bindings.
@@ -120,6 +127,10 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell_Common",
 ] }
 uiautomation = { version = "0.24.4", features = ["process", "event", "pattern"] }
+# ExecuteScript on the hidden tutorial reader (tutorial::hidden): Tauri's eval returns nothing,
+# and reading the page back through IPC would mean granting a remote page a command. Already in
+# the tree via wry, at the version Tauri's `PlatformWebview::controller()` returns.
+webview2-com = "0.38"
 
 # Faster dev iteration: line-level debug info only (saves link time + PDB size).
 # Full symbols (debug = true) are rarely needed during rapid iteration.

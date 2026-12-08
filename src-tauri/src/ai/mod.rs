@@ -7,6 +7,7 @@ pub mod gemini;
 pub mod inspect;
 pub mod managed;
 pub mod ollama;
+pub mod one_call;
 pub mod pricing;
 pub mod prompts;
 pub mod redact;

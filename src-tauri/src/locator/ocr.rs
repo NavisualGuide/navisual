@@ -78,27 +78,66 @@ pub fn anchor_near(
         return false;
     }
     let target_l = target.trim().to_ascii_lowercase();
+    let wcx = (winner_bbox.0 + winner_bbox.2 as i32 / 2) as f32;
+    let wcy = (winner_bbox.1 + winner_bbox.3 as i32 / 2) as f32;
+    let thresh = ((img_w as f32).powi(2) + (img_h as f32).powi(2)).sqrt() * 0.25;
+    let near = anchor_centres(winner_bbox, &anchor_l, &target_l, results)
+        .any(|(acx, acy)| ((acx - wcx).powi(2) + (acy - wcy).powi(2)).sqrt() <= thresh);
+    near
+}
+
+/// Centres of the OCR results that carry `anchor_l` as independent evidence for the winner
+/// (both lowercased): the winner's own text, or a line holding it, counts only if the anchor
+/// survives with the winner's text scrubbed out (see `anchor_near`).
+fn anchor_centres<'a>(
+    winner_bbox: &(i32, i32, u32, u32),
+    anchor_l: &'a str,
+    target_l: &'a str,
+    results: &'a [OcrResult],
+) -> impl Iterator<Item = (f32, f32)> + 'a {
     let wcx_i = winner_bbox.0 + winner_bbox.2 as i32 / 2;
     let wcy_i = winner_bbox.1 + winner_bbox.3 as i32 / 2;
-    let wcx = wcx_i as f32;
-    let wcy = wcy_i as f32;
-    let thresh = ((img_w as f32).powi(2) + (img_h as f32).powi(2)).sqrt() * 0.25;
-    results.iter().any(|r| {
+    results.iter().filter_map(move |r| {
         let text_l = r.text.to_ascii_lowercase();
-        if !text_l.contains(&anchor_l) {
-            return false;
+        if !text_l.contains(anchor_l) {
+            return None;
         }
-        if point_in_bbox(wcx_i, wcy_i, &r.bbox) {
-            // The winner itself or its containing line. Independent evidence only if
-            // the anchor survives with the winner's own text scrubbed out.
-            if target_l.is_empty() || !text_l.replace(&target_l, " ").contains(&anchor_l) {
-                return false;
-            }
+        if point_in_bbox(wcx_i, wcy_i, &r.bbox)
+            && (target_l.is_empty() || !text_l.replace(target_l, " ").contains(anchor_l))
+        {
+            return None;
         }
-        let acx = r.bbox.0 as f32 + r.bbox.2 as f32 / 2.0;
-        let acy = r.bbox.1 as f32 + r.bbox.3 as f32 / 2.0;
-        ((acx - wcx).powi(2) + (acy - wcy).powi(2)).sqrt() <= thresh
+        Some((r.bbox.0 as f32 + r.bbox.2 as f32 / 2.0, r.bbox.1 as f32 + r.bbox.3 as f32 / 2.0))
     })
+}
+
+/// True when the `anchor` text lies nearer the model's box than the OCR winner does: its
+/// nearest occurrence is closer to `ai_box`'s centre than to the winner's. The anchor then
+/// vouches for the box, not for the winner. OrcaSlicer, 2026-12-06: the sync prompt's Cancel sat
+/// under Navisual's panel, the model boxed it with nearby "Sync user presets", and OCR's only
+/// "Cancel" was the Create Filament dialog's, 460 px away but within the anchor's quarter
+/// diagonal; the follower clicked it thirteen times.
+pub fn anchor_sides_with_box(
+    winner_bbox: &(i32, i32, u32, u32),
+    ai_box: &(i32, i32, u32, u32),
+    anchor: &str,
+    target: &str,
+    results: &[OcrResult],
+) -> bool {
+    let anchor_l = anchor.trim().to_ascii_lowercase();
+    if anchor_l.chars().count() < 2 {
+        return false;
+    }
+    let target_l = target.trim().to_ascii_lowercase();
+    let centre = |b: &(i32, i32, u32, u32)| (b.0 as f32 + b.2 as f32 / 2.0, b.1 as f32 + b.3 as f32 / 2.0);
+    let (wx, wy) = centre(winner_bbox);
+    let (bx, by) = centre(ai_box);
+    let nearest = anchor_centres(winner_bbox, &anchor_l, &target_l, results).min_by(|a, b| {
+        let da = (a.0 - wx).powi(2) + (a.1 - wy).powi(2);
+        let db = (b.0 - wx).powi(2) + (b.1 - wy).powi(2);
+        da.total_cmp(&db)
+    });
+    nearest.is_some_and(|(ax, ay)| (ax - bx).powi(2) + (ay - by).powi(2) < (ax - wx).powi(2) + (ay - wy).powi(2))
 }
 
 /// Run Windows.Media.Ocr on the given image bytes (JPEG or PNG). Returns
@@ -1389,6 +1428,21 @@ mod tests {
         assert!(!anchor_near(&winner, "Run", "Debug", &far, 1000, 600));
         // Single-character anchors are ignored entirely.
         assert!(!anchor_near(&winner, "R", "Debug", &near, 1000, 600));
+    }
+
+    #[test]
+    fn an_anchor_beside_the_models_box_vouches_for_the_box() {
+        // OrcaSlicer, 2026-12-06 (image space): the Create Filament dialog's Cancel won OCR; the
+        // model boxed the sync prompt's Cancel, under our panel, beside "Sync user presets".
+        let wrong_cancel = (1020, 788, 44, 13);
+        let model_box = (1350, 490, 46, 32);
+        let ocr = vec![word("Sync user presets", (1200, 500, 120, 14))];
+        assert!(anchor_sides_with_box(&wrong_cancel, &model_box, "Sync user presets", "Cancel", &ocr));
+        // The same anchor beside the hit sides with the hit.
+        let beside_hit = vec![word("Sync user presets", (900, 788, 110, 14))];
+        assert!(!anchor_sides_with_box(&wrong_cancel, &model_box, "Sync user presets", "Cancel", &beside_hit));
+        // No anchor on screen: nothing to side with.
+        assert!(!anchor_sides_with_box(&wrong_cancel, &model_box, "Sync user presets", "Cancel", &[]));
     }
 
     #[test]

@@ -79,6 +79,25 @@ See the LICENSE file in the root of this repository for complete details.
     // translated and carry buttons.
     no_target: boolean;
     no_new_step?: boolean;
+    /** The tutorial this session follows (`tutorial::route::Card`); null when none. */
+    tutorial?: TutorialCard | null;
+  };
+  type TutorialRisk = "install" | "security" | "delete" | "command" | "payment" | "account";
+  type TutorialCard = {
+    kind: "tutorial" | "sections" | "reference";
+    title: string;
+    url: string;
+    host: string;
+    platform: string;
+    /** `image`: the tutorial's own picture of the step, when kept (`tutorial_picture`). */
+    steps: { n: number; section: number | null; action: string; risk: TutorialRisk[]; image: number | null; where_in_image: string }[];
+    sections: { n: number; title: string }[];
+    /** The part the user chose to follow; null while the model picks from the screen. */
+    chosen: number | null;
+    facts: number;
+    /** `system` / `windows_version` when the tutorial may not match this computer. */
+    mismatch: "system" | "windows_version" | null;
+    this_os: string;
   };
   type AppPhase = "idle" | "thinking" | "guiding" | "needs_input" | "error";
   // "completed" is the user's own action -- the machine-built `[User completed: "..."]`
@@ -342,6 +361,53 @@ See the LICENSE file in the root of this repository for complete details.
   // persisted "pin" state (simplified 2026-08-22, see the markup comment) — just
   // an open/closed toggle, reset per session same as the rest of this dashboard.
   let planExpanded = $state(false);
+  // The tutorial this session follows (plan 3.6), refreshed from every response; null when
+  // none. The card shows the tutorial's own steps and never guesses which one the user is on:
+  // that is the model's to judge.
+  let tutorialCard = $state<TutorialCard | null>(null);
+  let tutorialExpanded = $state(false);
+  // A new task named a page off the known list: asked before anything is sent (plan 3.5), so
+  // no request is spent and the first step never comes before the tutorial.
+  let tutorialAsk = $state<{ host: string; task: string; isReply: boolean; userEntryId: number; prevPhase: AppPhase } | null>(null);
+  // From the page being fetched until its digest is back: the thinking line says so.
+  let tutorialReading = $state(false);
+  // The card's steps, under their parts when the tutorial has alternative ones (plan 3.6).
+  let tutorialGroups = $derived.by(() => {
+    const c = tutorialCard;
+    if (!c) return [];
+    if (c.kind !== "sections" || c.sections.length < 2) return [{ part: null, steps: c.steps }];
+    const groups: { part: { n: number; title: string } | null; steps: TutorialCard["steps"] }[] = [
+      { part: null, steps: c.steps.filter((s) => s.section == null) },
+      ...c.sections.map((p) => ({ part: p, steps: c.steps.filter((s) => s.section === p.n) })),
+    ];
+    return groups.filter((g) => g.part || g.steps.length > 0);
+  });
+  let tutorialChosenTitle = $derived(
+    tutorialCard?.chosen != null ? (tutorialCard.sections.find((p) => p.n === tutorialCard?.chosen)?.title ?? null) : null,
+  );
+  let tutorialRiskyCount = $derived(tutorialCard ? tutorialCard.steps.filter((s) => s.risk.length > 0).length : 0);
+  // The backend's codes for how reading a tutorial ended (`tutorial_stage`), as one line in
+  // the history. Literal keys, so a typo is a compile error (the ERROR_CODES rule).
+  const TUTORIAL_NOTES: Record<string, MessageKey> = {
+    tutorial_not_tutorial: "tut.noteNotTutorial",
+    tutorial_not_digested: "tut.noteNotDigested",
+    tutorial_refused: "tut.noteRefused",
+    tutorial_not_found: "tut.noteNotFound",
+    tutorial_not_page: "tut.noteNotPage",
+    tutorial_too_large: "tut.noteTooLarge",
+    tutorial_unreachable: "tut.noteUnreachable",
+    tutorial_sign_in: "tut.noteSignIn",
+    tutorial_verification: "tut.noteVerification",
+    tutorial_no_text: "tut.noteNoText",
+  };
+  const TUTORIAL_RISKS: Record<TutorialRisk, MessageKey> = {
+    install: "tut.riskInstall",
+    security: "tut.riskSecurity",
+    delete: "tut.riskDelete",
+    command: "tut.riskCommand",
+    payment: "tut.riskPayment",
+    account: "tut.riskAccount",
+  };
   // Managed provider (S.1 / S.2) state now lives in the billing store
   // (src/lib/billing.svelte.ts) — billing.freeRemaining/coinBalanceMicro/tier used to be
   // three $states here written from 6+ places, the root of the F1/F6 bug class.
@@ -1203,6 +1269,12 @@ See the LICENSE file in the root of this repository for complete details.
   $effect(() => {
     i18n.apply(settingsForm.ui_language, navigator.language || "en-US");
   });
+  // The caption's clipboard sentence is appended by the backend, which has no dictionary:
+  // hand it the template in the current language, again on every change. `t` reads
+  // i18n.locale, which is what makes this re-run.
+  $effect(() => {
+    invoke("set_clipboard_note", { template: t("status.copiedNote") }).catch(() => {});
+  });
   let settingsSaving = $state(false);
   let settingsError = $state<string | null>(null);
   let settingsSaved = $state(false);
@@ -1590,22 +1662,37 @@ See the LICENSE file in the root of this repository for complete details.
   }
 
   // Screenshot thumbnail lightbox.
+  // Must equal FULL_SHOTS_KEPT in lib.rs; only the "no longer kept" message reads it.
+  const FULL_SHOTS_KEPT = 40;
   let lightboxOpen = $state(false);
+  // True from the lightbox's own resize until shortly after it puts the panel back. Those
+  // moves are not the user's: while docked, the resize was read as a divider drag (the
+  // partner app was squeezed) and the move as leaving the dock, which undocked the panel for
+  // good (founder's test, 2026-12-07). Plain, not $state: only the event handlers read it.
+  let lightboxHoldsWindow = false;
+  let lightboxHoldTimer: ReturnType<typeof setTimeout> | null = null;
   let lightboxSrc = $state<string | null>(null);
+  // What the lightbox shows, when it is not a screenshot (a tutorial's picture).
+  let lightboxAlt = $state<string | null>(null);
   let lightboxLoading = $state(false);
   let _lightboxPrevSize: { w: number; h: number } | null = null;
   let _lightboxPrevPos: { x: number; y: number } | null = null;
 
   // `stored` is set on a row that has a picture on disk; without it this is the live
   // session's own screenshot. Both come back as base64 JPEG and render the same way.
-  async function openLightbox(entry?: HistoryEntry) {
+  async function openLightbox(entry?: HistoryEntry, tutorialPicture?: number) {
     lightboxLoading = true;
     lightboxSrc = null;
+    lightboxAlt = null;
     try {
-      // Three sources, in the order they can be answered: a picture that came out of a file
-      // is already here, one in the store is a read away, and otherwise this is the live
-      // session's own screenshot.
-      if (entry?.inlineFrame) {
+      // A tutorial's own picture of a step, kept with the session (plan 3.3). Otherwise a
+      // screenshot, from three sources in the order they can be answered: a picture that came
+      // out of a file is already here, one in the store is a read away, and otherwise this is
+      // the live session's own screenshot.
+      if (tutorialPicture != null) {
+        lightboxSrc = await invoke<string | null>("tutorial_picture", { n: tutorialPicture });
+        lightboxAlt = t("tut.pictureAlt");
+      } else if (entry?.inlineFrame) {
         lightboxSrc = entry.inlineFrame;
       } else if (entry?.storedFrame) {
         lightboxSrc = await invoke<string | null>("session_frame", {
@@ -1613,6 +1700,12 @@ See the LICENSE file in the root of this repository for complete details.
         });
       } else {
         lightboxSrc = await invoke<string | null>("get_chat_full_screenshot", { requestId: entry?.requestId ?? null });
+        // A row whose picture has been dropped from memory gets nothing back, and is told
+        // so: the backend used to answer with the newest screenshot instead, which showed
+        // the wrong screen with full confidence (founder's test, 2026-12-07, 28 requests).
+        if (!lightboxSrc && entry?.requestId) {
+          await addToHistory("system", t("msg.shotNotKept", { n: FULL_SHOTS_KEPT }));
+        }
       }
     } catch (_) {}
     lightboxLoading = false;
@@ -1621,6 +1714,8 @@ See the LICENSE file in the root of this repository for complete details.
     // Expand the panel window to comfortably display the screenshot,
     // then restore it when the lightbox closes.
     const win = getCurrentWindow();
+    if (lightboxHoldTimer) { clearTimeout(lightboxHoldTimer); lightboxHoldTimer = null; }
+    lightboxHoldsWindow = true;
     try {
       const outer = await win.outerSize();      // physical pixels
       const pos   = await win.outerPosition();
@@ -1661,6 +1756,14 @@ See the LICENSE file in the root of this repository for complete details.
     } catch (_) {}
     _lightboxPrevSize = null;
     _lightboxPrevPos  = null;
+    // Resize and move events arrive after the awaits above return; let them pass first.
+    if (lightboxHoldTimer) clearTimeout(lightboxHoldTimer);
+    lightboxHoldTimer = setTimeout(() => {
+      lightboxHoldsWindow = false;
+      lightboxHoldTimer = null;
+      // Put the partner back against the restored edge, in case anything moved it meanwhile.
+      if (dockSide) scheduleDockSync();
+    }, 600);
   }
 
   // Attach a new thumbnail to a history entry, fading out all previous thumbnails.
@@ -2875,6 +2978,10 @@ See the LICENSE file in the root of this repository for complete details.
     sessionGoal = "";
     sessionPlanOutline = [];
     sessionPlanCompletedCount = 0;
+    tutorialCard = null;
+    tutorialExpanded = false;
+    tutorialAsk = null;
+    tutorialReading = false;
     // The Wrong picker belongs to the step on screen. Left open, it turned the next task's
     // text into a "wrong" report against no session ("no active session"; L1, 2026-10-12).
     wrongPickerOpen = false;
@@ -3041,6 +3148,10 @@ See the LICENSE file in the root of this repository for complete details.
     sessionGoal = detail.task_description;
     sessionPlanOutline = detail.plan_outline;
     sessionPlanCompletedCount = detail.plan_completed_count;
+    // The card comes back with the next response, from the reopened session.
+    tutorialCard = null;
+    tutorialExpanded = false;
+    tutorialAsk = null;
 
     history = [];
     let index = 0;
@@ -3140,8 +3251,18 @@ See the LICENSE file in the root of this repository for complete details.
     // prior request here). Server kinds are constraint-pinned — migration
     // 20260716000000_feedback_task_complete.sql must be applied first; the local
     // training mirror banks the row regardless.
-    if (res.ok && res.steps.length === 0 && !res.needs_input && steps.length > 0 && lastRequestId) {
+    const looksDone = res.ok && res.steps.length === 0 && !res.needs_input && steps.length > 0;
+    if (looksDone && lastRequestId) {
       logFeedback("task_complete", "");
+    }
+    // The same reply said nothing to the user: no step means no caption, no panel line and no
+    // speech, so the session simply went quiet at the end (founder's test, 2026-12-07, where
+    // the last two turns were exactly this). Some models write a closing no-target step and
+    // some return none; say it either way, here, rather than ask every model to.
+    if (looksDone && !res.instruction) {
+      const done = t("msg.taskLooksDone");
+      addToHistory("ai", done);
+      if (!isMuted) invoke("speak", { text: done, lang: settingsForm.voice_language, requestHint: lastRequestHint, fallbackLocale: navigator.language }).catch(() => {});
     }
     steps = res.steps;
     stepIndex = idx;
@@ -3178,6 +3299,7 @@ See the LICENSE file in the root of this repository for complete details.
     sessionGoal = res.goal ?? "";
     sessionPlanOutline = res.plan_outline ?? [];
     sessionPlanCompletedCount = res.plan_completed_count ?? 0;
+    tutorialCard = res.tutorial ?? null;
     phase = res.needs_input ? "needs_input" : "guiding";
     if (phase === "guiding") maybeShowCollapseHint();
     if (res.instruction) {
@@ -3295,7 +3417,54 @@ See the LICENSE file in the root of this repository for complete details.
     // Keep session context when in the middle of a task; start fresh from idle/error.
     const isReply = phase === "guiding" || phase === "needs_input";
     const prevPhase = phase;
+    tutorialAsk = null; // a new message supersedes an unanswered question
     const userEntryId = await addToHistory("user", taskText);
+    // A message naming a page off the known list -- a new task or a typed reply mid-task (plan
+    // 3.4): ask first, send nothing yet (plan 3.5).
+    const entry = await invoke<{ entry: string; host: string } | null>("tutorial_entry", { task: taskText }).catch(() => null);
+    if (entry?.entry === "ask") {
+      tutorialAsk = { host: entry.host, task: taskText, isReply, userEntryId, prevPhase };
+      return;
+    }
+    await sendGuide(taskText, isReply, prevPhase, userEntryId, null);
+  }
+
+  // The answer to "read this page as a tutorial?": the task goes now, with the answer.
+  async function answerTutorialAsk(choice: "read" | "skip") {
+    const ask = tutorialAsk;
+    if (!ask) return;
+    tutorialAsk = null;
+    // The click on the question took focus; hand it back, as a submit does.
+    invoke("focus_target_window").catch(() => {});
+    await sendGuide(ask.task, ask.isReply, ask.prevPhase, ask.userEntryId, choice);
+  }
+
+  // "Not a tutorial": the list stops riding along; the task goes on as an ordinary one.
+  async function dropTutorial() {
+    if (!tutorialCard) return;
+    await invoke("drop_tutorial").catch(() => {});
+    tutorialCard = null;
+    tutorialExpanded = false;
+    addToHistory("system", "📖 " + t("tut.dropped"));
+  }
+
+  // A part of the tutorial chosen on the card (or null: let Navisual pick from the screen).
+  // Takes effect from the next turn; the card comes back as it now stands.
+  async function chooseTutorialPart(part: number | null) {
+    const card = await invoke<TutorialCard | null>("choose_tutorial_part", { part }).catch(() => null);
+    if (!card) return;
+    tutorialCard = card;
+    const title = card.sections.find((p) => p.n === card.chosen)?.title;
+    addToHistory("system", "📖 " + (title ? t("tut.partChosen", { title }) : t("tut.partAutoNote")));
+  }
+
+  async function sendGuide(
+    taskText: string,
+    isReply: boolean,
+    prevPhase: AppPhase,
+    userEntryId: number,
+    tutorialChoice: "read" | "skip" | null,
+  ) {
     currentInstruction = "";
     streamStepsSeen = 0;
     staleResponse = false;
@@ -3306,7 +3475,8 @@ See the LICENSE file in the root of this repository for complete details.
     const token = ++requestToken;
     let logged = false;
     try {
-      const res = await invoke<GuideResponse>("guide", { task: taskText, isReply });
+      const res = await invoke<GuideResponse>("guide", { task: taskText, isReply, tutorial: tutorialChoice });
+      tutorialReading = false;
       stopTimer();
       // `no_target`: nothing was captured, so nothing was asked; the retry logs its own row.
       if (!res.no_target) logRequest(taskText, res);
@@ -3327,6 +3497,7 @@ See the LICENSE file in the root of this repository for complete details.
       }
       applyResponse(res, 0, token);
     } catch (e) {
+      tutorialReading = false;
       stopTimer();
       if (!logged) logRequest(taskText, null);
       if (token !== requestToken) return;
@@ -3991,12 +4162,12 @@ See the LICENSE file in the root of this repository for complete details.
     // synchronously before those setSize() calls, so this always sees the
     // correct mode for the resize it's reacting to).
     getCurrentWindow().onMoved(() => {
-      if (iconMode) return;
+      if (iconMode || lightboxHoldsWindow) return;
       verifyDockSoon();
     }).catch(() => {});
 
     getCurrentWindow().onResized(async ({ payload }) => {
-      if (iconMode) return;
+      if (iconMode || lightboxHoldsWindow) return;
       try {
         const scale = await getCurrentWindow().scaleFactor();
         const logical = payload.toLogical(scale);
@@ -4255,6 +4426,17 @@ See the LICENSE file in the root of this repository for complete details.
     // show roughly where it is, and this prompts the user to slide the panel aside.
     listen("pointer_behind_panel", () => {
       behindPanel = true;
+    });
+    // Reading a tutorial: "reading" when the page is fetched, "done" with a code when the
+    // digest is back or reading failed. Anything but a ready tutorial says why in one line.
+    listen<{ stage: string; code?: string }>("tutorial_stage", (e) => {
+      if (e.payload.stage === "reading") {
+        tutorialReading = true;
+        return;
+      }
+      tutorialReading = false;
+      const key = e.payload.code ? TUTORIAL_NOTES[e.payload.code] : undefined;
+      if (key) addToHistory("system", "📖 " + t(key));
     });
 
     lastAppliedModel = providerLabel;
@@ -4560,6 +4742,87 @@ See the LICENSE file in the root of this repository for complete details.
          same reason a map app shows the whole route before turn-by-turn starts. Click
          it to see the plan; the plan itself is expected to change as Navisual learns
          more (it's part of the memory system, not a fixed itinerary computed once). -->
+    <!-- The tutorial being followed (plan 3.6): its title and source, its own steps on
+         click, and the way out. "Not a tutorial" sits in the always-visible row (rule 18). -->
+    {#if tutorialCard}
+      <div class="tut-card">
+        <div class="tut-card-row">
+          <button
+            class="tut-card-head"
+            onclick={() => (tutorialExpanded = !tutorialExpanded)}
+            title={tutorialExpanded ? t("tut.hideSteps") : t("tut.showSteps")}
+          >
+            <span class="goal-card-icon" aria-hidden="true">📖</span>
+            <span class="goal-card-body">
+              <span class="goal-label">{tutorialCard.kind === "reference" ? t("tut.usingPage") : t("tut.following")}</span>
+              <span class="goal-text">{tutorialCard.title || tutorialCard.host}</span>
+              <span class="tut-meta">
+                {tutorialCard.host} ·
+                {tutorialCard.kind === "reference" ? t("tut.factCount", { n: tutorialCard.facts }) : t("tut.stepCount", { n: tutorialCard.steps.length })}
+                {#if tutorialChosenTitle} · {t("tut.partMeta", { title: tutorialChosenTitle })}{/if}
+                {#if tutorialRiskyCount > 0}<span class="tut-risky"> · ⚠ {t("tut.riskyCount", { n: tutorialRiskyCount })}</span>{/if}
+              </span>
+              {#if tutorialCard.mismatch}
+                <!-- Judged by local code (tutorial::route::platform_mismatch), not the model. -->
+                <span class="tut-mismatch">
+                  ⚠ {t(tutorialCard.mismatch === "system" ? "tut.mismatchSystem" : "tut.mismatchVersion", {
+                    theirs: tutorialCard.platform,
+                    ours: tutorialCard.this_os,
+                  })}
+                </span>
+              {/if}
+            </span>
+            <span class="goal-card-chevron" class:goal-card-chevron-open={tutorialExpanded}>›</span>
+          </button>
+          <button class="tut-drop" onclick={dropTutorial} title={t("tut.dropTitle")}>{t("tut.drop")}</button>
+        </div>
+        {#if tutorialExpanded}
+          <div class="tut-body">
+            {#if tutorialCard.kind === "reference"}
+              <p class="tut-note">{t("tut.referenceNote")}</p>
+            {:else}
+              <div class="tut-scroll">
+              {#each tutorialGroups as g, gi (g.part ? `part${g.part.n}` : `pre${gi}`)}
+                {#if g.part}
+                  {@const part = g.part}
+                  {@const isChosen = tutorialCard.chosen === part.n}
+                  <div class="tut-part" class:tut-part-chosen={isChosen}>
+                    <span class="tut-part-title">{isChosen ? "✓ " : ""}{part.title}</span>
+                    <button class="tut-part-btn" onclick={() => chooseTutorialPart(isChosen ? null : part.n)}>
+                      {isChosen ? t("tut.partAuto") : t("tut.followPart")}
+                    </button>
+                  </div>
+                {/if}
+              <ol class="tut-steps">
+                {#each g.steps as s (s.n)}
+                  <li>
+                    <span class="tut-n">{s.n}</span>
+                    <span class="tut-action">
+                      {s.action}
+                      {#if s.risk.length > 0}
+                        <span class="tut-risk">⚠ {s.risk.map((r) => t(TUTORIAL_RISKS[r])).join(t("tut.riskJoin"))}</span>
+                      {/if}
+                      {#if s.image != null}
+                        {@const pic = s.image}
+                        <button
+                          class="tut-pic"
+                          onclick={() => openLightbox(undefined, pic)}
+                          title={s.where_in_image ? t("tut.pictureWhere", { where: s.where_in_image }) : t("tut.pictureAlt")}
+                        >🖼 {t("tut.picture")}</button>
+                      {/if}
+                    </span>
+                  </li>
+                {/each}
+              </ol>
+              {/each}
+              </div>
+            {/if}
+            <button class="tut-source" onclick={() => tutorialCard && openUrl(tutorialCard.url)}>{t("tut.openSource")}</button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     {#if sessionGoal}
       <button
         class="goal-card"
@@ -4624,9 +4887,6 @@ See the LICENSE file in the root of this repository for complete details.
           {:else}
             <span class="step-counter">{t("st.stepCounter", { n: stepIndex + 1, total: steps.length })}</span>
           {/if}
-          {#if steps[stepIndex]?.clipboard}
-            <span class="badge badge-clip" title={t("status.copiedTitle")}>{t("status.copied")}</span>
-          {/if}
           <!-- Promoted out of the ··· quick-menu (2026-08-20): a real test user never
                found "Clear" hidden behind ···, and the pointer/caption covering the
                screen was exactly what she wanted to dismiss. Always visible here
@@ -4652,6 +4912,11 @@ See the LICENSE file in the root of this repository for complete details.
           </div>
         {/if}
         <p class="latest-text">{currentInstruction}</p>
+        <!-- Was a small "copied" badge in the header, which the founder's own test did not
+             notice (2026-12-06). The caption carries the same sentence (`set_clipboard_note`). -->
+        {#if !isThinking && steps[stepIndex]?.clipboard?.trim()}
+          <p class="clip-note">{t("status.copiedNote", { text: steps[stepIndex].clipboard ?? "" })}</p>
+        {/if}
 
         <!-- A key this step names that another program holds: said here, while the step is on
              screen, because the history line sat under this card (live check, 2026-10-13). -->
@@ -4671,6 +4936,12 @@ See the LICENSE file in the root of this repository for complete details.
             <button class="stale-action" onclick={() => { pointerOccluded = false; correction(); }} title={t("panel.reanalyseTitle")}>{t("panel.reanalyse")}</button>
             <button class="stale-dismiss" onclick={() => (pointerOccluded = false)} title={t("panel.dismiss")}>✕</button>
           </div>
+        {/if}
+
+        <!-- A located pointer under this panel (the target app's own windows are the locator's
+             business). The panel is never moved for the user; it asks to be dragged aside. -->
+        {#if locateResult && behindPanel && phase === "guiding"}
+          <p class="miss-note">{t("status.pointerBehindPanel")}</p>
         {/if}
 
         <!-- D6: subtle miss note — only when a target was expected but genuinely not
@@ -4949,7 +5220,7 @@ See the LICENSE file in the root of this repository for complete details.
       {#if isThinking}
         <div class="h-entry h-system h-thinking">
           <span class="h-label">·</span>
-          <span class="h-text thinking-dots">{t("panel.thinking")}</span>
+          <span class="h-text thinking-dots">{tutorialReading ? t("tut.reading") : t("panel.thinking")}</span>
         </div>
       {/if}
     </div>
@@ -5003,6 +5274,20 @@ See the LICENSE file in the root of this repository for complete details.
           <button class="stale-action"
             onclick={() => { noTargetOffer = false; noTargetRetry = null; openTargetPicker(); }}
             >{t("panel.pickAnApp")}</button>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Asked before anything is sent (plan 3.5): opening a link can do more than show a
+         page (a one-time sign-in, an "unsubscribe"), so only a known tutorial site is read
+         without asking. -->
+    {#if tutorialAsk}
+      <div class="stale-banner notarget-banner" role="status">
+        <span class="stale-icon">📖</span>
+        <span class="stale-text">{t("tut.askText", { host: tutorialAsk.host })}</span>
+        <div class="notarget-actions">
+          <button class="stale-action" onclick={() => answerTutorialAsk("read")}>{t("tut.askRead")}</button>
+          <button class="stale-action" onclick={() => answerTutorialAsk("skip")}>{t("tut.askSkip")}</button>
         </div>
       </div>
     {/if}
@@ -5470,7 +5755,7 @@ See the LICENSE file in the root of this repository for complete details.
         <img
           class="lightbox-img"
           src="data:image/jpeg;base64,{lightboxSrc}"
-          alt={t("panel.fullShotAlt")}
+          alt={lightboxAlt ?? t("panel.fullShotAlt")}
         />
         <span class="lightbox-hint">{t("lightbox.close")}</span>
       {/if}
@@ -7581,6 +7866,170 @@ See the LICENSE file in the root of this repository for complete details.
   }
   /* Route overview, expanded in place — normal document flow, right under the
      goal card, instead of a floating modal. */
+  /* The tutorial card (plan 3.6): the goal card's look, with "Not a tutorial" beside the
+     toggle rather than inside it (a button cannot hold a button). */
+  .tut-card {
+    margin: 6px 12px 0;
+    background: var(--surface-2);
+    border-radius: var(--r-md);
+  }
+  .tut-card-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-right: 8px;
+  }
+  .tut-card-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    min-width: 0;
+    padding: 10px 4px 10px 12px;
+    background: none;
+    border: none;
+    border-radius: var(--r-md);
+    color: inherit;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .tut-card-head:hover .goal-text {
+    text-decoration: underline;
+    text-decoration-color: var(--text-tertiary);
+  }
+  .tut-meta {
+    font-size: 11px;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+  .tut-risky,
+  .tut-risk {
+    color: var(--warning);
+  }
+  .tut-pic {
+    display: inline-block;
+    margin-left: 6px;
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 0 6px;
+    cursor: pointer;
+  }
+  .tut-pic:hover {
+    color: var(--text-primary);
+    border-color: var(--text-secondary);
+  }
+  .tut-part {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0 2px;
+  }
+  .tut-part-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+  .tut-part-chosen .tut-part-title {
+    color: var(--text-primary);
+  }
+  .tut-part-btn {
+    flex-shrink: 0;
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  .tut-part-btn:hover {
+    color: var(--text-primary);
+    border-color: var(--text-secondary);
+  }
+  .tut-mismatch {
+    display: block;
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--warning);
+    overflow-wrap: anywhere;
+  }
+  .tut-drop {
+    flex-shrink: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-pill);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 10px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .tut-drop:hover {
+    background: var(--surface-3);
+    color: var(--text-primary);
+  }
+  .tut-body {
+    padding: 0 14px 12px;
+  }
+  /* One scroll area for every part's steps, not one per part. */
+  .tut-scroll {
+    max-height: 32vh;
+    overflow-y: auto;
+  }
+  .tut-steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .tut-steps li {
+    display: flex;
+    gap: 8px;
+    padding: 4px 0;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--text-primary);
+  }
+  .tut-n {
+    flex: 0 0 1.6em;
+    text-align: right;
+    color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+  .tut-action {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .tut-risk {
+    display: block;
+    font-size: 11px;
+  }
+  .tut-note {
+    margin: 0 0 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .tut-source {
+    margin-top: 6px;
+    padding: 0;
+    background: none;
+    border: none;
+    color: var(--accent-400);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .tut-source:hover {
+    text-decoration: underline;
+  }
   .plan-inline {
     margin: 6px 12px 0;
     padding: 12px 14px;
@@ -7646,6 +8095,14 @@ See the LICENSE file in the root of this repository for complete details.
        than pushing the conversation and the input off the bottom of the panel. */
     max-height: 38vh;
     overflow-y: auto;
+  }
+
+  .clip-note {
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--info);
+    margin: 6px 0 0;
+    overflow-wrap: anywhere;
   }
 
   .miss-note {
@@ -8040,16 +8497,6 @@ See the LICENSE file in the root of this repository for complete details.
   /* ── Task input ──────────────────────────────────── */
 
   /* ── Badge variants ──────────────────────────────── */
-  .badge-clip {
-    background: rgba(14, 165, 233, 0.14);
-    color: var(--info);
-    border: none;
-    font-size: 10.5px;
-    padding: 2px 8px;
-    border-radius: var(--r-pill);
-    font-weight: 500;
-    flex-shrink: 0;
-  }
 
   .task-section {
     padding: 8px 12px 6px;

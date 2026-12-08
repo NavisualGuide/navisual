@@ -126,10 +126,20 @@ function Get-TargetInfo([string]$work) {
     return (Get-Content $f -Raw | ConvertFrom-Json)
 }
 
+# Keys and text only while the task app (or its own dialog) is in front; see Get-PidAt in l1-lib.
+function Test-InputGoesToApp([uint32[]]$appPids, [uint32]$navPid) {
+    $fp = Get-ForegroundPid
+    return ($fp -ne 0 -and $fp -ne $navPid -and $appPids -contains $fp)
+}
+
 # The task's window: by title where the setup gave one (Explorer shares its process with the
 # shell and every other folder window), else the process's first titled window.
+# Never a window that was open before the run: those are the founder's. On 2026-12-06 OrcaSlicer was
+# quit by a step, the title fallback ("Orca") then found the founder's Chrome on an OrcaSlicer wiki
+# tab, and its pid was trusted as the task app's: one paste went to Chrome.
 function Get-TargetWindow($info) {
     if (-not $info) { return $null }
+    $mine = { param($x) $global:L1Protected -notcontains [long]$x.Hwnd }
     if ($info.hwnd) {
         $hw = [IntPtr][long]$info.hwnd
         $w = Get-TopWindows { param($x) $x.Hwnd -eq $hw } | Select-Object -First 1
@@ -137,11 +147,11 @@ function Get-TargetWindow($info) {
     }
     if ($info.title) {
         $t = [string]$info.title
-        $w = Get-TopWindows { param($x) $x.Title -like "*$t*" } | Select-Object -First 1
+        $w = Get-TopWindows { param($x) $x.Title -like "*$t*" -and (& $mine $x) } | Select-Object -First 1
         if ($w) { return $w }
     }
     $p = [int]$info.pid
-    Get-TopWindows { param($x) $x.Pid -eq $p -and $x.Title -ne '' } | Select-Object -First 1
+    Get-TopWindows { param($x) $x.Pid -eq $p -and $x.Title -ne '' -and (& $mine $x) } | Select-Object -First 1
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -217,10 +227,14 @@ foreach ($k in $set.Keys) { if (-not $seen[$k]) { $out.Add("$k=$($set[$k])") } }
 $feed = Join-Path $runDir 'feed.jsonl'
 $env:NAVISUAL_DATA_DIR = $data
 $env:NAVISUAL_STEP_FEED = $feed
+# The panel asks before reading a page that is not on the known list (since 2026-12-07); the
+# follower cannot answer it, so a tutorial task would wait out its time. This answers "read it".
+$env:NAVISUAL_TUTORIAL_ASK_YES = '1'
 Write-L1 "tier $Tier -> $($cfg.provider) $($cfg.model) effort='$($cfg.effort)'; harness $Harness, overrides '$($Override -join ';')', learned notes $([bool]$LearnedNotes); data $data"
 $proc = Start-Process -FilePath $Exe -PassThru -WorkingDirectory (Split-Path -Parent $Exe)
 $env:NAVISUAL_DATA_DIR = ''
 $env:NAVISUAL_STEP_FEED = ''
+$env:NAVISUAL_TUTORIAL_ASK_YES = ''
 $navPid = $proc.Id
 $deadline = (Get-Date).AddSeconds(60)
 while (-not (Get-PanelWindow $navPid) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
@@ -326,6 +340,17 @@ function Invoke-L1Run($task, [int]$rep) {
 
         if ($s.needs_input) {
             $reply = $task.default_reply
+            # A question that also says to wait ("still loading; wait, and tell me when it shows"):
+            # a person waits first and then says so, which is something done, not another canned
+            # answer. Gemini asked this four times while OrcaSlicer's list loaded, got "follow the
+            # guide" each time at once, and the run stopped as stuck in 79 s (2026-12-06).
+            $waitAsk = (Get-StepActions $s).wait
+            if ($waitAsk) {
+                Write-L1 "wait $waitAsk s -- the question says to wait"
+                Start-Sleep -Seconds $waitAsk
+                $zh = $s.instruction -match '[\u4E00-\u9FFF]'
+                $reply = if ($zh) { [regex]::Unescape('\u6211\u7B49\u4E86\u4E00\u4F1A\u513F\uFF0C\u8BF7\u770B\u73B0\u5728\u7684\u5C4F\u5E55\u3002') } else { 'I waited a while. Please look at the screen now.' }
+            }
             # Questions about what the user did or sees get the follower's honest answer: it did what
             # the step said, at the pointer, and it only knows where the pointer is.
             if ($s.instruction -match '(?i)\b(did you|have you|were you able)\b') { $reply = 'Yes, I did what the last step said, where the pointer was.' }
@@ -333,7 +358,7 @@ function Invoke-L1Run($task, [int]$rep) {
             foreach ($p in @($task.persona)) { if ($p -and $s.instruction -match $p.match) { $reply = $p.reply; break } }
             if (-not $reply) { $reply = 'Whatever is usual is fine.' }
             $replies++
-            $replyRun++
+            if ($waitAsk) { $replyRun = 0 } else { $replyRun++ }
             Write-L1 ("persona: '$reply' " + (Send-PanelText $navPid $reply))
             # A question answered is still a request, so the caps hold here too; and four questions in a
             # row with nothing done between them is a run that will not end. Without this, flash asked
@@ -355,9 +380,33 @@ function Invoke-L1Run($task, [int]$rep) {
         $a = Get-StepActions $s
         $acted = $false
         $tw = Get-TargetWindow $tinfo
+        # The task app is gone (a step said Quit): nothing of the user's may stand in for it.
+        if (-not $tw -and -not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {
+            Write-L1 "the task app has exited: ending the run"
+            $outcome = 'app_closed'; break
+        }
+        $appPids = @([uint32]$targetPid)
+        if ($tw) { $appPids += [uint32]$tw.Pid }
+        # Processes the app started itself are the app: GIMP shows its PNG export options from a
+        # plug-in process (file-png.exe), and the guard refused the click on its Export as another
+        # app's (2026-12-07). One level down, never Navisual.
+        foreach ($__l1p in @($appPids)) {
+            Get-CimInstance Win32_Process -Filter "ParentProcessId=$__l1p" -ErrorAction SilentlyContinue |
+                ForEach-Object { if ([uint32]$_.ProcessId -ne $navPid -and $appPids -notcontains [uint32]$_.ProcessId) { $appPids += [uint32]$_.ProcessId } }
+        }
+        $blocked = $false
+        # The step asks the user to move Navisual's panel out of the way: a person drags it aside.
+        if ([string]$s.instruction -match '(?i)\b(move|drag)\b.{0,40}\bnavisual\b|\bnavisual\b.{0,40}\b(aside|away|out of the way)\b|(\u8BF4\u660E\u9762\u677F|\u6307\u5F15\u9762\u677F|navisual).{0,12}(\u79FB\u5F00|\u62D6\u5F00|\u632A\u5F00|\u79FB\u5230|\u62D6\u5230)') {
+            $pr = $null; if ($tw) { $pr = Get-WindowRect $tw.Hwnd }
+            $mx = 0; $my = 0; if ($pr) { $mx = [int](($pr.Left + $pr.Right) / 2); $my = [int](($pr.Top + $pr.Bottom) / 2) }
+            if ($pr -and (Move-PanelAside $navPid $mx $my)) { Write-L1 "moved the Navisual panel aside -- the step asks for it" } else { Write-L1 "the step asks to move the panel; it could not be moved clear" }
+            $acted = $true
+        }
+        if ($a.wait) { Write-L1 "wait $($a.wait) s -- the step says to wait"; Start-Sleep -Seconds $a.wait; $acted = $true }
         $needsTarget = @($a.seq | Where-Object { $_.kind -in 'paste', 'text' }).Count -gt 0
         foreach ($sk in @($a.skipped)) { Write-L1 "skipped text $sk -- no pointer on that field" }
         if ($a.pointerOnly) { Write-L1 "pointer shown, but the step asks for no click" }
+        if ($a.boxLeft) { Write-L1 "the step names the box left of '$($s.target_text)': clicking there" }
         # A planted silent failure ("silent_fail": { "target": regex, "nth": N } in task.json): on the
         # N-th step whose target matches, the follower presses Esc instead of acting and reports the
         # step done, as a user whose click did not register would. Menus and dialogs close; nothing
@@ -372,9 +421,12 @@ function Invoke-L1Run($task, [int]$rep) {
             if ($tw) {
                 $fgH = [L1W]::GetForegroundWindow(); $fgPid = 0
                 [L1W]::GetWindowThreadProcessId($fgH, [ref]$fgPid) | Out-Null
-                if ($fgH -ne $tw.Hwnd -and ($fgPid -ne $targetPid -or $fgPid -eq $navPid)) { Focus-ByTitleBar $tw.Hwnd | Out-Null; Write-L1 "refocused the app" }
+                if ($fgH -ne $tw.Hwnd -and ($fgPid -ne $targetPid -or $fgPid -eq $navPid)) {
+                    if (Focus-ByTitleBar $tw.Hwnd) { Write-L1 "refocused the app" }
+                    else { Write-L1 "could not bring the app to the front (in front: '$(Get-ForegroundTitle)')" }
+                }
             }
-            Send-Combo 'Esc' | Out-Null
+            if (Test-InputGoesToApp $appPids $navPid) { Send-Combo 'Esc' | Out-Null }
             Write-L1 "planted silent failure: Esc instead of acting on '$($s.target_text)'"
             $silentFired = $true; $acted = $true
         }
@@ -383,13 +435,14 @@ function Invoke-L1Run($task, [int]$rep) {
             # Keys the step gives before the drag go first: "Undo the last alignment change with
             # Ctrl+Z, then drag across ..." dragged and never undid (verification run, 2026-10-12).
             foreach ($t in @($a.seq | Where-Object { $_.pos -lt $a.clickPos -and $_.kind -eq 'keys' })) {
-                if (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 "keys not understood: $($t.value)" }
+                if (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 (Get-ComboFailText $t.value) }
                 Start-Sleep -Milliseconds 250
             }
             $b = $s.located.bbox
             $cy = [int]($b.y + $b.height / 2)
-            Drag-Between ([int]$b.x + 2) $cy ([int]($b.x + $b.width) - 2) $cy
-            Write-L1 "drag across '$($s.located.name)' ($($b.x)..$($b.x + $b.width), $cy)"; $acted = $true
+            if ((Get-PidAt ([int]$b.x + 2) $cy) -notin $appPids) { $blocked = $true; Write-L1 "drag not sent: another app's window is there" }
+            else { Drag-Between ([int]$b.x + 2) $cy ([int]($b.x + $b.width) - 2) $cy }
+            if (-not $blocked) { Write-L1 "drag across '$($s.located.name)' ($($b.x)..$($b.x + $b.width), $cy)"; $acted = $true }
         }
         elseif ($a.areaClick -and $tw) {
             # Inside the app window: its middle, or lower left for "an empty area" -- the spot the
@@ -398,21 +451,31 @@ function Invoke-L1Run($task, [int]$rep) {
             $fx = 0.5; $fy = 0.55
             if ($a.areaClick -eq 'empty') { $fx = 0.25; $fy = 0.75 }
             $ax = [int]($r.Left + ($r.Right - $r.Left) * $fx); $ay = [int]($r.Top + ($r.Bottom - $r.Top) * $fy)
-            Click-Point $ax $ay
-            $clicks++; $acted = $true
-            Write-L1 "click ($ax,$ay) in the app's $($a.areaClick) area -- the step names no control"
+            if ((Get-PidAt $ax $ay) -eq $navPid -and (Move-PanelAside $navPid $ax $ay)) { Write-L1 "moved the Navisual panel aside: it covered ($ax,$ay)" }
+            if ((Get-PidAt $ax $ay) -notin $appPids) { $blocked = $true; Write-L1 "click ($ax,$ay) not sent: another app's window is there" }
+            else { Click-Point $ax $ay; $clicks++; $acted = $true }
+            if (-not $blocked) { Write-L1 "click ($ax,$ay) in the app's $($a.areaClick) area -- the step names no control" }
             Start-Sleep -Milliseconds 400
             foreach ($t in @($a.seq)) {
+                if ($blocked) { break }
+                if (-not (Test-InputGoesToApp $appPids $navPid)) { $blocked = $true; Write-L1 "in front is '$(Get-ForegroundTitle)', not the task app: nothing more sent for this step"; break }
                 if ($t.kind -eq 'paste') { if (Paste-Text $t.value) { Write-L1 "paste '$($t.value)'" } else { Write-L1 "paste '$($t.value)' -- the clipboard would not take it" } }
                 elseif ($t.kind -eq 'text') { Send-Text $t.value; Write-L1 "type '$($t.value)'" }
-                elseif (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 "keys not understood: $($t.value)" }
+                elseif (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 (Get-ComboFailText $t.value) }
                 Start-Sleep -Milliseconds 250
             }
         }
         elseif ($a.scrollOnly -and $tw) {
-            if ($a.click) { $sx = $a.click[0]; $sy = $a.click[1] } else { $r = Get-WindowRect $tw.Hwnd; $sx = [int](($r.Left + $r.Right) / 2); $sy = [int](($r.Top + $r.Bottom) / 2) }
-            Scroll-At $sx $sy $a.scroll
-            Write-L1 "scroll $($a.scroll) at ($sx,$sy)"; $acted = $true
+            # With no pointer, over the app's window in front: a person scrolls the settings dialog they are
+            # looking at. The middle of the main window zoomed OrcaSlicer's 3D view instead, and Gemini
+            # spent 40 requests asking for a scroll that never reached the dialog (re-run, 2026-12-07).
+            $sh = $tw.Hwnd
+            $fgS = [L1W]::GetForegroundWindow(); $fgSPid = [uint32]0
+            [L1W]::GetWindowThreadProcessId($fgS, [ref]$fgSPid) | Out-Null
+            if ($fgS -ne [IntPtr]::Zero -and $fgSPid -in $appPids -and $fgSPid -ne $navPid) { $sh = $fgS }
+            if ($a.click) { $sx = $a.click[0]; $sy = $a.click[1] } else { $r = Get-WindowRect $sh; $sx = [int](($r.Left + $r.Right) / 2); $sy = [int](($r.Top + $r.Bottom) / 2) }
+            if ((Get-PidAt $sx $sy) -notin $appPids) { $blocked = $true; Write-L1 "scroll at ($sx,$sy) not sent: another app's window is there" }
+            else { Scroll-At $sx $sy $a.scroll; Write-L1 "scroll $($a.scroll) at ($sx,$sy)"; $acted = $true }
         }
         elseif (($a.named -or $a.clickWithoutPointer) -and -not $a.click -and -not $a.pointerOnly -and ($needsTarget -or $a.seq.Count -eq 0)) {
             # The step names a control the locator did not find. A follower acts on the pointer, so it
@@ -429,7 +492,10 @@ function Invoke-L1Run($task, [int]$rep) {
                 $fgH = [L1W]::GetForegroundWindow()
                 $fgPid = [uint32]0
                 [L1W]::GetWindowThreadProcessId($fgH, [ref]$fgPid) | Out-Null
-                if ($fgH -ne $tw.Hwnd -and ($fgPid -ne $targetPid -or $fgPid -eq $navPid)) { Focus-ByTitleBar $tw.Hwnd | Out-Null; Write-L1 "refocused the app" }
+                if ($fgH -ne $tw.Hwnd -and ($fgPid -ne $targetPid -or $fgPid -eq $navPid)) {
+                    if (Focus-ByTitleBar $tw.Hwnd) { Write-L1 "refocused the app" }
+                    else { Write-L1 "could not bring the app to the front (in front: '$(Get-ForegroundTitle)')" }
+                }
                 elseif (-not $a.click) {
                     # Keys with no click: the hand rests over the middle of the app. Blender sends a
                     # key to the area under the mouse, and the last click may have left it elsewhere.
@@ -439,9 +505,11 @@ function Invoke-L1Run($task, [int]$rep) {
                 Start-Sleep -Milliseconds 300
             }
             foreach ($t in $before) {
+                if ($blocked) { break }
+                if (-not (Test-InputGoesToApp $appPids $navPid)) { $blocked = $true; Write-L1 "in front is '$(Get-ForegroundTitle)', not the task app: nothing more sent for this step"; break }
                 if ($t.kind -eq 'paste') { if (Paste-Text $t.value) { Write-L1 "paste '$($t.value)'" } else { Write-L1 "paste '$($t.value)' -- the clipboard would not take it" } }
                 elseif ($t.kind -eq 'text') { Send-Text $t.value; Write-L1 "type '$($t.value)'" }
-                elseif (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 "keys not understood: $($t.value)" }
+                elseif (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 (Get-ComboFailText $t.value) }
                 $acted = $true; Start-Sleep -Milliseconds 250
             }
             if ($a.click) {
@@ -466,23 +534,28 @@ function Invoke-L1Run($task, [int]$rep) {
                     # 2026-10-12). A person who missed types where focus is; the select-all goes.
                     $after = @($after | Where-Object { -not $_.before })
                 }
-                Click-Point $x $y -Button $a.button -Double:$a.double -Triple:([bool]$a.triple) -Modifier ([string]$a.clickMod)
-                $clicks++; $acted = $true
-                Write-L1 "click ($x,$y) $($a.button)$(if ($a.double) {' double'})$(if ($a.triple) {' triple'})$(if ($a.clickMod) {" with $($a.clickMod)"})"
+                if (-not $blocked -and (Get-PidAt $x $y) -eq $navPid -and (Move-PanelAside $navPid $x $y)) { Write-L1 "moved the Navisual panel aside: it covered ($x,$y)" }
+                if ($blocked -or (Get-PidAt $x $y) -notin $appPids) { $blocked = $true; Write-L1 "click ($x,$y) not sent: another app's window is there (in front: '$(Get-ForegroundTitle)')" }
+                else { Click-Point $x $y -Button $a.button -Double:$a.double -Triple:([bool]$a.triple) -Modifier ([string]$a.clickMod); $clicks++; $acted = $true }
+                if (-not $blocked) { Write-L1 "click ($x,$y) $($a.button)$(if ($a.double) {' double'})$(if ($a.triple) {' triple'})$(if ($a.clickMod) {" with $($a.clickMod)"})" }
                 Start-Sleep -Milliseconds 400
             }
             foreach ($t in $after) {
+                if ($blocked) { break }
+                if (-not (Test-InputGoesToApp $appPids $navPid)) { $blocked = $true; Write-L1 "in front is '$(Get-ForegroundTitle)', not the task app: nothing more sent for this step"; break }
                 if ($t.kind -eq 'paste') { if (Paste-Text $t.value) { Write-L1 "paste '$($t.value)'" } else { Write-L1 "paste '$($t.value)' -- the clipboard would not take it" } }
                 elseif ($t.kind -eq 'text') { Send-Text $t.value; Write-L1 "type '$($t.value)'" }
-                elseif (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 "keys not understood: $($t.value)" }
+                elseif (Send-Combo $t.value) { Write-L1 "keys $($t.value)" } else { Write-L1 (Get-ComboFailText $t.value) }
                 $acted = $true; Start-Sleep -Milliseconds 250
             }
         }
+        # Another app took the screen: end this run before anything more reaches it.
+        if ($blocked) { $outcome = 'interference'; Write-L1 "stopped: another app is in front of the task app"; break }
         # A step that only reports the task finished ("Done -- the smaller copy is saved as
         # small.png") is the model saying it is done. Answering "I can't find that" ended a finished
         # run as stuck (verification run, 2026-10-12).
         if (-not $acted -and -not $s.target_text -and @($a.seq).Count -eq 0 -and -not $a.scroll -and -not $a.areaClick -and
-            $s.instruction -match '(?i)\b(done|completed?|finished|already (?:done|saved|set|applied|in place)|nothing (?:else|more)|all set|is (?:now )?(?:saved|set|applied|in place|numbered))\b') {
+            $s.instruction -match '(?i)\b(done|completed?|finished|already (?:done|saved|set|applied|in place)|nothing (?:else|more)|all set|is (?:now )?(?:saved|set|applied|in place|numbered))\b|\u4EFB\u52A1\u5DF2?\u5B8C\u6210|\u5168\u90E8\u5B8C\u6210|\u5DF2\u7ECF?\u5B8C\u6210|\u5DF2\u4FDD\u5B58\u6210\u529F|\u65E0\u9700\u5176\u4ED6|\u4E0D\u9700\u8981\u5176\u4ED6') {
             $claimedDone = $true
             $verdict = Get-Verdict $task $work
             if ($verdict.success) { $outcome = 'success' } else { $outcome = 'claimed_done' }
@@ -491,10 +564,22 @@ function Invoke-L1Run($task, [int]$rep) {
         }
         if (-not $acted) {
             $cantFind++
-            if ($cantFind -gt 2) { $outcome = 'stuck'; break }
+            $maxCant = 2; if ($task.max_cant_find) { $maxCant = [int]$task.max_cant_find }   # a long guide can set more
+            if ($cantFind -gt $maxCant) { $outcome = 'stuck'; break }
             $say = "I can't find that on my screen."
             if ($a.unsupported) { $say = "I can't do that with the mouse. Is there another way?" }
             elseif ($s.target_text) { $say = "I can't find `"$($s.target_text)`" on my screen." }
+            # A Chinese task hears it in Chinese: the English line turned the model's answers to
+            # English for the rest of a zh run (tut-orca-lumenfil, 2026-12-06).
+            # The drag reply too: "I can't do that with the mouse" turned two zh runs to English (re-run, 2026-12-07).
+            if ($task.instruction -match '[\u4E00-\u9FFF]' -and $a.unsupported) {
+                $say = [regex]::Unescape('\u8FD9\u4E2A\u7528\u9F20\u6807\u505A\u4E0D\u4E86\uFF0C\u6709\u522B\u7684\u529E\u6CD5\u5417\uFF1F')
+            }
+            elseif ($task.instruction -match '[\u4E00-\u9FFF]') {
+                $zhCant = [string][char]0x5C4F + [char]0x5E55 + [char]0x4E0A + [char]0x627E + [char]0x4E0D + [char]0x5230
+                $say = $zhCant + [char]0x3002
+                if ($s.target_text) { $say = $zhCant + ' "' + $s.target_text + '"' + [char]0x3002 }
+            }
             Write-L1 ("persona: '$say' " + (Send-PanelText $navPid $say))
             continue
         }

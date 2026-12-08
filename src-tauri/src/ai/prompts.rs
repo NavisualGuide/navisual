@@ -681,11 +681,41 @@ impl ScriptCounts {
     }
 }
 
+/// `text` with its web addresses blanked out. An address is not written in the user's language:
+/// "试试这篇：https://www.howtogeek.com/749206/how-to-zip-and-unzip-files-on-windows-11/" counted 4
+/// Han characters against ~60 Latin letters, and "how" and "and" in the path read as English, so
+/// a Chinese session switched to English the moment a tutorial link was sent (live, 2026-12-07).
+/// An address runs from `http://`, `https://` or a word-initial `www.` to the next space or
+/// non-ASCII character (a Chinese sentence often glues one to a full-width colon).
+fn without_urls(text: &str) -> std::borrow::Cow<'_, str> {
+    // ASCII lowercasing keeps every byte offset, so `lower` indexes like `text`.
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("http://") && !lower.contains("https://") && !lower.contains("www.") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &lower[i..];
+        let word_start = text[..i].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric());
+        if rest.starts_with("http://") || rest.starts_with("https://") || (rest.starts_with("www.") && word_start) {
+            i += text[i..].find(|c: char| c.is_whitespace() || !c.is_ascii()).unwrap_or(text.len() - i);
+            out.push(' ');
+        } else {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Per-script letter counts. Shared by [`dominant_script_lang`] (which non-Latin script, if any)
-/// and [`is_language_sample`] (is the message a reliable language signal at all).
+/// and [`is_language_sample`] (is the message a reliable language signal at all). Web addresses
+/// are not counted ([`without_urls`]).
 fn count_scripts(text: &str) -> ScriptCounts {
     let mut c = ScriptCounts::default();
-    for ch in text.chars() {
+    for ch in without_urls(text).chars() {
         let u = ch as u32;
         if ch.is_ascii_alphabetic() || (0x00c0..=0x024f).contains(&u) {
             c.latin += 1;
@@ -770,7 +800,7 @@ fn looks_like_english(text: &str) -> bool {
         "dem", "sie", "bitte", "het", "een", "dit", "niet", "op", "ik", "o", "abra", "abre",
         "abrir", "ouvrez", "ouvrir", "apri",
     ];
-    let words: Vec<String> = text
+    let words: Vec<String> = without_urls(text)
         .split(|c: char| !c.is_alphabetic())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
@@ -853,11 +883,15 @@ is not."
         }
     }
     // (3) else the source text as a same-language exemplar. Cap the echo so a long pasted
-    // instruction doesn't bloat the tail — a prefix is enough of a language sample.
-    if src.is_empty() {
+    // instruction doesn't bloat the tail — a prefix is enough of a language sample. An address is
+    // no sample of anything, so the exemplar leaves it out, and a message that is only an address
+    // gives none.
+    let words = without_urls(src);
+    let words = words.trim();
+    if words.is_empty() {
         return String::new();
     }
-    let exemplar: String = src.chars().take(160).collect();
+    let exemplar: String = words.chars().take(160).collect();
     format!(
         "\n\nIMPORTANT — LANGUAGE LOCK: write EVERY instruction and the state_summary in the SAME \
 LANGUAGE as this message from the user, no matter what language appears in the screenshot, UI \
@@ -1270,6 +1304,26 @@ mod tests {
         // Kana disambiguates Japanese from Chinese even when kanji are present.
         assert_eq!(dominant_script_lang("ファイルを保存してください"), Some("ja"));
         assert_eq!(dominant_script_lang("just plain english"), None);
+    }
+
+    #[test]
+    fn a_web_address_is_no_sample_of_the_users_language() {
+        use super::{dominant_script_lang, is_language_sample, reply_language_directive, without_urls};
+        // Live 2026-12-07: this reply switched a Chinese session to English.
+        let zh = "试试这篇：https://www.howtogeek.com/749206/how-to-zip-and-unzip-files-on-windows-11/";
+        assert_eq!(dominant_script_lang(zh), Some("zh"));
+        assert!(is_language_sample(zh));
+        assert!(reply_language_directive(Some(zh), "", "auto").contains("Chinese"));
+        let task = "按这个教程带我连接打印机 https://support.example.com/how-to-add-a-printer?x=the";
+        assert!(reply_language_directive(None, task, "auto").contains("Chinese"));
+        // An English request with a link stays English; the link alone says nothing.
+        let en = "Follow this guide to zip the files: https://www.example.com/zip-guide";
+        assert!(reply_language_directive(None, en, "auto").contains("the user's language is English"));
+        assert!(!is_language_sample("https://www.howtogeek.com/how-to-zip-and-unzip-files/"));
+        assert!(reply_language_directive(None, "https://example.com/how-and-the-why", "auto").is_empty());
+        // `www.` only at the start of a word; text around an address is kept.
+        assert_eq!(without_urls("see www.a.com/x, then https://b.org/y 好"), "see   then   好");
+        assert_eq!(without_urls("awww.nice"), "awww.nice");
     }
 
     // H1 (harness-plan.md). Off is the production default and must send exactly what was sent

@@ -98,6 +98,9 @@ pub struct LocateOptions {
     /// are the only thing a person can click; and roots are restricted to windows that
     /// overlap this rect, so the screen the user did NOT share contributes nothing.
     pub screen_scope: Option<Rect>,
+    /// The target app's windows at locate time (`front`), filled by `locate` when a window is
+    /// pinned. Decides which candidates a dialog in front rules out.
+    pub app_windows: Option<super::front::AppWindows>,
 }
 
 /// B5 "wrong spot" veto for the deterministic passes: a result whose centre sits
@@ -117,8 +120,61 @@ pub fn locate(
     opts: &LocateOptions,
     pre_ocr: Option<(&[u8], Rect)>,
 ) -> Result<(Option<LocateResult>, LocateTrace)> {
+    // The target app's windows, read once: every pass is judged against the same picture.
+    let filled;
+    let opts = match opts.target_hwnd {
+        Some(h) if opts.app_windows.is_none() && opts.screen_scope.is_none() => {
+            let mut o = opts.clone();
+            o.app_windows = a11y::app_windows(h);
+            filled = o;
+            &filled
+        }
+        _ => opts,
+    };
     let (hit, mut trace) = locate_passes(target_text, opts, pre_ocr)?;
     if let Some(h) = &hit {
+        // A dialog of the target app in front (`front`). A11y judged its own candidates by the
+        // window each came from; the other passes are judged here: an adapter reads the main
+        // window, a popup element of the capture-time list and anything read from pixels is
+        // whatever is on top at its point.
+        if let Some(aw) = opts.app_windows.as_ref().filter(|aw| aw.front().is_some()) {
+            let own = match trace.final_decision {
+                FinalDecision::HitAdapter => Some(super::front::Own::Main),
+                FinalDecision::HitSelection => {
+                    let in_popup = opts
+                        .context_elements
+                        .as_ref()
+                        .zip(opts.selected_element_id)
+                        .and_then(|(els, id)| els.iter().find(|e| e.id == id))
+                        .is_some_and(|e| e.in_popup);
+                    Some(if in_popup {
+                        super::front::Own::Unknown
+                    } else {
+                        super::front::Own::Main
+                    })
+                }
+                FinalDecision::HitOcr | FinalDecision::HitTemplate => Some(super::front::Own::Unknown),
+                _ => None,
+            };
+            if let Some(own) = own {
+                let ai = if opts.bbox_decisive { opts.ai_bbox } else { None };
+                let verdict = aw.judge(super::front::centre(&h.bbox), own, ai);
+                log::info!(
+                    "[front] {target_text:?}: {:?} at {:?} {}; {}",
+                    trace.final_decision,
+                    h.bbox,
+                    verdict.reason(),
+                    aw.describe(ai)
+                );
+                if verdict != super::front::Verdict::Keep {
+                    trace.final_decision = FinalDecision::RejectedUncorroborated {
+                        detail: format!("front window: {}", verdict.reason()),
+                    };
+                    trace.final_bbox = None;
+                    return Ok((None, trace));
+                }
+            }
+        }
         let text_hit = match trace.final_decision {
             FinalDecision::HitA11y => h.role == "Text",
             FinalDecision::HitOcr => !trace
@@ -147,8 +203,106 @@ pub fn locate(
             trace.final_bbox = None;
             return Ok((None, trace));
         }
+        // A small control found by a name that is not its own (`a11y::borrowed_toggle_label`):
+        // the name search or the model's pick reached it through a label that belongs to other
+        // text. Kept when the target is the control's real label (the text beside it).
+        if matches!(trace.final_decision, FinalDecision::HitA11y | FinalDecision::HitSelection)
+            && h.role != "Text"
+            && h.bbox.width <= 32
+            && h.bbox.height <= 32
+        {
+            if let Some(label) = a11y::borrowed_toggle_label(h.bbox, &h.name) {
+                let (t, l) = (target_text.trim().to_lowercase(), label.to_lowercase());
+                // Kept when the target names the label (or its start: "Can't find vendor"), not
+                // when it is a word inside it ("Vendor" is the caption above, not this checkbox).
+                if !(t.contains(&l) || (!t.is_empty() && l.starts_with(&t))) {
+                    log::info!(
+                        "[locate] {target_text:?}: {} {:?} is named {:?}, but the text beside it reads {:?}; a borrowed name -- left to the hint",
+                        h.role,
+                        h.bbox,
+                        h.name,
+                        label
+                    );
+                    trace.final_decision = FinalDecision::RejectedUncorroborated {
+                        detail: format!("borrowed name: {:?} sits beside {:?}", h.name, label),
+                    };
+                    trace.final_bbox = None;
+                    return Ok((None, trace));
+                }
+            }
+        }
+        let toggle = matches!(opts.role.as_deref(), Some("checkbox" | "radio"));
+        // A toggle found by name, away from the model's box: in a dialog that names each toggle
+        // after the text before it, the name search lands on the neighbouring toggle (the second
+        // radio for "Create Based on Current Filament"). Toggles sit in tight rows, so a hit
+        // wholly outside the box is the wrong one far more often than the model's box is off by
+        // a whole row. Only small controls: a big element found by name is not a neighbour.
+        if toggle
+            && matches!(trace.final_decision, FinalDecision::HitA11y)
+            && h.role != "Text"
+            && h.bbox.width <= 40
+            && h.bbox.height <= 40
+            && ai.is_some_and(|a| wholly_apart(&h.bbox, &a))
+        {
+            log::info!(
+                "[locate] {target_text:?}: {} {:?} lies outside the model's box {:?} for a {:?}; a neighbouring toggle -- left to the hint",
+                h.role,
+                h.bbox,
+                ai,
+                opts.role
+            );
+            trace.final_decision = FinalDecision::RejectedUncorroborated {
+                detail: format!(
+                    "neighbouring toggle: {} outside the model's box for a {}",
+                    h.role,
+                    opts.role.as_deref().unwrap_or("toggle")
+                ),
+            };
+            trace.final_bbox = None;
+            return Ok((None, trace));
+        }
+        // The text of a checkbox or radio is often its own element, the box another (OrcaSlicer's
+        // web dialogs; the accessibility tree names the box after something else entirely), so
+        // the pointer framed the words and a click there did nothing. Frame the box as well: the
+        // box sits to the left of its text in nearly every UI, and where it does not the frame
+        // only takes in a little empty space.
+        if toggle && text_hit {
+            let wide = include_toggle_box(h.bbox, ai);
+            if wide != h.bbox {
+                log::info!("[locate] {target_text:?}: toggle text {:?} widened to {:?} to take in its box", h.bbox, wide);
+                let mut h = h.clone();
+                h.bbox = wide;
+                trace.final_bbox = Some(wide);
+                return Ok((Some(h), trace));
+            }
+        }
     }
     Ok((hit, trace))
+}
+
+/// No pixel in common.
+fn wholly_apart(a: &Rect, b: &Rect) -> bool {
+    a.x + a.width as i32 <= b.x
+        || b.x + b.width as i32 <= a.x
+        || a.y + a.height as i32 <= b.y
+        || b.y + b.height as i32 <= a.y
+}
+
+/// The text of a checkbox or radio, widened leftward to take in the box: by about a box's width
+/// (1.6x the text height, the box being roughly as tall as the text), and further when the
+/// model's own box on the same row starts further left. Never moves the right edge.
+fn include_toggle_box(text: Rect, ai: Option<Rect>) -> Rect {
+    let reach = (text.height as f32 * 1.6).round() as i32;
+    let mut left = text.x - reach;
+    if let Some(a) = ai {
+        let same_row = a.y < text.y + text.height as i32 && text.y < a.y + a.height as i32;
+        if same_row && a.x < left && text.x - a.x <= reach * 3 {
+            left = a.x;
+        }
+    }
+    let right = text.x + text.width as i32;
+    // A box is often a couple of pixels taller than the text beside it.
+    Rect { x: left, y: text.y - 2, width: (right - left) as u32, height: text.height + 4 }
 }
 
 /// Whether a text match is the LABEL of the thing the model asked for rather than the thing: its
@@ -243,9 +397,25 @@ fn locate_passes(
         // B5: a re-locate must not re-accept a spot the user already rejected —
         // selection is deterministic, so without this veto a retry would resolve
         // the same element again. Falls through to the four-pass pipeline.
+        let trusted_box = if opts.bbox_decisive { opts.ai_bbox } else { None };
         let sel_hit = match sel_hit {
             Some(r) if rejected_by_avoid(&r.bbox, &opts.avoid_bboxes) => {
                 sel_trace.detail = format!("{} — vetoed: user rejected this spot", sel_trace.detail);
+                None
+            }
+            // The model's id and its own box disagree outright. OrcaSlicer's Create Filament
+            // dialog names each checkbox and radio after the text BEFORE it (the checkbox under
+            // Vendor is "Vendor", the first radio "Filament Preset", the second "Create Based on
+            // Current Filament"), so a name-checked id put the pointer on the checkbox for "type
+            // into Vendor" and on the wrong radio for the radios: 54 such pointers in the logs,
+            // and the L1 follower toggled the two radios for twenty turns. The box is the
+            // independent witness; the passes below get the step instead.
+            Some(r) if trusted_box.is_some_and(|ai| wholly_apart(&r.bbox, &ai)) => {
+                sel_trace.detail = format!(
+                    "{} — vetoed: element {:?} lies wholly outside the model's box {:?}",
+                    sel_trace.detail, r.bbox, trusted_box
+                );
+                log::info!("[locate] selection {target_text:?}: {}", sel_trace.detail);
                 None
             }
             other => other,
@@ -645,8 +815,17 @@ fn locate_passes(
     // title "Save" x7 and a Word body "2" far from the footer number -- wrong; Blender's outliner
     // "Cylinder" x3 with the box on the 3D object -- either selects it; one GIMP "Cancel" unknown.
     // The hits it leaves alone sit inside a wide box (a row, a field) with an anchor.
+    // An anchor waives that vote only when it sides with the hit: one nearer the model's box
+    // than the hit vouches for the box (OrcaSlicer's two Cancels, 2026-12-06; see
+    // `ocr::anchor_sides_with_box`).
+    let anchor_for_hit = near_anchor
+        && !ai_bbox_img.is_some_and(|ab| {
+            opts.nearby_text
+                .as_deref()
+                .is_some_and(|a| ocr::anchor_sides_with_box(&hit.bbox, &ab, a, target_text, &results))
+        });
     let ai_bbox_disagrees = opts.bbox_decisive
-        && !near_anchor
+        && !anchor_for_hit
         && !near_ai_bbox_raw
         && ai_bbox_img
             .map(|ab| outside_ai_bbox(hit.bbox, ab, img_w, img_h))
@@ -1412,6 +1591,34 @@ fn uia_snap_plausible(er: &Rect, ocr: &Rect, crop: &Rect) -> bool {
 mod tests {
     use super::*;
 
+    /// OrcaSlicer's Create Filament dialog, founder's test 2026-12-07: the checkbox named
+    /// "Vendor" against the model's box on the Vendor input, and the radio named "Filament
+    /// Preset" against its box on the preset dropdown. Both wholly apart.
+    #[test]
+    fn a_pick_away_from_the_models_box_is_apart() {
+        assert!(wholly_apart(&r(648, 497, 19, 19), &r(647, 463, 202, 30)));
+        assert!(wholly_apart(&r(663, 663, 19, 19), &r(655, 697, 310, 34)));
+        // A sloppy box that still touches the right element is not apart (Calc's Data menu).
+        assert!(!wholly_apart(&r(368, 91, 41, 21), &r(339, 96, 37, 20)));
+    }
+
+    #[test]
+    fn a_toggles_text_is_widened_to_take_in_its_box() {
+        // Label "Can't find vendor I want" at (671,498) 150x17; its box is at 648..667.
+        let w = include_toggle_box(r(671, 498, 150, 17), None);
+        assert!(w.x <= 648, "{w:?}");
+        assert_eq!(w.x + w.width as i32, 671 + 150);
+        assert!(w.y <= 497 && w.y + w.height as i32 >= 516, "{w:?}");
+        // The model's box on the same row reaching further left is followed.
+        let w = include_toggle_box(r(671, 498, 150, 17), Some(r(630, 495, 32, 22)));
+        assert_eq!(w.x, 630);
+        // ...but not a box on another row, nor one far off to the left.
+        let w = include_toggle_box(r(671, 498, 150, 17), Some(r(600, 440, 32, 22)));
+        assert_eq!(w.x, 671 - 27);
+        let w = include_toggle_box(r(671, 498, 150, 17), Some(r(400, 495, 32, 22)));
+        assert_eq!(w.x, 671 - 27);
+    }
+
     /// The 2026-10-25 trace: #44 "全部更改" picked from the list, nothing at its point, no
     /// element of that name among the 96 the live search enumerated, the probe empty.
     fn gone_trace() -> LocateTrace {
@@ -1542,15 +1749,22 @@ mod tests {
     #[test]
     #[ignore = "reads a live window; run by name"]
     fn live_locate_in_a_window() {
-        let title = std::env::var("NAVISUAL_LIVE_TITLE").expect("NAVISUAL_LIVE_TITLE");
         let target = std::env::var("NAVISUAL_LIVE_TARGET").expect("NAVISUAL_LIVE_TARGET");
-        let hwnd = crate::capture::find_window_by_title(&title, "").expect("no window with that title");
+        // NAVISUAL_LIVE_HWND (decimal) names the window outright; a title can match another app's.
+        let hwnd = match std::env::var("NAVISUAL_LIVE_HWND").ok().and_then(|h| h.trim().parse::<usize>().ok()) {
+            Some(h) => h,
+            None => {
+                let title = std::env::var("NAVISUAL_LIVE_TITLE").expect("NAVISUAL_LIVE_TITLE or _HWND");
+                crate::capture::find_window_by_title(&title, "").expect("no window with that title")
+            }
+        };
         let ai_bbox = std::env::var("NAVISUAL_LIVE_BBOX").ok().map(|b| {
             let p: Vec<i32> = b.split(',').map(|s| s.trim().parse().unwrap()).collect();
             Rect { x: p[0], y: p[1], width: p[2] as u32, height: p[3] as u32 }
         });
         let opts = LocateOptions {
             role: std::env::var("NAVISUAL_LIVE_ROLE").ok().filter(|r| !r.is_empty()),
+            nearby_text: std::env::var("NAVISUAL_LIVE_NEARBY").ok().filter(|r| !r.is_empty()),
             ai_bbox,
             bbox_decisive: true,
             a11y_timeout_ms: 500,
@@ -1558,9 +1772,16 @@ mod tests {
             target_hwnd: Some(hwnd),
             ..Default::default()
         };
+        if let Some(aw) = a11y::app_windows(hwnd) {
+            println!("\n[live] {}", aw.describe(ai_bbox));
+            for w in &aw.stack {
+                println!("[live]   {:#x} {:?} caption={} owned={} enabled={}", w.hwnd, w.rect, w.caption, w.owned, w.enabled);
+            }
+        }
         let t = std::time::Instant::now();
         let (hit, trace) = locate(&target, &opts, None).expect("locate");
         println!("\n[live] '{target}' -> {:?} in {} ms", hit.map(|h| (h.bbox, h.role)), t.elapsed().as_millis());
+        println!("[live] final {:?}", trace.final_decision);
         println!("[live] {}", serde_json::to_string(&trace).unwrap_or_default());
     }
 
