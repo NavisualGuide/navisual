@@ -864,7 +864,7 @@ fn locate_passes(
         near_ai_bbox,
         opts.icon_target,
         content_role_requested,
-    ) && !(ai_bbox_disagrees && role_kind != RoleKind::Interactive);
+    ) && !disagreement_vetoes(role_kind, isolation_ok, ai_bbox_disagrees);
     ocr_trace.corroboration = Some(Corroboration {
         uia_control_type,
         uia_interactive,
@@ -1198,6 +1198,17 @@ fn outside_ai_bbox(hit: (i32, i32, u32, u32), ab: (i32, i32, u32, u32), img_w: u
     let (x0, y0) = (ab.0 as f32 - margin, ab.1 as f32 - margin);
     let (x1, y1) = (ab.0 as f32 + ab.2 as f32 + margin, ab.1 as f32 + ab.3 as f32 + margin);
     !(x0..=x1).contains(&cx) || !(y0..=y1).contains(&cy)
+}
+
+/// A trusted model's box far from the OCR hit, with no anchor siding with the hit, vetoes it --
+/// except on an interactive control whose label the word is. An interactive control is not proof
+/// on its own when the word is only a small part of its line: the founder's Start menu,
+/// 2026-12-08, target "Settings" boxed at the gear by the user's name, and OCR's only "settings,"
+/// was the search box's "Search for apps, settings, and documents" (isolation 0.19 of 42) at the
+/// other end of the menu. The search box is a Button, so the pointer went there. Across every
+/// locate log on this machine (2,095 rows, 666 OCR hits) that was the only hit this refuses.
+fn disagreement_vetoes(role: RoleKind, isolation_ok: bool, ai_bbox_disagrees: bool) -> bool {
+    ai_bbox_disagrees && (role != RoleKind::Interactive || !isolation_ok)
 }
 
 /// UIA role family under the OCR match, for the corroboration decision.
@@ -2061,6 +2072,21 @@ mod tests {
         // An interactive UIA control under the point stays authoritative for icon targets too
         // (a labelled toolbar button is a real hit even when the target was tagged as an icon).
         assert!(corroboration_accept(RoleKind::Interactive, false, false, false, false, true, false));
+    }
+
+    #[test]
+    fn a_word_inside_a_long_control_label_far_from_the_box_is_refused() {
+        use super::{disagreement_vetoes, RoleKind};
+        // Start menu 2026-12-08: "settings," in the search box's placeholder, the box on the gear.
+        assert!(disagreement_vetoes(RoleKind::Interactive, false, true));
+        // A control whose label the word is keeps its standing even against the box.
+        assert!(!disagreement_vetoes(RoleKind::Interactive, true, true));
+        // Off an interactive control, disagreement vetoes as before.
+        assert!(disagreement_vetoes(RoleKind::Content, true, true));
+        assert!(disagreement_vetoes(RoleKind::Unknown, true, true));
+        // No disagreement, no veto.
+        assert!(!disagreement_vetoes(RoleKind::Interactive, false, false));
+        assert!(!disagreement_vetoes(RoleKind::Content, false, false));
     }
 
     #[test]

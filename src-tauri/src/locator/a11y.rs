@@ -307,6 +307,18 @@ fn center_outside_expanded(b: Rect, ai: Rect) -> bool {
         || cy > (ai.y + ai.height as i32) as f32 + pad_y
 }
 
+/// The best name match is a static `Text` while the model asked for a control of a known type,
+/// and the two boxes do not touch: the label is likely a heading or caption that happens to begin
+/// with the control's name, and the control itself is at the model's box under another name.
+fn label_apart_from_box(best: &LocateResult, desired_ct: Option<ControlType>, ai: Rect) -> bool {
+    let b = best.bbox;
+    let apart = b.x + b.width as i32 <= ai.x
+        || ai.x + ai.width as i32 <= b.x
+        || b.y + b.height as i32 <= ai.y
+        || ai.y + ai.height as i32 <= b.y;
+    desired_ct.is_some_and(|ct| ct != ControlType::Text) && best.role == "Text" && apart
+}
+
 /// Find a Button inside a composite item (the close X is a child of a browser TabItem, not
 /// reachable by walking up from a point on the tab body). Returns the first Button descendant,
 /// preferring one whose name mentions "close". Control-type id 50000 = Button.
@@ -2562,9 +2574,25 @@ pub fn find_element(
     // beats wrong pointer"; live Krita 2026-07-13: target "Layers", only surviving candidate
     // the menubar's singular "Layer" 1,650 px from a correct trusted bbox — kept back then,
     // pointer landed on the menu bar; OCR would have read the docker title at the right spot).
+    //
+    // A static label standing in for a control is the second case worth a probe, near or far:
+    // Settings > Default apps > Google Chrome, 2026-12-08 -- target button "Set default", boxed
+    // on the button; the only names the regex matched were the heading "Set default file types
+    // or link types" (Text, Group, List), and the Text's centre sat just inside the box grown
+    // threefold, so the pointer went on the heading. The probe stands at the box, so it only
+    // wins with a control of the asked-for role that agrees by name; else the label stands.
     if opts.bbox_decisive {
         if let Some(ai) = opts.ai_bbox {
-            if center_outside_expanded(candidates[0].bbox, ai) {
+            let far = center_outside_expanded(candidates[0].bbox, ai);
+            let label_for_control = !far && label_apart_from_box(&candidates[0], desired_ct, ai);
+            if far || label_for_control {
+                if label_for_control {
+                    log::info!(
+                        "[a11y] {target_text:?}: best match is the label {:?} at {:?}, apart from the model's box -- probing the box",
+                        candidates[0].name,
+                        candidates[0].bbox
+                    );
+                }
                 let (probe_hit, mut probe) = ai_bbox_probe(&automation, ai, desired_ct);
                 // A name match far away is not to be traded for a control that does not agree
                 // with the target at all (rule 14).
@@ -2578,7 +2606,14 @@ pub fn find_element(
                             role: c.role.clone(),
                             bbox: (c.bbox.x, c.bbox.y, c.bbox.width, c.bbox.height),
                             selected: false,
-                            reject_reason: Some("far from AI bbox — probe preferred".to_string()),
+                            reject_reason: Some(
+                                if far {
+                                    "far from AI bbox — probe preferred"
+                                } else {
+                                    "a label apart from the AI bbox — probe preferred"
+                                }
+                                .to_string(),
+                            ),
                         });
                     }
                     trace.candidates.push(A11yCandidate {
@@ -2591,7 +2626,7 @@ pub fn find_element(
                     trace.elapsed_ms = started.elapsed().as_millis() as u32;
                     return Ok((Some(hit), trace));
                 }
-                if !winner_anchored {
+                if far && !winner_anchored {
                     for c in &candidates {
                         trace.candidates.push(A11yCandidate {
                             name: c.name.clone(),
@@ -3656,6 +3691,37 @@ mod probe_name_tests {
         assert!(probe_name_agrees("Updated+Estimate (1).PDF", Some("Updated+Estimate (1).PDF")));
         // Short Latin targets are not matched inside longer words.
         assert!(!probe_name_agrees("OK", Some("Bookmarks")));
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::{label_apart_from_box, ControlType};
+    use crate::capture::Rect;
+    use crate::locator::LocateResult;
+
+    fn found(role: &str, x: i32, y: i32, width: u32, height: u32) -> LocateResult {
+        LocateResult { bbox: Rect { x, y, width, height }, name: "label".into(), role: role.into(), confidence: 1.0 }
+    }
+
+    /// Settings > Default apps, 2026-12-08, and the OrcaSlicer rows of the same shape.
+    #[test]
+    fn a_label_apart_from_the_box_of_a_control_is_probed() {
+        let ai = Rect { x: 1100, y: 201, width: 127, height: 35 };
+        let heading = found("Text", 395, 284, 851, 20);
+        assert!(label_apart_from_box(&heading, Some(ControlType::Button), ai), "Set default -> the heading below the button");
+        // OrcaSlicer: the box on the check box square, the label right of it.
+        let ai = Rect { x: 631, y: 478, width: 28, height: 20 };
+        let label = found("Text", 661, 479, 150, 17);
+        assert!(label_apart_from_box(&label, Some(ControlType::CheckBox), ai));
+        // A label the box touches stands: the model may have boxed the label itself.
+        let ai = Rect { x: 650, y: 478, width: 40, height: 20 };
+        assert!(!label_apart_from_box(&label, Some(ControlType::CheckBox), ai));
+        // Not a label, no role asked for, or a heading asked for: nothing to probe for.
+        let ai = Rect { x: 1100, y: 201, width: 127, height: 35 };
+        assert!(!label_apart_from_box(&found("Button", 395, 284, 851, 20), Some(ControlType::Button), ai));
+        assert!(!label_apart_from_box(&heading, None, ai));
+        assert!(!label_apart_from_box(&heading, Some(ControlType::Text), ai));
     }
 }
 
