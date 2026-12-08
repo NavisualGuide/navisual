@@ -77,19 +77,21 @@ pub(super) fn read(n: usize, bytes: &[u8], ocr_hint: Option<&str>) -> Result<Opt
     )];
     for (i, k) in kept.iter().enumerate() {
         let (fw, fh) = k.frame.dimensions();
-        let (bw, bh) = images::fit(fw, fh, images::OCR_SIDE, 2.0);
-        let big = image::imageops::resize(&k.frame, bw, bh, image::imageops::FilterType::CatmullRom);
-        let lines = images::ocr_lines(&big, ocr_hint)?;
+        let to1000 = |v: u32, of: u32| ((v as f64 / of as f64) * 1000.0).round() as u32;
         match k.change {
             None => {
                 text.push(format!("Frame {}:", i + 1));
+                let lines = read_text(&k.frame, [0, 0, fw, fh], ocr_hint)?;
                 text.extend(lines.iter().map(|l| format!("  {l}")));
             }
             Some(c) => {
-                let to1000 = |v: u32, of: u32| ((v as f64 / of as f64) * 1000.0).round() as u32;
                 let b = [to1000(c[0], fw), to1000(c[1], fh), to1000(c[2], fw), to1000(c[3], fh)];
                 text.push(format!("Frame {}, changed in [{},{},{},{}]:", i + 1, b[0], b[1], b[2], b[3]));
-                let inside: Vec<String> = lines
+                // Only the part that changed is read, with a margin so a line crossing its edge
+                // is read whole: OCR is most of an animation's time.
+                let m = fw.max(fh) / 30;
+                let area = [c[0].saturating_sub(m), c[1].saturating_sub(m), (c[2] + m).min(fw), (c[3] + m).min(fh)];
+                let inside: Vec<String> = read_text(&k.frame, area, ocr_hint)?
                     .iter()
                     .filter(|l| l.b[0] < b[2] && l.b[2] > b[0] && l.b[1] < b[3] && l.b[3] > b[1])
                     .map(|l| format!("  {l}"))
@@ -105,6 +107,27 @@ pub(super) fn read(n: usize, bytes: &[u8], ocr_hint: Option<&str>) -> Result<Opt
     let jpeg = images::send_jpeg(&sheet)?;
     log::debug!("[tutorial] picture {n}: an animation, {} of {total} frames kept", kept.len());
     Ok(Some(Picture { n, width: sw, height: sh, jpeg, text }))
+}
+
+/// The OCR lines in `area` of `frame` (`[x0,y0,x1,y1]` in its pixels), read at up to twice
+/// their size, with their boxes in the whole frame's 0-1000 space.
+fn read_text(frame: &RgbaImage, area: [u32; 4], ocr_hint: Option<&str>) -> Result<Vec<images::OcrLine>> {
+    let (fw, fh) = frame.dimensions();
+    let (aw, ah) = (area[2] - area[0], area[3] - area[1]);
+    if aw < 8 || ah < 8 {
+        return Ok(Vec::new());
+    }
+    let part = image::imageops::crop_imm(frame, area[0], area[1], aw, ah).to_image();
+    let (bw, bh) = images::fit(aw, ah, images::OCR_SIDE, 2.0);
+    let big = image::imageops::resize(&part, bw, bh, image::imageops::FilterType::CatmullRom);
+    let back = |v: u32, from: u32, span: u32, of: u32| (((from as f64 + v as f64 / 1000.0 * span as f64) / of as f64) * 1000.0).round() as u32;
+    Ok(images::ocr_lines(&big, ocr_hint)?
+        .into_iter()
+        .map(|mut l| {
+            l.b = [back(l.b[0], area[0], aw, fw), back(l.b[1], area[1], ah, fh), back(l.b[2], area[0], aw, fw), back(l.b[3], area[1], ah, fh)];
+            l
+        })
+        .collect())
 }
 
 fn thumb(frame: &RgbaImage) -> RgbaImage {

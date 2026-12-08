@@ -375,6 +375,15 @@ fn recognize(engine: OcrEngine, image_bytes: &[u8]) -> Result<(Vec<OcrResult>, S
         .join()
         .map_err(|e| anyhow!("RecognizeAsync await: {e}"))?;
 
+    // Windows reports the text's tilt and gives word boxes in the straightened image. Screens
+    // are never tilted, but a small crop of a few short lines can be read as one (-4.6 degrees
+    // on a cropped menu, 2026-12-07), and its boxes then drift along the column; turned back
+    // here, they land on the text again.
+    let angle = ocr.TextAngle().ok().and_then(|a| a.Value().ok()).unwrap_or(0.0);
+    let (bw, bh) = (bitmap.PixelWidth().unwrap_or(0), bitmap.PixelHeight().unwrap_or(0));
+    if angle.abs() > 0.01 {
+        log::debug!("[ocr] text read as tilted {angle:.1} degrees in a {bw}x{bh} image; boxes turned back");
+    }
     let mut out = Vec::new();
     let lines = ocr.Lines().map_err(|e| anyhow!("Lines: {e}"))?;
     for line in lines {
@@ -384,13 +393,34 @@ fn recognize(engine: OcrEngine, image_bytes: &[u8]) -> Result<(Vec<OcrResult>, S
             let (Ok(r), Ok(t)) = (word.BoundingRect(), word.Text()) else {
                 continue;
             };
-            let bbox = (r.X as i32, r.Y as i32, r.Width.max(0.0) as u32, r.Height.max(0.0) as u32);
+            let bbox = untilt((r.X, r.Y, r.Width.max(0.0), r.Height.max(0.0)), angle, bw, bh);
             parts.push((t.to_string(), bbox));
         }
         out.extend(line_results(&parts));
     }
 
     Ok((out, recognizer))
+}
+
+/// A word box Windows OCR gave in the straightened image, as a box in the image itself: its
+/// corners turned by `angle` (OCR's `TextAngle`, degrees) about the image's centre, and the box
+/// around them. Unchanged when the text was read as level.
+fn untilt(r: (f32, f32, f32, f32), angle: f64, w: i32, h: i32) -> PxBox {
+    let (x, y, bw, bh) = r;
+    if angle.abs() <= 0.01 {
+        return (x as i32, y as i32, bw as u32, bh as u32);
+    }
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let corners = [(x, y), (x + bw, y), (x, y + bh), (x + bw, y + bh)].map(|(px, py)| {
+        let (dx, dy) = (px as f64 - cx, py as f64 - cy);
+        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+    });
+    let x0 = corners.iter().map(|c| c.0).fold(f64::MAX, f64::min);
+    let y0 = corners.iter().map(|c| c.1).fold(f64::MAX, f64::min);
+    let x1 = corners.iter().map(|c| c.0).fold(f64::MIN, f64::max);
+    let y1 = corners.iter().map(|c| c.1).fold(f64::MIN, f64::max);
+    (x0.round() as i32, y0.round() as i32, (x1 - x0).round().max(0.0) as u32, (y1 - y0).round().max(0.0) as u32)
 }
 
 // ---------- `find_text` matcher ----------
@@ -1008,6 +1038,19 @@ fn sequence_ratio(a: &str, b: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Measured 2026-12-07: a 492x404 crop of a menu read as tilted -4.6 degrees put the first
+    /// item's corner at (57.6, 34) and the fifth's at (35, 297); the whole frame, read level,
+    /// puts both at x 45, y 49 and 313 in the crop.
+    #[test]
+    fn a_box_read_as_tilted_is_turned_back() {
+        let near = |b: PxBox, x: i32, y: i32| (b.0 - x).abs() <= 2 && (b.1 - y).abs() <= 2;
+        let first = untilt((57.6, 34.0, 0.0, 0.0), -4.6, 492, 404);
+        let fifth = untilt((35.0, 297.0, 0.0, 0.0), -4.6, 492, 404);
+        assert!(near(first, 45, 49), "{first:?}");
+        assert!(near(fifth, 45, 313), "{fifth:?}");
+        assert_eq!(untilt((10.4, 20.0, 30.0, 8.0), 0.0, 100, 100), (10, 20, 30, 8));
+    }
 
     fn tags(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
