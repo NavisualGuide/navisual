@@ -626,7 +626,10 @@ impl Walker<'_> {
             .or_else(|| get("src").filter(|v| usable(v)).map(str::to_string));
         let Some(src) = src else { return };
         let Ok(url) = self.base.join(&src) else { return };
-        if !matches!(url.scheme(), "http" | "https") || url.path().to_ascii_lowercase().ends_with(".svg") {
+        // A picture on disk only for a file read from disk (`file`), which reads it from its own
+        // folder; a page from the web never names one.
+        let local = url.scheme() == "file" && self.base.scheme() == "file";
+        if !(matches!(url.scheme(), "http" | "https") || local) || url.path().to_ascii_lowercase().ends_with(".svg") {
             return;
         }
         let dim = |k: &str, dk: &str| get(k).or_else(|| get(dk)).and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());

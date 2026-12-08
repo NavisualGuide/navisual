@@ -1538,8 +1538,24 @@ pub fn pick_folder(start_in: Option<PathBuf>) -> Option<PathBuf> {
 /// The mirror of `pick_folder`, for the other direction of §6: opening an exported session.
 /// Single-select, because opening one is a one-at-a-time act where an export writes the
 /// whole set.
-#[cfg(windows)]
 pub fn pick_file(start_in: Option<PathBuf>, extension: &str) -> Option<PathBuf> {
+    pick_file_of(start_in, &format!("Navisual session (.{extension})"), &[extension], None)
+}
+
+/// The same dialog, offering every file with one of `extensions` under one `label` (a tutorial
+/// file, plan 4.3: the label comes translated from the panel).
+///
+/// The panel is the dialog's owner: the panel stays on top of other windows, and an unowned
+/// dialog opened under it with its Open and Cancel buttons hidden behind the panel (seen
+/// 2026-12-08). `remember_as` gives the dialog its own last folder; without it Windows shares one
+/// per app, and the tutorial picker opened in the session-export folder, listing sessions.
+#[cfg(windows)]
+pub fn pick_file_of(
+    start_in: Option<PathBuf>,
+    label: &str,
+    extensions: &[&str],
+    remember_as: Option<u128>,
+) -> Option<PathBuf> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -1551,7 +1567,9 @@ pub fn pick_file(start_in: Option<PathBuf>, extension: &str) -> Option<PathBuf> 
         SIGDN_FILESYSPATH,
     };
 
-    let extension = extension.to_string();
+    let pattern = extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
+    let label = format!("{label} ({})", extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", "));
+    let owner = crate::capture::own_panel_hwnd();
     // Same STA thread as the folder picker, for the same reason (see above).
     let handle = std::thread::spawn(move || -> Vec<PathBuf> {
         let mut out = Vec::new();
@@ -1561,12 +1579,8 @@ pub fn pick_file(start_in: Option<PathBuf>, extension: &str) -> Option<PathBuf> 
                 log::warn!("[sessions] CoInitializeEx for the file picker failed: {hr:?}");
                 return out;
             }
-            let pattern: Vec<u16> =
-                format!("*.{extension}").encode_utf16().chain(std::iter::once(0)).collect();
-            let label: Vec<u16> = format!("Navisual session (.{extension})")
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let pattern: Vec<u16> = pattern.encode_utf16().chain(std::iter::once(0)).collect();
+            let label: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
             let filters = [COMDLG_FILTERSPEC {
                 pszName: PCWSTR(label.as_ptr()),
                 pszSpec: PCWSTR(pattern.as_ptr()),
@@ -1579,6 +1593,9 @@ pub fn pick_file(start_in: Option<PathBuf>, extension: &str) -> Option<PathBuf> 
                     .SetOptions(dialog.GetOptions().ok()? | FOS_FILEMUSTEXIST)
                     .ok()?;
                 let _ = dialog.SetFileTypes(&filters);
+                if let Some(g) = remember_as {
+                    let _ = dialog.SetClientGuid(&windows::core::GUID::from_u128(g));
+                }
                 if let Some(dir) = start_in.as_ref().filter(|d| d.exists()) {
                     let wide: Vec<u16> =
                         dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
@@ -1593,7 +1610,8 @@ pub fn pick_file(start_in: Option<PathBuf>, extension: &str) -> Option<PathBuf> 
                 }
                 // A cancelled dialog is an Err here, which is the normal path, not a
                 // failure worth logging.
-                dialog.Show(None).ok()?;
+                let owner = owner.map(|h| windows::Win32::Foundation::HWND(h as *mut core::ffi::c_void));
+                dialog.Show(owner).ok()?;
                 let items = dialog.GetResults().ok()?;
                 for i in 0..items.GetCount().ok()? {
                     if let Ok(item) = items.GetItemAt(i) {
@@ -1626,7 +1644,7 @@ pub fn pick_folder(_start_in: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-pub fn pick_file(_start_in: Option<PathBuf>, _extension: &str) -> Option<PathBuf> {
+pub fn pick_file_of(_start_in: Option<PathBuf>, _label: &str, _extensions: &[&str], _remember_as: Option<u128>) -> Option<PathBuf> {
     None
 }
 

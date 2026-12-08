@@ -9,6 +9,7 @@ See the LICENSE file in the root of this repository for complete details.
   import { getVersion } from "@tauri-apps/api/app";
   import { register, unregister, unregisterAll } from "@tauri-apps/plugin-global-shortcut";
   import { getCurrentWindow, currentMonitor } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { LogicalSize, LogicalPosition, PhysicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
   import { listen, emitTo } from "@tauri-apps/api/event";
   import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -368,8 +369,13 @@ See the LICENSE file in the root of this repository for complete details.
   let tutorialExpanded = $state(false);
   // A new task named a page off the known list: asked before anything is sent (plan 3.5), so
   // no request is spent and the first step never comes before the tutorial.
-  // A page pasted into the task box (plan 4.2), held by the backend until the message goes.
-  let pastedPage = $state<{ title: string | null; host: string; chars: number; pictures: number } | null>(null);
+  // A page pasted into the task box (plan 4.2) or a file attached with 📎 or dropped on the
+  // panel (plan 4.3), held by the backend until the message goes. `file` is set for a file.
+  let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number } | null>(null);
+  // A file is being dragged over the panel: the drop hint shows.
+  let dragActive = $state(false);
+  // Removed with the panel, so a reloaded panel never handles one drop twice.
+  let stopDragDrop: (() => void) | null = null;
   let tutorialAsk = $state<{ host: string; task: string; isReply: boolean; userEntryId: number; prevPhase: AppPhase } | null>(null);
   // From the page being fetched until its digest is back: the thinking line says so.
   let tutorialReading = $state(false);
@@ -549,6 +555,9 @@ See the LICENSE file in the root of this repository for complete details.
     if (!settingsForm.task_suggestions || suggestions.length === 0) return;
     if (phase === "needs_input" || phase === "thinking") return;
     if (task.trim() && !prefillActive) return;
+    // An attached page or file is the task: a guess about the app in front would go out beside
+    // it (seen 2026-12-08: the guess came back when another window took the front).
+    if (pastedPage) return;
     taskSuggestions = suggestions.slice(0, 3);
     task = taskSuggestions[0];
     prefillActive = true;
@@ -3345,6 +3354,11 @@ See the LICENSE file in the root of this repository for complete details.
     pinned_window_minimized: "err.pinnedWindowMinimized",
     stream_stalled: "err.streamStalled",
     stream_runaway: "err.streamRunaway",
+    file_unsupported: "err.fileUnsupported",
+    file_old_office: "err.fileOldOffice",
+    file_too_large: "err.fileTooLarge",
+    file_unreadable: "err.fileUnreadable",
+    file_no_text: "err.fileNoText",
   };
   // Nothing was open to guide. Not an error to report -- a scope to offer. One helper so
   // the three callers cannot drift (rule 18); each passes what to re-run afterwards.
@@ -3429,6 +3443,37 @@ See the LICENSE file in the root of this repository for complete details.
     task = task.slice(0, from) + text + task.slice(to);
     if (prefillActive) clearPrefill();
     autoGrowTaskInput();
+  }
+
+  /// A tutorial file (plan 4.3): `path` from a drop, or `null` for the 📎's file dialog. Like a
+  /// pasted page it waits for the next message; it replaces a prefilled suggestion, which must
+  /// not go out as the task beside it.
+  async function attachFile(path: string | null) {
+    try {
+      const page = await invoke<typeof pastedPage>("attach_tutorial_file", { path, label: t("tut.fileFilter") });
+      if (!page) return;
+      pastedPage = page;
+      if (prefillActive) {
+        task = "";
+        clearPrefill();
+        autoGrowTaskInput();
+      }
+    } catch (e) {
+      addToHistory("system", "📎 " + errText(String(e), "err.fileUnreadable"));
+    }
+  }
+
+  /// What the card names as the tutorial's source: the site, the file, or "pasted page".
+  function tutorialSource(c: { host: string; url: string }): string {
+    if (c.host) return c.host;
+    if (c.url.startsWith("file:")) {
+      try {
+        return decodeURIComponent(c.url.replace(/^file:\/*/, ""));
+      } catch {
+        return c.url;
+      }
+    }
+    return t("tut.pastedSource");
   }
 
   function dropPastedPage() {
@@ -4386,6 +4431,21 @@ See the LICENSE file in the root of this repository for complete details.
       if (e.key === "Escape" && iconSurface) { e.preventDefault(); closeIconSurface(); }
     });
 
+    // A file dropped on the panel is attached as a tutorial (plan 4.3). Tauri takes the drop
+    // from the webview, so this is the only place it arrives; the first file is used.
+    getCurrentWebview()
+      .onDragDropEvent((ev) => {
+        const p = ev.payload;
+        if (p.type === "enter" || p.type === "over") dragActive = true;
+        else if (p.type === "leave") dragActive = false;
+        else if (p.type === "drop") {
+          dragActive = false;
+          if (p.paths.length > 0) attachFile(p.paths[0]);
+        }
+      })
+      .then((un) => (stopDragDrop = un))
+      .catch(() => {});
+
     listen("panel:collapse_requested", () => {
       if (iconMode) expandToPanel(); else collapseToIcon();
     });
@@ -4486,6 +4546,7 @@ See the LICENSE file in the root of this repository for complete details.
 
   onDestroy(async () => {
     stopAutopilotPolling();
+    stopDragDrop?.();
     await unregisterAll().catch(() => {});
   });
 </script>
@@ -4796,9 +4857,9 @@ See the LICENSE file in the root of this repository for complete details.
             <span class="goal-card-icon" aria-hidden="true">📖</span>
             <span class="goal-card-body">
               <span class="goal-label">{tutorialCard.kind === "reference" ? t("tut.usingPage") : t("tut.following")}</span>
-              <span class="goal-text">{tutorialCard.title || tutorialCard.host || t("tut.pastedSource")}</span>
+              <span class="goal-text">{tutorialCard.title || tutorialSource(tutorialCard)}</span>
               <span class="tut-meta">
-                {tutorialCard.host || t("tut.pastedSource")} ·
+                {tutorialSource(tutorialCard)} ·
                 {tutorialCard.kind === "reference" ? t("tut.factCount", { n: tutorialCard.facts }) : t("tut.stepCount", { n: tutorialCard.steps.length })}
                 {#if tutorialChosenTitle} · {t("tut.partMeta", { title: tutorialChosenTitle })}{/if}
                 {#if tutorialRiskyCount > 0}<span class="tut-risky"> · ⚠ {t("tut.riskyCount", { n: tutorialRiskyCount })}</span>{/if}
@@ -5372,10 +5433,17 @@ See the LICENSE file in the root of this repository for complete details.
       {:else if phase === "guiding"}
         <div class="input-hint">{t("panel.inputHint")}</div>
       {/if}
+      {#if dragActive}
+        <div class="drop-hint" role="status">{t("tut.dropHint")}</div>
+      {/if}
       {#if pastedPage}
         <div class="pasted-chip" role="status">
           <span class="pasted-chip-text">
-            {t("tut.pastedChip", { title: pastedPage.title || pastedPage.host || t("tut.pastedUntitled") })}
+            {#if pastedPage.file}
+              {t("tut.fileChip", { name: pastedPage.file })}
+            {:else}
+              {t("tut.pastedChip", { title: pastedPage.title || pastedPage.host || t("tut.pastedUntitled") })}
+            {/if}
             {#if pastedPage.pictures > 0}<span class="pasted-chip-meta"> · {t("tut.pastedPictures", { n: pastedPage.pictures })}</span>{/if}
           </span>
           <button class="stale-dismiss" onclick={dropPastedPage} title={t("tut.pastedRemove")} aria-label={t("tut.pastedRemove")}>✕</button>
@@ -5404,6 +5472,14 @@ See the LICENSE file in the root of this repository for complete details.
           placeholder={phase === "needs_input" ? t("task.placeholderAnswer") : t("task.placeholder")}
           rows={2}
         ></textarea>
+        <button
+          type="button"
+          class="attach-btn"
+          onclick={() => attachFile(null)}
+          disabled={isThinking}
+          title={t("tut.attachFile")}
+          aria-label={t("tut.attachFile")}
+        >📎</button>
         {#if prefillActive && suggestAlternatives.length > 0}
           <button
             type="button"
@@ -8586,6 +8662,35 @@ See the LICENSE file in the root of this repository for complete details.
     white-space: nowrap;
   }
   .pasted-chip-meta { color: var(--text-tertiary); }
+  .drop-hint {
+    padding: 10px;
+    border: 1.5px dashed var(--accent-500);
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    text-align: center;
+  }
+  /* The 📎 sits in the task box's bottom-right corner; the text keeps clear of it. */
+  .task-input-wrap textarea { padding-right: 34px; }
+  .attach-btn {
+    position: absolute;
+    right: 6px;
+    bottom: 8px;
+    width: 26px;
+    height: 26px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    font-size: 15px;
+    cursor: pointer;
+    opacity: 0.7;
+  }
+  .attach-btn:hover:not(:disabled) { opacity: 1; background: var(--surface-3); }
+  .attach-btn:disabled { opacity: 0.3; cursor: default; }
 
   /* Workstream P — the task box holds exactly one prefill; a small ▾ toggle
      (only rendered when there's something else to show) reveals the other

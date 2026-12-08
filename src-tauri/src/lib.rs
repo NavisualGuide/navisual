@@ -818,7 +818,7 @@ struct AppState {
     export_dest: parking_lot::Mutex<Option<PathBuf>>,
     /// A page the user pasted into the task box (`paste_tutorial`), waiting for the message it
     /// goes with. Taken by the next typed request; cleared by its ✕ and by a new task.
-    pasted_page: parking_lot::Mutex<Option<tutorial::TutorialDoc>>,
+    pasted_page: parking_lot::Mutex<Option<tutorial::Attached>>,
 }
 
 /// Snapshot of the most recent non-clear overlay. Stored so `restore_overlay`
@@ -4906,11 +4906,11 @@ async fn guide_inner(
     // for any address the message names: the user chose this page and has already seen it.
     let pasted = (!task.is_empty() && !is_next_requery).then(|| state.pasted_page.lock().take()).flatten();
     let tutorial_fetch = if let Some(doc) = pasted {
-        log::info!("[tutorial] the pasted page {:?} goes with this request", doc.source.title);
+        log::info!("[tutorial] the attached {:?} goes with this request", doc.doc.source.title);
         let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "reading" }));
         Some(tutorial::Reading(tokio::spawn(async move {
-            let url = doc.source.url.clone();
-            (url, Ok(tutorial::read_pasted(doc).await))
+            let url = doc.doc.source.url.clone();
+            (url, Ok(tutorial::read_attached(doc).await))
         })))
     } else {
         (!task.is_empty() && !is_next_requery)
@@ -7874,6 +7874,8 @@ fn tutorial_entry(task: String) -> Option<TutorialEntry> {
 #[derive(serde::Serialize)]
 struct PastedPage {
     title: Option<String>,
+    /// The file's name, for a file; `None` for a pasted page.
+    file: Option<String>,
     /// The page's site, from the address the browser wrote with it; empty when it gave none.
     host: String,
     chars: usize,
@@ -7928,6 +7930,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
         };
         let page = PastedPage {
             title: doc.source.title.clone(),
+            file: None,
             host: base.host_str().unwrap_or("").trim_start_matches("www.").to_string(),
             chars: doc.text_len(),
             pictures: doc.images().count(),
@@ -7940,7 +7943,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             tutorial::for_log(base.as_str()),
             page.title
         );
-        *state.pasted_page.lock() = Some(doc);
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default() });
         Ok(Some(page))
     }
     #[cfg(not(windows))]
@@ -7950,11 +7953,77 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
     }
 }
 
-/// The pasted page's ✕: it goes with nothing.
+/// The tutorial file dialog's own memory of the last folder (`pick_file_of`).
+const TUTORIAL_PICKER: u128 = 0x6e3b1c9a_4d2f_4b7e_9a51_2c8f0d7e1a43;
+
+/// A file as a tutorial (plan 4.3): the panel's 📎 (`path` none: the file dialog, its filter
+/// named in the panel's language by `label`) or a file dropped on the panel. Read and converted
+/// here, kept like a pasted page for the next request; `None` when the dialog was cancelled.
+/// An unreadable file is an error code the panel translates (`ERROR_CODES`). Nothing is sent or
+/// logged anywhere but the local log, which names the file and never its folder.
+#[tauri::command]
+async fn attach_tutorial_file(
+    state: State<'_, AppState>,
+    path: Option<String>,
+    label: String,
+) -> Result<Option<PastedPage>, String> {
+    let path = match path {
+        Some(p) => std::path::PathBuf::from(p),
+        None => {
+            let picked = tokio::task::spawn_blocking(move || {
+                session_export::pick_file_of(None, &label, tutorial::file::EXTENSIONS, Some(TUTORIAL_PICKER))
+            })
+            .await
+            .ok()
+            .flatten();
+            match picked {
+                Some(p) => p,
+                None => return Ok(None),
+            }
+        }
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let started = std::time::Instant::now();
+    let read = tokio::task::spawn_blocking(move || tutorial::file::read_file(&path))
+        .await
+        .map_err(|_| "file_unreadable".to_string())?;
+    let f = match read {
+        Ok(f) => f,
+        Err(e) => {
+            log::info!("[tutorial] file {name:?}: {e}");
+            return Err(e.code().to_string());
+        }
+    };
+    for d in &f.dropped {
+        let shown: String = d.chars().take(80).collect();
+        log::info!("[tutorial] file: hidden text dropped: {shown:?}");
+    }
+    let page = PastedPage {
+        title: f.doc.source.title.clone(),
+        file: Some(name.clone()),
+        host: String::new(),
+        chars: f.doc.text_len(),
+        pictures: f.doc.images().count(),
+    };
+    log::info!(
+        "[tutorial] file {name:?}: {} chars, {} blocks, {} pictures ({} unpacked), {} hidden passages dropped, {} ms (title {:?})",
+        page.chars,
+        f.doc.blocks.len(),
+        page.pictures,
+        f.taken.len(),
+        f.dropped.len(),
+        started.elapsed().as_millis(),
+        page.title
+    );
+    *state.pasted_page.lock() = Some(tutorial::Attached { doc: f.doc, taken: f.taken });
+    Ok(Some(page))
+}
+
+/// The attached tutorial's ✕: it goes with nothing.
 #[tauri::command]
 fn drop_pasted_tutorial(state: State<'_, AppState>) {
     if state.pasted_page.lock().take().is_some() {
-        log::info!("[tutorial] paste: the user removed the pasted page");
+        log::info!("[tutorial] the user removed the attached tutorial");
     }
 }
 
@@ -10092,6 +10161,7 @@ pub fn run() {
             tutorial_entry,
             paste_tutorial,
             drop_pasted_tutorial,
+            attach_tutorial_file,
             drop_tutorial,
             choose_tutorial_part,
             tutorial_picture,

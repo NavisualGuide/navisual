@@ -15,6 +15,7 @@
 
 pub mod digest;
 pub mod entry;
+pub mod file;
 // Not in test builds: building a window in code compiles in tao's TaskDialogIndirect, which
 // only comctl32 v6 has, and only the app's embedded manifest asks for v6 -- the test exe then
 // fails to start (STATUS_ENTRYPOINT_NOT_FOUND). It needs the app's event loop to run anyway.
@@ -137,14 +138,22 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
     })
 }
 
-/// A page the user pasted (`paste`): already converted, so only its pictures are read.
-pub async fn read_pasted(doc: TutorialDoc) -> ReadPage {
+/// A tutorial the user handed over in the panel -- a pasted page (`paste`) or a file (`file`) --
+/// already converted; the file's own pictures come with it as bytes.
+pub struct Attached {
+    pub doc: TutorialDoc,
+    pub taken: std::collections::HashMap<String, Vec<u8>>,
+}
+
+/// An attached tutorial: already converted, so only its pictures are read.
+pub async fn read_attached(a: Attached) -> ReadPage {
+    let Attached { doc, taken } = a;
     #[cfg(windows)]
     let pictures = {
         let started = std::time::Instant::now();
-        let p = images::read_pictures(&doc, &std::collections::HashMap::new()).await;
+        let p = images::read_pictures(&doc, &taken).await;
         log::info!(
-            "[tutorial] pasted page: {} of {} pictures read in {} ms",
+            "[tutorial] attached: {} of {} pictures read in {} ms",
             p.read.len(),
             doc.images().count(),
             started.elapsed().as_millis()
@@ -154,6 +163,8 @@ pub async fn read_pasted(doc: TutorialDoc) -> ReadPage {
         }
         p
     };
+    #[cfg(not(windows))]
+    let _ = taken;
     ReadPage {
         doc,
         #[cfg(windows)]
