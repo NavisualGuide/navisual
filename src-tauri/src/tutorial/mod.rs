@@ -24,6 +24,7 @@ pub mod hidden;
 mod eval;
 #[cfg(windows)]
 pub mod images;
+pub mod paste;
 pub mod route;
 pub mod web;
 
@@ -134,6 +135,30 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
         #[cfg(windows)]
         pictures,
     })
+}
+
+/// A page the user pasted (`paste`): already converted, so only its pictures are read.
+pub async fn read_pasted(doc: TutorialDoc) -> ReadPage {
+    #[cfg(windows)]
+    let pictures = {
+        let started = std::time::Instant::now();
+        let p = images::read_pictures(&doc, &std::collections::HashMap::new()).await;
+        log::info!(
+            "[tutorial] pasted page: {} of {} pictures read in {} ms",
+            p.read.len(),
+            doc.images().count(),
+            started.elapsed().as_millis()
+        );
+        for (n, why) in &p.skipped {
+            log::info!("[tutorial] picture {n} skipped: {why}");
+        }
+        p
+    };
+    ReadPage {
+        doc,
+        #[cfg(windows)]
+        pictures,
+    }
 }
 
 /// A page being read alongside the capture. Stops the reading when dropped: a request that ends

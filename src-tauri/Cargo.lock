@@ -2678,6 +2678,7 @@ dependencies = [
  "arboard",
  "base64 0.22.1",
  "chrono",
+ "clipboard-win",
  "dotenvy",
  "encoding_rs",
  "eventsource-stream",

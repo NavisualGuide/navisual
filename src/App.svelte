@@ -368,6 +368,8 @@ See the LICENSE file in the root of this repository for complete details.
   let tutorialExpanded = $state(false);
   // A new task named a page off the known list: asked before anything is sent (plan 3.5), so
   // no request is spent and the first step never comes before the tutorial.
+  // A page pasted into the task box (plan 4.2), held by the backend until the message goes.
+  let pastedPage = $state<{ title: string | null; host: string; chars: number; pictures: number } | null>(null);
   let tutorialAsk = $state<{ host: string; task: string; isReply: boolean; userEntryId: number; prevPhase: AppPhase } | null>(null);
   // From the page being fetched until its digest is back: the thinking line says so.
   let tutorialReading = $state(false);
@@ -2988,6 +2990,7 @@ See the LICENSE file in the root of this repository for complete details.
     cancelRequest();
     // Reset Rust-side session state including target_hwnd so the next Guide me
     // call re-discovers the foreground window instead of reusing a stale target.
+    pastedPage = null; // new_session drops the backend's copy
     await invoke("new_session").catch(() => {});
     task = "";
     steps = [];
@@ -3401,10 +3404,44 @@ See the LICENSE file in the root of this repository for complete details.
     if (again) await again();
   }
 
+  // A paste that looks like a page (Ctrl+A, Ctrl+C in the user's browser; plan 4.2) becomes a
+  // chip, not a wall of text: the backend reads the clipboard's HTML itself, where the pictures
+  // and the page's address survive. Anything smaller pastes as usual.
+  async function handleTaskPaste(e: ClipboardEvent) {
+    const html = e.clipboardData?.getData("text/html") ?? "";
+    const text = e.clipboardData?.getData("text/plain") ?? "";
+    const pictures = (html.match(/<img\b/gi) ?? []).length;
+    if (!html || (text.length < 600 && !(pictures > 0 && text.length >= 200))) return;
+    e.preventDefault();
+    const el = e.currentTarget as HTMLTextAreaElement;
+    const [from, to] = [el.selectionStart, el.selectionEnd];
+    const page = await invoke<typeof pastedPage>("paste_tutorial").catch(() => null);
+    if (page) {
+      pastedPage = page;
+      // A paste replaces what was selected, as it would have as text: a prefilled
+      // suggestion is selected, and must not go out as the task beside the page.
+      task = prefillActive ? "" : task.slice(0, from) + task.slice(to);
+      if (prefillActive) clearPrefill();
+      autoGrowTaskInput();
+      return;
+    }
+    // Not a page after all: paste the text where it was going.
+    task = task.slice(0, from) + text + task.slice(to);
+    if (prefillActive) clearPrefill();
+    autoGrowTaskInput();
+  }
+
+  function dropPastedPage() {
+    pastedPage = null;
+    invoke("drop_pasted_tutorial").catch(() => {});
+  }
+
   async function guide() {
-    if (!task.trim()) return;
+    if (!task.trim() && !pastedPage) return;
     isOverlayCleared = false;
-    const taskText = task.trim();
+    const pasted = pastedPage;
+    pastedPage = null; // the backend takes it with this message
+    const taskText = task.trim() || t("tut.pastedDefaultTask");
     task = "";
     lastRequestHint = taskText;
     clearPrefill();
@@ -3421,7 +3458,8 @@ See the LICENSE file in the root of this repository for complete details.
     const userEntryId = await addToHistory("user", taskText);
     // A message naming a page off the known list -- a new task or a typed reply mid-task (plan
     // 3.4): ask first, send nothing yet (plan 3.5).
-    const entry = await invoke<{ entry: string; host: string } | null>("tutorial_entry", { task: taskText }).catch(() => null);
+    // A pasted page goes instead of any address the message names; nothing to ask.
+    const entry = pasted ? null : await invoke<{ entry: string; host: string } | null>("tutorial_entry", { task: taskText }).catch(() => null);
     if (entry?.entry === "ask") {
       tutorialAsk = { host: entry.host, task: taskText, isReply, userEntryId, prevPhase };
       return;
@@ -3948,7 +3986,7 @@ See the LICENSE file in the root of this repository for complete details.
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Enter" && !e.shiftKey && !isThinking && task.trim()) {
+    if (e.key === "Enter" && !e.shiftKey && !isThinking && (task.trim() || pastedPage)) {
       e.preventDefault();
       submitTask();
     }
@@ -4039,6 +4077,9 @@ See the LICENSE file in the root of this repository for complete details.
     reportBootTiming("mount");
     if (document.readyState === "complete") reportBootTiming("load");
     else window.addEventListener("load", () => reportBootTiming("load"), { once: true });
+    // A page pasted before a reload of this panel has no chip any more: it must not ride
+    // along with the next request unseen.
+    invoke("drop_pasted_tutorial").catch(() => {});
 
     getVersion().then(v => { appVersion = v; }).catch(() => {});
     // Resolve packaging BEFORE arming the update check — awaited, not fire-and-forget,
@@ -4755,9 +4796,9 @@ See the LICENSE file in the root of this repository for complete details.
             <span class="goal-card-icon" aria-hidden="true">📖</span>
             <span class="goal-card-body">
               <span class="goal-label">{tutorialCard.kind === "reference" ? t("tut.usingPage") : t("tut.following")}</span>
-              <span class="goal-text">{tutorialCard.title || tutorialCard.host}</span>
+              <span class="goal-text">{tutorialCard.title || tutorialCard.host || t("tut.pastedSource")}</span>
               <span class="tut-meta">
-                {tutorialCard.host} ·
+                {tutorialCard.host || t("tut.pastedSource")} ·
                 {tutorialCard.kind === "reference" ? t("tut.factCount", { n: tutorialCard.facts }) : t("tut.stepCount", { n: tutorialCard.steps.length })}
                 {#if tutorialChosenTitle} · {t("tut.partMeta", { title: tutorialChosenTitle })}{/if}
                 {#if tutorialRiskyCount > 0}<span class="tut-risky"> · ⚠ {t("tut.riskyCount", { n: tutorialRiskyCount })}</span>{/if}
@@ -4817,7 +4858,9 @@ See the LICENSE file in the root of this repository for complete details.
               {/each}
               </div>
             {/if}
-            <button class="tut-source" onclick={() => tutorialCard && openUrl(tutorialCard.url)}>{t("tut.openSource")}</button>
+            {#if tutorialCard.url.startsWith("http")}
+              <button class="tut-source" onclick={() => tutorialCard && openUrl(tutorialCard.url)}>{t("tut.openSource")}</button>
+            {/if}
           </div>
         {/if}
       </div>
@@ -5329,11 +5372,21 @@ See the LICENSE file in the root of this repository for complete details.
       {:else if phase === "guiding"}
         <div class="input-hint">{t("panel.inputHint")}</div>
       {/if}
+      {#if pastedPage}
+        <div class="pasted-chip" role="status">
+          <span class="pasted-chip-text">
+            {t("tut.pastedChip", { title: pastedPage.title || pastedPage.host || t("tut.pastedUntitled") })}
+            {#if pastedPage.pictures > 0}<span class="pasted-chip-meta"> · {t("tut.pastedPictures", { n: pastedPage.pictures })}</span>{/if}
+          </span>
+          <button class="stale-dismiss" onclick={dropPastedPage} title={t("tut.pastedRemove")} aria-label={t("tut.pastedRemove")}>✕</button>
+        </div>
+      {/if}
       <div class="task-input-wrap">
         <textarea
           bind:value={task}
           bind:this={taskInputEl}
           onkeydown={handleKeydown}
+          onpaste={handleTaskPaste}
           oninput={() => {
             // Real typing replaces the prefill (the selection is typed over) and
             // protects the user's text from any further prefill.
@@ -5378,7 +5431,7 @@ See the LICENSE file in the root of this repository for complete details.
       {#if isThinking}
         <button class="btn-ghost btn-full" onclick={cancelRequest}>{t("panel.cancelElapsed", { secs: (elapsedMs / 1000).toFixed(1) })}</button>
       {:else}
-        <button class="btn-primary btn-full" onclick={submitTask} disabled={!task.trim()}>
+        <button class="btn-primary btn-full" onclick={submitTask} disabled={!task.trim() && !pastedPage}>
           {phase === "needs_input" ? t("panel.sendAnswer") : phase === "guiding" ? t("panel.followUp") : t("panel.guideMe")}
         </button>
       {/if}
@@ -8511,6 +8564,28 @@ See the LICENSE file in the root of this repository for complete details.
     color: var(--text-tertiary);
     padding: 0 2px;
   }
+
+  /* A page pasted into the task box (plan 4.2): one line in place of its text. */
+  .pasted-chip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-secondary);
+    font-size: 12px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+  .pasted-chip-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pasted-chip-meta { color: var(--text-tertiary); }
 
   /* Workstream P — the task box holds exactly one prefill; a small ▾ toggle
      (only rendered when there's something else to show) reveals the other

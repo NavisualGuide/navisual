@@ -816,6 +816,9 @@ struct AppState {
     /// save dialog puts an explicit choice in front of the user every time
     /// screenshots of their real screen go to disk.
     export_dest: parking_lot::Mutex<Option<PathBuf>>,
+    /// A page the user pasted into the task box (`paste_tutorial`), waiting for the message it
+    /// goes with. Taken by the next typed request; cleared by its ✕ and by a new task.
+    pasted_page: parking_lot::Mutex<Option<tutorial::TutorialDoc>>,
 }
 
 /// Snapshot of the most recent non-clear overlay. Stored so `restore_overlay`
@@ -4899,40 +4902,52 @@ async fn guide_inner(
     // known tutorial site is read; any other public page only when the user answered the panel's
     // question with "read it" (`tutorial_entry`, plan 3.5); the user's own network never. A
     // continuation with no typed text (Next, Autopilot) never reads one.
-    let tutorial_fetch = (!task.is_empty() && !is_next_requery)
-        .then(|| tutorial::entry::find_urls(&task).into_iter().next())
-        .flatten()
-        .and_then(|url| {
-            let entry = tutorial::entry::classify(&url);
-            let shown = tutorial::for_log(&url);
-            match (entry, tutorial_choice.as_deref()) {
-                (_, Some("skip")) => {
-                    log::info!("[tutorial] {shown}: the user said they only mentioned it");
-                    None
+    // A page the user pasted (plan 4.2) goes with the message it was pasted into, and stands in
+    // for any address the message names: the user chose this page and has already seen it.
+    let pasted = (!task.is_empty() && !is_next_requery).then(|| state.pasted_page.lock().take()).flatten();
+    let tutorial_fetch = if let Some(doc) = pasted {
+        log::info!("[tutorial] the pasted page {:?} goes with this request", doc.source.title);
+        let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "reading" }));
+        Some(tutorial::Reading(tokio::spawn(async move {
+            let url = doc.source.url.clone();
+            (url, Ok(tutorial::read_pasted(doc).await))
+        })))
+    } else {
+        (!task.is_empty() && !is_next_requery)
+            .then(|| tutorial::entry::find_urls(&task).into_iter().next())
+            .flatten()
+            .and_then(|url| {
+                let entry = tutorial::entry::classify(&url);
+                let shown = tutorial::for_log(&url);
+                match (entry, tutorial_choice.as_deref()) {
+                    (_, Some("skip")) => {
+                        log::info!("[tutorial] {shown}: the user said they only mentioned it");
+                        None
+                    }
+                    (tutorial::entry::Entry::Read, _) => Some(url),
+                    (tutorial::entry::Entry::Ask, Some("read")) => {
+                        log::info!("[tutorial] {shown}: the user chose to read it as a tutorial");
+                        Some(url)
+                    }
+                    (tutorial::entry::Entry::Ask, _) if ask_answers_yes() => {
+                        log::info!("[tutorial] {shown}: would ask; NAVISUAL_TUTORIAL_ASK_YES answers yes");
+                        Some(url)
+                    }
+                    (other, _) => {
+                        log::info!("[tutorial] {shown}: {other:?}, not read");
+                        None
+                    }
                 }
-                (tutorial::entry::Entry::Read, _) => Some(url),
-                (tutorial::entry::Entry::Ask, Some("read")) => {
-                    log::info!("[tutorial] {shown}: the user chose to read it as a tutorial");
-                    Some(url)
-                }
-                (tutorial::entry::Entry::Ask, _) if ask_answers_yes() => {
-                    log::info!("[tutorial] {shown}: would ask; NAVISUAL_TUTORIAL_ASK_YES answers yes");
-                    Some(url)
-                }
-                (other, _) => {
-                    log::info!("[tutorial] {shown}: {other:?}, not read");
-                    None
-                }
-            }
-        })
-        .map(|url| {
-            let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "reading" }));
-            let app = app.clone();
-            tutorial::Reading(tokio::spawn(async move {
-                let r = tutorial::read_page(&url, Some(&app)).await;
-                (url, r)
-            }))
-        });
+            })
+            .map(|url| {
+                let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "reading" }));
+                let app = app.clone();
+                tutorial::Reading(tokio::spawn(async move {
+                    let r = tutorial::read_page(&url, Some(&app)).await;
+                    (url, r)
+                }))
+            })
+    };
     if task.starts_with(SKIPPED_QUESTION_PREFIX) {
         log::info!("[memory] Next past an unanswered question: same session, language kept");
     }
@@ -7856,6 +7871,93 @@ fn tutorial_entry(task: String) -> Option<TutorialEntry> {
     Some(TutorialEntry { entry, host })
 }
 
+#[derive(serde::Serialize)]
+struct PastedPage {
+    title: Option<String>,
+    /// The page's site, from the address the browser wrote with it; empty when it gave none.
+    host: String,
+    chars: usize,
+    pictures: usize,
+}
+
+/// A copied page larger than this is not read: a page download stops at 3 MB too (plan 5).
+const MAX_PASTE_BYTES: usize = 3_000_000;
+
+/// The task box received a paste that looks like a page (plan 4.2: Ctrl+A, Ctrl+C in the user's
+/// own browser). Reads the clipboard's HTML here, where its pictures' addresses and the page's
+/// own address survive, converts it as a downloaded page is (with text hidden from the reader
+/// dropped) and keeps it for the next request. `None` when the clipboard holds no page -- no HTML,
+/// or too little text -- and the panel pastes the plain text as usual. Nothing is sent or logged
+/// here; the page goes with the request, as a read address does.
+#[tauri::command]
+fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, String> {
+    #[cfg(windows)]
+    {
+        let (html, source) = match tutorial::paste::read_clipboard_html() {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                log::info!("[tutorial] paste: no HTML on the clipboard");
+                return Ok(None);
+            }
+            Err(e) => {
+                log::warn!("[tutorial] paste: {e:#}");
+                return Ok(None);
+            }
+        };
+        if html.len() > MAX_PASTE_BYTES {
+            log::info!("[tutorial] paste: {} bytes of HTML, over {MAX_PASTE_BYTES}; pasted as text", html.len());
+            return Ok(None);
+        }
+        let base = source
+            .as_deref()
+            .and_then(|s| url::Url::parse(s).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .unwrap_or_else(|| url::Url::parse("about:blank").expect("a valid address"));
+        let (parsed, dropped) = tutorial::web::parse_pasted(&html, &base);
+        // Rule 1: a wrong drop would be invisible otherwise.
+        for d in &dropped {
+            let shown: String = d.chars().take(80).collect();
+            log::info!("[tutorial] paste: hidden text dropped: {shown:?}");
+        }
+        let doc = match tutorial::web::checked_pasted(parsed) {
+            Ok(doc) => doc,
+            Err(e) => {
+                log::info!("[tutorial] paste: not a page ({e}); pasted as text");
+                return Ok(None);
+            }
+        };
+        let page = PastedPage {
+            title: doc.source.title.clone(),
+            host: base.host_str().unwrap_or("").trim_start_matches("www.").to_string(),
+            chars: doc.text_len(),
+            pictures: doc.images().count(),
+        };
+        log::info!(
+            "[tutorial] paste: {} chars, {} pictures, {} hidden passages dropped, from {} (title {:?})",
+            page.chars,
+            page.pictures,
+            dropped.len(),
+            tutorial::for_log(base.as_str()),
+            page.title
+        );
+        *state.pasted_page.lock() = Some(doc);
+        Ok(Some(page))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Ok(None)
+    }
+}
+
+/// The pasted page's ✕: it goes with nothing.
+#[tauri::command]
+fn drop_pasted_tutorial(state: State<'_, AppState>) {
+    if state.pasted_page.lock().take().is_some() {
+        log::info!("[tutorial] paste: the user removed the pasted page");
+    }
+}
+
 /// The card's "Not a tutorial": the session stops carrying the list and is guided as an
 /// ordinary task from the next turn (plan 3.5, the user's correction).
 #[tauri::command]
@@ -7891,6 +7993,7 @@ async fn choose_tutorial_part(state: State<'_, AppState>, part: Option<u32>) -> 
 /// explicitly chose that window and it should survive a session reset.
 #[tauri::command]
 fn new_session(state: State<'_, AppState>) {
+    state.pasted_page.lock().take();
     // §3.1: the ring buffer's lifetime is a stated rule, not an accident. A new
     // task is a new subject, and the previous session's screenshots have no
     // business outliving it in memory.
@@ -9956,6 +10059,7 @@ pub fn run() {
                 learned_click_gen: std::sync::atomic::AtomicU64::new(0),
                 export: parking_lot::Mutex::new(session_export::ExportBuffer::new()),
                 export_dest: parking_lot::Mutex::new(None),
+                pasted_page: parking_lot::Mutex::new(None),
             });
 
             Ok(())
@@ -9986,6 +10090,8 @@ pub fn run() {
             locate_element,
             guide,
             tutorial_entry,
+            paste_tutorial,
+            drop_pasted_tutorial,
             drop_tutorial,
             choose_tutorial_part,
             tutorial_picture,

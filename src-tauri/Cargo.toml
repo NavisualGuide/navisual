@@ -75,6 +75,9 @@ kuchikiki = "0.8.8-speedreader"
 encoding_rs = "0.8"
 
 [target.'cfg(windows)'.dependencies]
+# Raw "HTML Format" with its SourceURL header, for a page pasted as a tutorial (arboard keeps only
+# the fragment). Already built as arboard's own dependency.
+clipboard-win = "5"
 # Match uiautomation 0.24.x's windows version to avoid duplicate native bindings.
 windows = { version = "0.62", features = [
   "Win32_Foundation",

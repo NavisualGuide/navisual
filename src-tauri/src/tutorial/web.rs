@@ -249,11 +249,69 @@ pub struct Parsed {
 }
 
 pub fn parse(html: &str, base: &url::Url) -> Parsed {
+    parse_dom(dom_of(html), base)
+}
+
+fn dom_of(html: &str) -> NodeRef {
     // Invisible characters a page puts inside words (Microsoft's Chinese support pages write
     // "汇总行\u{200B}\u{200B}") would ride into a control name and never match the screen. Zero-width
     // joiners stay: emoji sequences and some scripts need them.
     let html: String = html.chars().filter(|c| !matches!(c, '\u{200B}' | '\u{2060}' | '\u{FEFF}')).collect();
-    let dom = kuchikiki::parse_html().one(html).document_node;
+    kuchikiki::parse_html().one(html).document_node
+}
+
+/// What the user copied in their own browser (plan 4.2), through the same parser. A browser puts
+/// the styles it applied on each copied element, so text hidden from the reader can be seen and
+/// dropped first (`drop_hidden_text`); a page that hides words from people and shows them to a
+/// model is the usual way to slip in instructions. Returns the text dropped, for the log.
+pub fn parse_pasted(html: &str, base: &url::Url) -> (Parsed, Vec<String>) {
+    let dom = dom_of(html);
+    let dropped = super::paste::drop_hidden_text(&dom);
+    let mut parsed = parse_dom(dom, base);
+    // A fragment has no <title>: the page's own name is its top heading. A site banner can carry
+    // one too (blender.org: "December 7: Pay it forward." above "Modeling"), so of the headings
+    // at the top level take the one with the most text under it.
+    if parsed.doc.source.title.is_none() {
+        parsed.doc.source.title = pasted_title(&parsed.doc.blocks);
+    }
+    (parsed, dropped)
+}
+
+fn pasted_title(blocks: &[Block]) -> Option<String> {
+    let top = blocks.iter().filter_map(|b| match b {
+        Block::Heading { level, .. } => Some(*level),
+        _ => None,
+    }).min()?;
+    let mut best: Option<(&str, usize)> = None;
+    let mut current: Option<(&str, usize)> = None;
+    for b in blocks {
+        match b {
+            Block::Heading { level, text } if *level == top => {
+                if let Some(c) = current.take().filter(|c| best.is_none_or(|b| c.1 > b.1)) {
+                    best = Some(c);
+                }
+                current = Some((text.as_str(), 0));
+            }
+            Block::Heading { text, .. } | Block::Para { text } | Block::Item { text, .. } | Block::Code { text } => {
+                if let Some(c) = current.as_mut() {
+                    c.1 += text.chars().count();
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(c) = current.filter(|c| best.is_none_or(|b| c.1 > b.1)) {
+        best = Some(c);
+    }
+    best.map(|(t, _)| t.chars().take(120).collect())
+}
+
+/// Checked as a download is: too little text is not a page.
+pub fn checked_pasted(parsed: Parsed) -> Result<TutorialDoc, ReadError> {
+    checked(parsed)
+}
+
+fn parse_dom(dom: NodeRef, base: &url::Url) -> Parsed {
     let title = dom
         .select_first("title")
         .ok()
@@ -696,6 +754,17 @@ mod tests {
     fn text_of(html: &str) -> (String, TutorialDoc) {
         let p = parse(html, &base());
         (p.doc.to_text(), p.doc)
+    }
+
+    #[test]
+    fn a_pasted_page_is_named_by_its_main_heading_not_a_banner() {
+        let body = concat!(
+            "<h1>December 7: Pay it forward.</h1><h2>Donate, just once</h2><p>Short.</p>",
+            "<h1>Modeling</h1><h2>Design and Model</h2><p>Blender's modeling tools include keyboard ",
+            "shortcuts for a fast workflow, and many more words about modeling than the banner has.</p>",
+        );
+        let (p, _) = parse_pasted(&format!("<html><body>{body}</body></html>"), &base());
+        assert_eq!(p.doc.source.title.as_deref(), Some("Modeling"));
     }
 
     #[test]
