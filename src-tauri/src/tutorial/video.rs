@@ -147,9 +147,20 @@ fn gpu_manager() -> Result<(IMFDXGIDeviceManager, String)> {
     }
 }
 
+/// The video's length in ms, when the file says; None when it cannot be opened.
+pub(super) fn length_ms(path: &std::path::Path) -> Option<u64> {
+    let _mf = MfSession::start().ok()?;
+    let reader = open_reader(path).ok()?;
+    unsafe { reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) }
+        .ok()
+        .and_then(|v| u64::try_from(&v).ok())
+        .map(|t| t / 10_000)
+        .filter(|&ms| ms > 0)
+}
+
 /// Read `path` from `from_ms` on, one stretch (`WINDOW_MS`): the screens to keep and the sound.
 /// Blocking; minutes of video take seconds.
-pub(super) fn read(path: &std::path::Path, from_ms: u64) -> Result<Video> {
+pub(super) fn read(path: &std::path::Path, from_ms: u64, progress: &dyn Fn(u64) -> bool) -> Result<Video> {
     let _mf = MfSession::start()?;
     let reader = open_reader(path)?;
     // The first picture and the first sound, by their index in the file, which is how
@@ -224,6 +235,7 @@ pub(super) fn read(path: &std::path::Path, from_ms: u64) -> Result<Video> {
         from_ms,
         end_ms: from_ms + WINDOW_MS,
         next_ms: from_ms,
+        progress,
         picked_ms: None,
         last_ms: from_ms,
         audio: Vec::new(),
@@ -451,6 +463,8 @@ struct Frames<'a> {
     from_ms: u64,
     end_ms: u64,
     next_ms: u64,
+    /// Told each compared frame's time; false stops the read ([`super::Cancelled`]).
+    progress: &'a dyn Fn(u64) -> bool,
     picked_ms: Option<u64>,
     last_ms: u64,
     audio: Vec<i16>,
@@ -491,6 +505,9 @@ impl Frames<'_> {
             // Due at each half second; a frame a few ms early counts (29.97 fps drifts).
             if ms + 10 < self.next_ms {
                 return Ok(None);
+            }
+            if !(self.progress)(ms) {
+                return Err(super::Cancelled.into());
             }
         } else if ms + 10 < self.from_ms {
             // Sound from before the stretch, read since the seek landed on an earlier key frame.
@@ -562,7 +579,7 @@ mod tests {
         for path in std::env::var("NAVISUAL_VIDEO").expect("NAVISUAL_VIDEO").split(';') {
             let t0 = std::time::Instant::now();
             let from = std::env::var("NAVISUAL_VIDEO_FROM_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            match super::read(std::path::Path::new(path), from) {
+            match super::read(std::path::Path::new(path), from, &|_| true) {
                 Ok(v) => {
                     println!(
                         "=== {path}: {:.1} to {:.1} s of {:?} ms (cut {}), {} frames compared, {} kept, {:.1} s of sound, read in {} ms",

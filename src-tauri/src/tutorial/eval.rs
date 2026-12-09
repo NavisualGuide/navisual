@@ -192,7 +192,7 @@ async fn video_digest_live() {
         let file = path.file_name().unwrap().to_string_lossy().to_string();
         let t0 = Instant::now();
         let p = path.clone();
-        let read = tokio::task::spawn_blocking(move || super::read_video(&p, 0, 1)).await.expect("join").expect("read video");
+        let read = tokio::task::spawn_blocking(move || super::read_video(&p, 0, 1, &|_| true)).await.expect("join").expect("read video");
         let (secs, sampled, kept, pieces) = read.summary();
         let t_read = t0.elapsed().as_millis();
         let t1 = Instant::now();
@@ -413,12 +413,13 @@ async fn watch_on_live() {
         let t0 = Instant::now();
         let path = PathBuf::from(item);
         let page = if path.is_file() {
-            let file = path.file_name().unwrap().to_string_lossy().to_string();
-            let p = path.clone();
-            let read = tokio::task::spawn_blocking(move || super::read_video(&p, 0, 1)).await.expect("join").expect("read video");
-            let heard = super::hear_video(&mut *router.lock().await, &read).await;
-            let f = file.clone();
-            let attached = tokio::task::spawn_blocking(move || super::finish_video(&f, read, &heard)).await.expect("join");
+            // As the panel's 📎 does: whole to a model that watches video, else frames and sound.
+            let (attached, note) = super::read_video_file(&router, path.clone(), super::no_progress()).await.expect("read video");
+            println!(
+                "[watch-on] {item}: read in {} ms; sent whole: {}; note {note:?}",
+                t0.elapsed().as_millis(),
+                attached.inline.as_ref().map(|v| format!("{} KB, {}-{} ms", v.bytes / 1024, v.from_ms, v.to_ms)).unwrap_or("no".into())
+            );
             super::read_attached(attached).await
         } else {
             match read_page(item, None).await {
@@ -446,7 +447,7 @@ async fn watch_on_live() {
                 break;
             }
             let (t1, before, had) = (Instant::now(), tokens(&mut *router.lock().await), f.digest.steps.len());
-            match super::watch_on(&router, &mut f).await {
+            match super::watch_on(&router, &mut f, super::no_progress()).await {
                 Ok(w) => {
                     let after = tokens(&mut *router.lock().await);
                     println!(
@@ -536,7 +537,7 @@ async fn qwen_watch_live() {
 }
 
 /// The Windows-only compressor (`compress`) on each video in NAVISUAL_VIDEO: NAVISUAL_COMPRESS is
-/// `max_width,interval_ms,video_bps,aac|mp3|none[,hw|sw[,quality[,gop]]]` (default `1280,500,150000,mp3`); the MP4s go to
+/// `max_width,interval_ms,video_bps,aac|mp3|none[,hw|sw[,quality[,gop[,from_ms[,window_ms]]]]]` (default `1280,500,150000,mp3`); the MP4s go to
 /// NAVISUAL_DIGEST_OUT. Prints the size, frames and time.
 #[test]
 #[ignore]
@@ -557,17 +558,19 @@ fn compress_live() {
         hardware: f.get(4).is_some_and(|v| *v == "hw"),
         quality: f.get(5).and_then(|v| v.parse().ok()),
         gop: f.get(6).and_then(|v| v.parse().ok()),
+        from_ms: f.get(7).and_then(|v| v.parse().ok()).unwrap_or(0),
+        window_ms: f.get(8).and_then(|v| v.parse().ok()),
     };
     for path in env("NAVISUAL_VIDEO").split(';') {
         let path = PathBuf::from(path);
         let stem = path.file_stem().unwrap().to_string_lossy().to_string();
         let target = out.join(format!("{stem}.mp4"));
         let t0 = Instant::now();
-        match super::compress::compress(&path, &target, settings) {
+        match super::compress::compress(&path, &target, settings, &|_| true) {
             Ok(m) => {
                 let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
                 println!(
-                    "[compress] {stem}: {:.1} MB -> {:.2} MB ({:.2} MB/min), {}x{}, {} frames over {} s, {} ms ({spec})",
+                    "[compress] {stem}: {:.1} MB -> {:.2} MB ({:.2} MB/min), {}x{}, {} frames to {} s of {:?} (cut {}), {} ms ({spec})",
                     std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / 1e6,
                     size as f64 / 1e6,
                     size as f64 / 1e6 / (m.duration_ms as f64 / 60_000.0),
@@ -575,6 +578,8 @@ fn compress_live() {
                     m.height,
                     m.frames,
                     m.duration_ms / 1000,
+                    m.length_ms.map(|l| l / 1000),
+                    m.cut,
                     t0.elapsed().as_millis()
                 );
             }

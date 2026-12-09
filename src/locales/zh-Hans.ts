@@ -718,6 +718,9 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "err.fileOldOffice": "这是旧版 Office 文件。请用 Word 或 PowerPoint 打开，另存为 .docx 或 .pptx，再附加新文件。",
   "tut.fileReading": "📎 正在读取 {name}…",
   "tut.videoReading": "🎬 正在读取视频 {name}…每 10 分钟的视频大约要 1 分钟。",
+  "tut.videoPercent": "{n}%",
+  "tut.videoStop": "停止读取视频",
+  "tut.videoStopped": "已停止读取视频。",
   "tut.videoNotHeard": "🎬 没有把讲解的话写下来：现在用的 AI 模型不接收声音。Navisual 读了视频里的画面和画面上的字。",
   "tut.videoNotHeardManaged": "🎬 没有把讲解的话写下来：托管模式暂时不听视频里的讲解。Navisual 读了视频里的画面和画面上的字。用自己的 Gemini key，或 Qwen 的 omni 模型，讲解也会写下来。",
   "tut.videoHeardFailed": "🎬 这次没能把讲解的话写下来。Navisual 读了视频里的画面和画面上的字。",
@@ -749,4 +752,5 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.noteSignIn": "这个网页要先登录，Navisual 读不到。请在浏览器里打开，全选、复制，把步骤粘贴到这里。如果图片要紧，也可以打印成 PDF（Ctrl+P，选“另存为 PDF”），再用 📎 附加。",
   "tut.noteVerification": "这个网站要先通过人工验证，Navisual 读不到。请在浏览器里打开，全选、复制，把步骤粘贴到这里。如果图片要紧，也可以打印成 PDF（Ctrl+P，选“另存为 PDF”），再用 📎 附加。",
   "tut.noteNoText": "这个网页不用浏览器打开几乎没有文字。请在浏览器里打开，全选、复制，把步骤粘贴到这里。",
+  "tut.noteVideoModelChanged": "这段视频是为能看视频的模型准备的，现在用的 AI 看不了。请用 📎 重新添加。",
 };

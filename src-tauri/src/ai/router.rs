@@ -150,6 +150,13 @@ impl AiRouter {
         }
     }
 
+    /// Whether the model in use takes a whole video file in the request (a data URL), so a
+    /// tutorial video goes to it as it is rather than as frames and a transcript (plan 4.4): BYOK
+    /// Qwen-omni, measured 2026-12-08. The relay does not pass one on yet.
+    pub fn watches_inline(&self) -> bool {
+        self.config.api_provider == "qwen" && self.config.qwen_model.contains("omni")
+    }
+
     pub fn hears(&self) -> bool {
         match self.config.api_provider.as_str() {
             "gemini" => true,

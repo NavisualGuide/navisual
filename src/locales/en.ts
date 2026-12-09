@@ -742,6 +742,9 @@ export const en = {
   "err.fileOldOffice": "That is an older Office file. Open it in Word or PowerPoint, save it as .docx or .pptx, and attach that.",
   "tut.fileReading": "📎 Reading {name}…",
   "tut.videoReading": "🎬 Reading the video {name}… about a minute for every ten minutes of video.",
+  "tut.videoPercent": "{n}%",
+  "tut.videoStop": "Stop reading the video",
+  "tut.videoStopped": "Stopped reading the video.",
   "tut.videoNotHeard": "🎬 The narration wasn't written down: the AI model in use doesn't take sound. Navisual read the video's screens and the text on them.",
   "tut.videoNotHeardManaged": "🎬 The narration wasn't written down: managed mode doesn't listen to a video's narration yet. Navisual read the video's screens and the text on them. With your own Gemini key, or a Qwen omni model, the narration is written down too.",
   "tut.videoHeardFailed": "🎬 The narration couldn't be written down this time. Navisual read the video's screens and the text on them.",
@@ -773,6 +776,7 @@ export const en = {
   "tut.noteSignIn": "The page asks you to sign in, so Navisual can't read it. Open it in your browser, select all, copy, and paste the steps here. If its pictures matter, print it instead (Ctrl+P, Save as PDF) and attach the PDF with 📎.",
   "tut.noteVerification": "The site wants a person to pass a check first, so Navisual can't read it. Open it in your browser, select all, copy, and paste the steps here. If its pictures matter, print it instead (Ctrl+P, Save as PDF) and attach the PDF with 📎.",
   "tut.noteNoText": "The page shows almost no text without a browser. Open it in your browser, select all, copy, and paste the steps here.",
+  "tut.noteVideoModelChanged": "The video was prepared for a model that watches video, and the AI in use now does not. Attach it again with 📎.",
 };
 
 /** Every key the reference dictionary defines. Typing the call site and the other

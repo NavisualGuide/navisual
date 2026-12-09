@@ -819,6 +819,8 @@ struct AppState {
     /// A page the user pasted into the task box (`paste_tutorial`), waiting for the message it
     /// goes with. Taken by the next typed request; cleared by its ✕ and by a new task.
     pasted_page: parking_lot::Mutex<Option<tutorial::Attached>>,
+    /// Set by the panel's ✕ while a video is read (`cancel_video_read`); cleared when one starts.
+    video_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Snapshot of the most recent non-clear overlay. Stored so `restore_overlay`
@@ -7950,7 +7952,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             tutorial::for_log(base.as_str()),
             page.title
         );
-        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None });
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None, inline: None });
         Ok(Some(page))
     }
     #[cfg(not(windows))]
@@ -8047,7 +8049,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
             shown.millis,
             started.elapsed().as_millis()
         );
-        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None });
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None, inline: None });
         Ok(page)
     }
     #[cfg(not(windows))]
@@ -8076,13 +8078,13 @@ async fn pick_tutorial_file(label: String) -> Result<Option<String>, String> {
 /// an error code the panel translates (`ERROR_CODES`). Nothing is sent or logged anywhere but
 /// the local log, which names the file and never its folder.
 #[tauri::command]
-async fn attach_tutorial_file(state: State<'_, AppState>, path: String) -> Result<Option<PastedPage>, String> {
+async fn attach_tutorial_file(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<Option<PastedPage>, String> {
     let path = std::path::PathBuf::from(path);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let started = std::time::Instant::now();
     #[cfg(windows)]
     if tutorial::is_video(&path) {
-        return attach_tutorial_video(&state, path, name).await;
+        return attach_tutorial_video(&app, &state, path, name).await;
     }
     let read = tokio::task::spawn_blocking(move || tutorial::file::read_file(&path))
         .await
@@ -8117,58 +8119,33 @@ async fn attach_tutorial_file(state: State<'_, AppState>, path: String) -> Resul
         started.elapsed().as_millis(),
         page.title
     );
-    *state.pasted_page.lock() = Some(tutorial::Attached { doc: f.doc, taken: f.taken, prepared: None, more: None });
+    *state.pasted_page.lock() = Some(tutorial::Attached { doc: f.doc, taken: f.taken, prepared: None, more: None, inline: None });
     Ok(Some(page))
 }
 
-/// A video as a tutorial (plan 4.4, the general way): its frames read here, its narration
-/// written down by the model in use when that model hears (one request per ten minutes, BYOK
-/// only for now), then kept like a file. Logged locally: the name, never the folder.
+/// A video as a tutorial (plan 4.4): sent whole when the model in use watches video (BYOK
+/// Qwen-omni), else its frames read here and its narration written down by the model in use when
+/// that model hears (`tutorial::read_video_file`); then kept like a file. The panel is told how
+/// far it has got and can stop it (`cancel_video_read`). Logged locally: the name, never the
+/// folder.
 #[cfg(windows)]
 async fn attach_tutorial_video(
+    app: &AppHandle,
     state: &State<'_, AppState>,
     path: std::path::PathBuf,
     name: String,
 ) -> Result<Option<PastedPage>, String> {
     let started = std::time::Instant::now();
-    let read = match tokio::task::spawn_blocking(move || tutorial::read_video(&path, 0, 1)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            log::info!("[tutorial] video {name:?}: {e:#}");
-            return Err("video_unreadable".into());
+    let progress = video_progress(app, &state.video_cancel);
+    let (attached, video_note) = match tutorial::read_video_file(&state.ai_router, path, progress).await {
+        Ok(r) => r,
+        Err(code) => {
+            if code == "video_cancelled" {
+                log::info!("[tutorial] video {name:?}: the user stopped reading it");
+            }
+            return Err(code.into());
         }
-        Err(_) => return Err("video_unreadable".into()),
     };
-    let (secs, sampled, kept, pieces) = read.summary();
-    let (_, _, length) = read.stretch();
-    log::info!(
-        "[tutorial] video {name:?}: {secs} s read of {:?} s, {sampled} frames compared, {kept} kept, {pieces} pieces of sound, {} ms",
-        length.map(|ms| ms / 1000),
-        started.elapsed().as_millis()
-    );
-    let (heard, managed) = {
-        let mut router = state.ai_router.lock().await;
-        let managed = router.config.api_provider == "managed";
-        (tutorial::hear_video(&mut router, &read).await, managed)
-    };
-    let video_note = match &heard {
-        tutorial::transcribe::Heard::Said { segments, lang } => {
-            log::info!("[tutorial] video {name:?}: {} parts of narration ({lang:?})", segments.len());
-            None
-        }
-        tutorial::transcribe::Heard::NothingSaid => None,
-        // Managed is not the model's doing: the relay does not take sound yet.
-        tutorial::transcribe::Heard::CannotHear if managed => Some("video_not_heard_managed"),
-        tutorial::transcribe::Heard::CannotHear => Some("video_not_heard"),
-        tutorial::transcribe::Heard::Failed => Some("video_heard_failed"),
-    };
-    if let Some(note) = video_note {
-        log::info!("[tutorial] video {name:?}: the panel notes {note}");
-    }
-    let n = name.clone();
-    let attached = tokio::task::spawn_blocking(move || tutorial::finish_video(&n, read, &heard))
-        .await
-        .map_err(|_| "video_unreadable".to_string())?;
     let page = PastedPage {
         title: attached.doc.source.title.clone(),
         file: Some(name.clone()),
@@ -8186,6 +8163,28 @@ async fn attach_tutorial_video(
     );
     *state.pasted_page.lock() = Some(attached);
     Ok(Some(page))
+}
+
+/// How far reading a video has got, for the panel (`tutorial-video-progress`, a percent, sent
+/// when it changes), and whether to go on: false once the panel's ✕ is pressed. Clears the ✕.
+fn video_progress(app: &AppHandle, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> tutorial::Progress {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    cancel.store(false, Ordering::Relaxed);
+    let (app, cancel) = (app.clone(), cancel.clone());
+    let last = AtomicU32::new(u32::MAX);
+    std::sync::Arc::new(move |p| {
+        if last.swap(p, Ordering::Relaxed) != p {
+            let _ = app.emit("tutorial-video-progress", p);
+        }
+        !cancel.load(Ordering::Relaxed)
+    })
+}
+
+/// The panel's ✕ while a video is read: the reading stops at its next frame.
+#[tauri::command]
+fn cancel_video_read(state: State<'_, AppState>) {
+    state.video_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    log::info!("[tutorial] the user asked to stop reading the video");
 }
 
 /// The attached tutorial's ✕: it goes with nothing.
@@ -8224,14 +8223,15 @@ struct WatchedOnReply {
 /// video file is read, so a turn can run meanwhile; the result is dropped when the task or its
 /// tutorial changed in the meantime.
 #[tauri::command]
-async fn watch_on_tutorial(state: State<'_, AppState>) -> Result<WatchedOnReply, String> {
+async fn watch_on_tutorial(app: AppHandle, state: State<'_, AppState>) -> Result<WatchedOnReply, String> {
     let (id, mut followed) = {
         let router = state.ai_router.lock().await;
         let Some(s) = router.session_manager.current_session.as_ref() else { return Err("tutorial_more_none".into()) };
         let Some(f) = s.tutorial.clone() else { return Err("tutorial_more_none".into()) };
         (s.id, f)
     };
-    let done = tutorial::watch_on(&state.ai_router, &mut followed).await.map_err(str::to_string)?;
+    let progress = video_progress(&app, &state.video_cancel);
+    let done = tutorial::watch_on(&state.ai_router, &mut followed, progress).await.map_err(str::to_string)?;
     let mut router = state.ai_router.lock().await;
     let same = router
         .session_manager
@@ -10347,6 +10347,7 @@ pub fn run() {
                 export: parking_lot::Mutex::new(session_export::ExportBuffer::new()),
                 export_dest: parking_lot::Mutex::new(None),
                 pasted_page: parking_lot::Mutex::new(None),
+                video_cancel: Default::default(),
             });
 
             Ok(())
@@ -10384,6 +10385,7 @@ pub fn run() {
             read_open_page,
             attach_tutorial_file,
             watch_on_tutorial,
+            cancel_video_read,
             drop_tutorial,
             choose_tutorial_part,
             tutorial_picture,

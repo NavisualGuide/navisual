@@ -1,8 +1,10 @@
 //! A video made small enough to send whole (plan 4.4: Qwen takes a video inline up to 20 MiB),
-//! with what is built into Windows: Media Foundation decodes it, keeps one frame every
-//! `interval_ms` at no more than `max_width`, and writes H.264 in an MP4 with the sound.
-//! A model watching a video samples it at a fixed rate (Qwen 2 frames a second), so frames
-//! between are only bytes. Prototype, measured by `eval::compress_live`.
+//! with what is built into Windows: Media Foundation decodes it (on the graphics card when it
+//! can, `video::open_reader`), keeps one frame every `interval_ms` at no more than `max_width`,
+//! and writes H.264 in an MP4 with the sound. A model watching a video samples it at a fixed
+//! rate (Qwen 2 frames a second), so frames between are only bytes. One stretch at a time
+//! (`from_ms`, `window_ms`), as the budget takes it (`watch::WATCH_BUDGET_S`). Measured by
+//! `eval::compress_live` (plan 4.4, "Windows 转码").
 
 use anyhow::{anyhow, Context, Result};
 use windows::core::HSTRING;
@@ -10,7 +12,9 @@ use windows::Win32::Media::MediaFoundation::*;
 
 use super::video::MfSession;
 
+/// The app sends MP3 (`Settings::for_model`); the eval tries the others.
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 pub enum Sound {
     /// AAC in the MP4, 44.1 kHz mono at the encoder's lowest rate (96 kbit/s).
     Aac,
@@ -32,19 +36,48 @@ pub struct Settings {
     pub quality: Option<u32>,
     /// Frames between key frames.
     pub gop: Option<u32>,
+    /// The stretch made: from `from_ms`, at most `window_ms` (None: to the end).
+    pub from_ms: u64,
+    pub window_ms: Option<u64>,
+}
+
+impl Settings {
+    /// What a model is sent (plan 4.4): two frames a second, 1280 wide, quality 50 with a key frame
+    /// every five minutes (Windows' default puts one every few frames and the text blurs), MP3
+    /// sound, the processor's encoder (the card's was no better and differs between machines).
+    pub fn for_model(max_width: u32, quality: u32, from_ms: u64, window_ms: u64) -> Self {
+        Settings {
+            max_width,
+            interval_ms: 500,
+            video_bps: 150_000,
+            sound: Sound::Mp3,
+            hardware: false,
+            quality: Some(quality),
+            gop: Some(600),
+            from_ms,
+            window_ms: Some(window_ms),
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Made {
     pub frames: usize,
+    /// The last frame read, from the start of the video.
     pub duration_ms: u64,
     pub width: u32,
     pub height: u32,
+    /// The video goes on past the stretch made.
+    pub cut: bool,
+    /// The whole video's length, when the file says.
+    pub length_ms: Option<u64>,
 }
 
 const HNS: i64 = 10_000;
 
-pub fn compress(input: &std::path::Path, output: &std::path::Path, s: Settings) -> Result<Made> {
+/// Write `output` from `input` as `s` says. `progress` is told each frame's time (ms from the
+/// start of the video) and stops the work by answering false ([`super::Cancelled`]).
+pub fn compress(input: &std::path::Path, output: &std::path::Path, s: Settings, progress: &dyn Fn(u64) -> bool) -> Result<Made> {
     let _mf = MfSession::start()?;
     unsafe {
         let reader = super::video::open_reader(input)?;
@@ -76,6 +109,12 @@ pub fn compress(input: &std::path::Path, output: &std::path::Path, s: Settings) 
         nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
         nv12.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
         reader.SetCurrentMediaType(video, None, &nv12).context("decode to NV12")?;
+        let length_ms = reader
+            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|v| u64::try_from(&v).ok())
+            .map(|t| t / HNS as u64)
+            .filter(|&ms| ms > 0);
 
         let (rate, sub, bps) = match s.sound {
             Sound::Aac => (44_100u32, MFAudioFormat_AAC, 12_000u32),
@@ -148,9 +187,15 @@ pub fn compress(input: &std::path::Path, output: &std::path::Path, s: Settings) 
             }
             None => None,
         };
+        if s.from_ms > 0 {
+            // Lands on the key frame before; what comes before `from_ms` is dropped as it is read.
+            let at = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(s.from_ms as i64 * HNS);
+            reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &at).context("seek")?;
+        }
+        let end_ms = s.window_ms.map(|w| s.from_ms + w);
         writer.BeginWriting().context("begin")?;
 
-        let (mut next_ms, mut frames, mut last_ms) = (0u64, 0usize, 0u64);
+        let (mut next_ms, mut frames, mut last_ms, mut cut) = (s.from_ms, 0usize, s.from_ms, false);
         let (mut video_on, mut audio_on) = (true, aout.is_some());
         while video_on || audio_on {
             let (mut index, mut flags, mut ts) = (0u32, 0u32, 0i64);
@@ -171,26 +216,41 @@ pub fn compress(input: &std::path::Path, output: &std::path::Path, s: Settings) 
                 }
             }
             let Some(sample) = sample else { continue };
+            let ms = (ts.max(0) / HNS) as u64;
             if index == video {
-                let ms = (ts.max(0) / HNS) as u64;
-                last_ms = last_ms.max(ms);
+                if end_ms.is_some_and(|e| ms >= e) {
+                    // The rest is the next stretch's.
+                    cut = true;
+                    break;
+                }
                 if ms + 10 < next_ms {
                     continue;
                 }
-                // Stamped on the grid, so each frame stands until the next one.
+                last_ms = last_ms.max(ms);
+                if !progress(ms) {
+                    return Err(super::Cancelled.into());
+                }
+                // Stamped on the grid, so each frame stands until the next one; the stretch's own
+                // clock starts at 0.
                 let at = ((ms + 10) / s.interval_ms) * s.interval_ms;
                 next_ms = at + s.interval_ms;
                 let frame = plain_frame(&sample, w, h).with_context(|| format!("copy frame at {ms} ms"))?;
-                frame.SetSampleTime(at as i64 * HNS)?;
+                frame.SetSampleTime(at.saturating_sub(s.from_ms) as i64 * HNS)?;
                 frame.SetSampleDuration(s.interval_ms as i64 * HNS)?;
                 writer.WriteSample(vout, &frame).with_context(|| format!("write frame at {ms} ms"))?;
                 frames += 1;
             } else if let Some(a) = aout {
-                writer.WriteSample(a, &sample).with_context(|| format!("write sound at {} ms", ts / HNS))?;
+                // Sound from before the stretch (the seek lands early) or past its end is not the
+                // stretch's.
+                if ms + 10 < s.from_ms || end_ms.is_some_and(|e| ms >= e) {
+                    continue;
+                }
+                sample.SetSampleTime(ts - s.from_ms as i64 * HNS)?;
+                writer.WriteSample(a, &sample).with_context(|| format!("write sound at {ms} ms"))?;
             }
         }
         writer.Finalize().context("finish")?;
-        Ok(Made { frames, duration_ms: last_ms, width: w, height: h })
+        Ok(Made { frames, duration_ms: last_ms, width: w, height: h, cut, length_ms })
     }
 }
 

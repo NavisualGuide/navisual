@@ -381,6 +381,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   let dragActive = $state(false);
   /// The name of a file being read (a PDF takes about half a second a page), else null.
   let attaching = $state<string | null>(null);
+  // The file being read is a video: the chip shows how far it has got and a ✕ that stops it.
+  let attachingVideo = $state(false);
+  /// How far reading a video has got, in percent (`tutorial-video-progress`), while one is read
+  /// for the 📎 or for Keep watching; else null.
+  let videoPercent = $state<number | null>(null);
   // Removed with the panel, so a reloaded panel never handles one drop twice.
   let stopDragDrop: (() => void) | null = null;
   let tutorialAsk = $state<{ host: string; task: string; isReply: boolean; userEntryId: number; prevPhase: AppPhase } | null>(null);
@@ -409,6 +414,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     tutorial_more_failed: "tut.moreFailed",
     tutorial_youtube_needs_gemini: "tut.noteYoutubeNeedsGemini",
     video_unreadable: "err.videoUnreadable",
+    video_cancelled: "tut.videoStopped",
   };
   let tutorialRiskyCount = $derived(tutorialCard ? tutorialCard.steps.filter((s) => s.risk.length > 0).length : 0);
   // The backend's codes for how reading a tutorial ended (`tutorial_stage`), as one line in
@@ -425,6 +431,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     tutorial_sign_in: "tut.noteSignIn",
     tutorial_verification: "tut.noteVerification",
     tutorial_no_text: "tut.noteNoText",
+    tutorial_video_model_changed: "tut.noteVideoModelChanged",
   };
   const TUTORIAL_RISKS: Record<TutorialRisk, MessageKey> = {
     install: "tut.riskInstall",
@@ -3479,6 +3486,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       // The same list as the backend's `tutorial::video::EXTENSIONS`; only the wording differs.
       const video = /\.(mp4|m4v|mov|webm|mkv|avi|wmv)$/i.test(name);
       attaching = t(video ? "tut.videoReading" : "tut.fileReading", { name });
+      attachingVideo = video;
+      videoPercent = null;
       const page = await invoke<typeof pastedPage>("attach_tutorial_file", { path });
       if (!page) return;
       pastedPage = page;
@@ -3491,9 +3500,12 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
         autoGrowTaskInput();
       }
     } catch (e) {
-      addToHistory("system", "📎 " + errText(String(e), "err.fileUnreadable"));
+      const code = String(e);
+      addToHistory("system", "📎 " + (code === "video_cancelled" ? t("tut.videoStopped") : errText(code, "err.fileUnreadable")));
     } finally {
       attaching = null;
+      attachingVideo = false;
+      videoPercent = null;
     }
   }
 
@@ -3606,6 +3618,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   async function watchOn() {
     if (watchingOn || !tutorialCard) return;
     watchingOn = true;
+    videoPercent = null;
     try {
       const r = await invoke<{ card: TutorialCard; added: number; from_s: number; to_s: number }>("watch_on_tutorial");
       tutorialCard = r.card;
@@ -3619,7 +3632,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       if (code === "tutorial_more_none" && tutorialCard) tutorialCard = { ...tutorialCard, more_after_s: null };
     } finally {
       watchingOn = false;
+      videoPercent = null;
     }
+  }
+
+  // The ✕ beside a video being read: it stops at its next frame, and the call that read it
+  // comes back as `video_cancelled`.
+  function stopVideoRead() {
+    invoke("cancel_video_read").catch(() => {});
   }
 
   // A part of the tutorial chosen on the card (or null: let Navisual pick from the screen).
@@ -4623,6 +4643,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     listen("pointer_behind_panel", () => {
       behindPanel = true;
     });
+    listen<number>("tutorial-video-progress", (e) => {
+      if (attachingVideo || watchingOn) videoPercent = e.payload;
+    });
     // Reading a tutorial: "reading" when the page is fetched, "done" with a code when the
     // digest is back or reading failed. Anything but a ready tutorial says why in one line.
     listen<{ stage: string; code?: string }>("tutorial_stage", (e) => {
@@ -4980,8 +5003,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
           <div class="tut-more">
             <span class="tut-more-text">{t("tut.moreWatched", { min: Math.round(tutorialCard.more_after_s / 60) })}</span>
             <button class="tut-drop" onclick={watchOn} disabled={watchingOn} title={t("tut.moreTitle")}>
-              {watchingOn ? t("tut.moreBusy") : t("tut.moreButton")}
+              {watchingOn ? t("tut.moreBusy") : t("tut.moreButton")}{#if watchingOn && videoPercent != null}&nbsp;{t("tut.videoPercent", { n: videoPercent })}{/if}
             </button>
+            {#if watchingOn}
+              <button class="stale-dismiss" onclick={stopVideoRead} title={t("tut.videoStop")} aria-label={t("tut.videoStop")}>✕</button>
+            {/if}
           </div>
         {/if}
         {#if tutorialExpanded}
@@ -5551,6 +5577,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       {#if attaching}
         <div class="pasted-chip" role="status">
           <span class="pasted-chip-text">{attaching}</span>
+          {#if attachingVideo}
+            {#if videoPercent != null}<span class="pasted-chip-meta">{t("tut.videoPercent", { n: videoPercent })}</span>{/if}
+            <button class="stale-dismiss" onclick={stopVideoRead} title={t("tut.videoStop")} aria-label={t("tut.videoStop")}>✕</button>
+          {/if}
         </div>
       {:else if pastedPage}
         <div class="pasted-chip" role="status">

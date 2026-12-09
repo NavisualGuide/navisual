@@ -34,7 +34,7 @@ pub mod paste;
 mod pdf;
 #[cfg(windows)]
 mod video;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 mod compress;
 pub mod route;
 pub mod transcribe;
@@ -91,6 +91,44 @@ pub struct ReadPage {
     pub pictures: images::Pictures,
     /// The rest of a video file past the stretch read (`video`), for the card's "watch on".
     pub more: Option<route::More>,
+    /// A video file sent whole to the model ([`InlineVideo`]).
+    pub inline: Option<InlineVideo>,
+}
+
+/// A video file's stretch sent whole to a model that watches video (BYOK Qwen-omni; plan 4.4,
+/// the founder's go-ahead of 2026-12-08), as the data URL the request carries.
+#[derive(Clone)]
+pub struct InlineVideo {
+    pub name: String,
+    pub data_url: String,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub length_ms: Option<u64>,
+    /// The bytes sent, before base64.
+    pub bytes: usize,
+    /// Made smaller here (`compress`), or sent as it is.
+    pub compressed: bool,
+}
+
+/// The user stopped reading a video (the panel's ✕).
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Told how far reading a video has got, in percent of the stretch; answers false to stop it.
+pub type Progress = std::sync::Arc<dyn Fn(u32) -> bool + Send + Sync>;
+
+/// A Progress that never stops anything, for the eval.
+#[cfg(test)]
+pub fn no_progress() -> Progress {
+    std::sync::Arc::new(|_| true)
 }
 
 /// Download the page, then its pictures (text read by OCR). Only the page itself can fail; a
@@ -115,6 +153,7 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
             #[cfg(windows)]
             pictures: Default::default(),
             more: None,
+            inline: None,
         });
     }
     #[allow(unused_mut)]
@@ -170,6 +209,7 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
         #[cfg(windows)]
         pictures,
         more: None,
+        inline: None,
     })
 }
 
@@ -183,6 +223,8 @@ pub struct Attached {
     pub prepared: Option<Prepared>,
     /// A video file's rest past the stretch read (`ReadPage::more`).
     pub more: Option<route::More>,
+    /// A video file sent whole ([`InlineVideo`]).
+    pub inline: Option<InlineVideo>,
 }
 
 #[cfg(windows)]
@@ -240,8 +282,9 @@ pub fn is_video(path: &std::path::Path) -> bool {
 /// (`watch::WATCH_BUDGET_S`), read on this machine, the frames numbered from `first_picture`.
 /// Blocking; seconds a minute.
 #[cfg(windows)]
-pub fn read_video(path: &std::path::Path, from_ms: u64, first_picture: usize) -> anyhow::Result<VideoRead> {
-    let video = video::read(path, from_ms)?;
+pub fn read_video(path: &std::path::Path, from_ms: u64, first_picture: usize, progress: &dyn Fn(u32) -> bool) -> anyhow::Result<VideoRead> {
+    let span = stretch_ms(path, from_ms);
+    let video = video::read(path, from_ms, &|ms| progress(percent(ms, from_ms, span)))?;
     let pieces = video::sound_pieces(&video.audio, video.start_ms)?;
     Ok(VideoRead { video, pieces, path: path.to_path_buf(), first_picture })
 }
@@ -278,12 +321,171 @@ pub fn finish_video(name: &str, read: VideoRead, heard: &transcribe::Heard) -> A
         taken: Default::default(),
         prepared: Some(images::Pictures { read: read_pictures, skipped: Vec::new() }),
         more,
+        inline: None,
     }
+}
+
+/// How long the stretch from `from_ms` is: the budget, or what is left of the video.
+#[cfg(windows)]
+fn stretch_ms(path: &std::path::Path, from_ms: u64) -> u64 {
+    let window = watch::WATCH_BUDGET_S * 1000;
+    video::length_ms(path).map(|l| l.saturating_sub(from_ms).min(window)).filter(|&s| s > 0).unwrap_or(window)
+}
+
+fn percent(ms: u64, from_ms: u64, span: u64) -> u32 {
+    (ms.saturating_sub(from_ms) * 100 / span.max(1)).min(100) as u32
+}
+
+/// Bytes a video may have to go inline: DashScope takes a data URL up to 20 MiB (measured
+/// 2026-12-08), and base64 makes 3 bytes 4, with room to spare.
+pub const MAX_INLINE_BYTES: usize = 15_000_000;
+
+/// A video file's stretch from `from_ms`, ready to send whole ([`InlineVideo`]), and the rest
+/// when the video goes on. A small file that starts here and fits the budget goes as it is
+/// (MP4 and WebM: the two formats Qwen was measured on); anything else is made smaller here,
+/// 1280 wide, then 960 at a lower quality when that is still too big for the request. Blocking.
+#[cfg(windows)]
+pub fn inline_video(path: &std::path::Path, from_ms: u64, progress: &dyn Fn(u32) -> bool) -> anyhow::Result<(InlineVideo, Option<route::More>)> {
+    use base64::Engine as _;
+    let window = watch::WATCH_BUDGET_S * 1000;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let length_ms = video::length_ms(path);
+    let size = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(usize::MAX);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let as_it_is = from_ms == 0 && size <= MAX_INLINE_BYTES && matches!(ext.as_str(), "mp4" | "webm") && length_ms.is_some_and(|l| l <= window);
+    let (bytes, mime, to_ms, cut) = if as_it_is {
+        (std::fs::read(path)?, watch::mime_of(path), length_ms.unwrap_or(0), false)
+    } else {
+        let span = length_ms.map(|l| l.saturating_sub(from_ms).min(window)).filter(|&s| s > 0).unwrap_or(window);
+        let mut made = None;
+        for (width, quality) in [(1280, 50), (960, 35)] {
+            let tmp = std::env::temp_dir().join(format!(
+                "navisual-video-{}-{}.mp4",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+            ));
+            let started = std::time::Instant::now();
+            let done = compress::compress(path, &tmp, compress::Settings::for_model(width, quality, from_ms, window), &|ms| {
+                progress(percent(ms, from_ms, span))
+            });
+            let bytes = done.as_ref().ok().and_then(|_| std::fs::read(&tmp).ok());
+            let _ = std::fs::remove_file(&tmp);
+            let m = done?;
+            let bytes = bytes.ok_or_else(|| anyhow::anyhow!("the compressed video could not be read back"))?;
+            log::info!(
+                "[tutorial] video {name:?} {from_ms}-{} ms made {} KB, {} frames at {}x{}, quality {quality}, in {} ms",
+                m.duration_ms,
+                bytes.len() / 1024,
+                m.frames,
+                m.width,
+                m.height,
+                started.elapsed().as_millis()
+            );
+            if bytes.len() <= MAX_INLINE_BYTES {
+                made = Some((bytes, m));
+                break;
+            }
+        }
+        let (bytes, m) = made.ok_or_else(|| anyhow::anyhow!("too large to send whole even at 960 wide"))?;
+        let to = if m.cut { from_ms + window } else { m.length_ms.unwrap_or(m.duration_ms).max(m.duration_ms) };
+        (bytes, "video/mp4", to, m.cut)
+    };
+    let more = cut.then(|| route::More {
+        watched_s: to_ms / 1000,
+        from: route::MoreFrom::File { path: Some(path.to_path_buf()), name: name.clone(), next_ms: to_ms, next_picture: 1 },
+    });
+    let data_url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+    Ok((InlineVideo { name, data_url, from_ms, to_ms, length_ms, bytes: bytes.len(), compressed: !as_it_is }, more))
+}
+
+/// What a video sent whole stands as before the request: its name and length. The model reads
+/// the video itself (`watch::inline_messages`).
+pub fn inline_doc(v: &InlineVideo) -> TutorialDoc {
+    let stem = std::path::Path::new(&v.name).file_stem().and_then(|s| s.to_str()).unwrap_or(&v.name).to_string();
+    let length = transcribe::clock(v.length_ms.unwrap_or(v.to_ms));
+    TutorialDoc {
+        source: Source { url: file::address_of(&v.name), title: Some(stem.clone()), lang: None },
+        blocks: vec![Block::Heading { level: 1, text: stem }, Block::Para { text: format!("A video, {length} long, sent whole to the AI to watch.") }],
+    }
+}
+
+/// A video file attached as a tutorial (the panel's 📎 or a drop), read for the next request:
+/// sent whole when the model in use watches video ([`inline_video`]), else its frames read here
+/// and its sound written down by the model when it hears (`video`, `transcribe`). Also a note
+/// code for the panel when the sound was not written down. An error is a code the panel
+/// translates; a whole-video attempt that fails falls back to frames.
+#[cfg(windows)]
+pub async fn read_video_file(
+    router: &tokio::sync::Mutex<crate::ai::router::AiRouter>,
+    path: std::path::PathBuf,
+    progress: Progress,
+) -> Result<(Attached, Option<&'static str>), &'static str> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let started = std::time::Instant::now();
+    if router.lock().await.watches_inline() {
+        let (p, pr) = (path.clone(), progress.clone());
+        match tokio::task::spawn_blocking(move || inline_video(&p, 0, &*pr)).await {
+            Ok(Ok((v, more))) => {
+                log::info!(
+                    "[tutorial] video {name:?}: sent whole, {} KB ({}), 0-{} ms of {:?}, {} ms",
+                    v.bytes / 1024,
+                    if v.compressed { "made smaller" } else { "as it is" },
+                    v.to_ms,
+                    v.length_ms,
+                    started.elapsed().as_millis()
+                );
+                let doc = inline_doc(&v);
+                return Ok((Attached { doc, taken: Default::default(), prepared: None, more, inline: Some(v) }, None));
+            }
+            Ok(Err(e)) if e.is::<Cancelled>() => return Err("video_cancelled"),
+            Ok(Err(e)) => log::info!("[tutorial] video {name:?} not sent whole ({e:#}); its frames are read instead"),
+            Err(_) => return Err("video_unreadable"),
+        }
+    }
+    let (p, pr) = (path.clone(), progress.clone());
+    let read = match tokio::task::spawn_blocking(move || read_video(&p, 0, 1, &*pr)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) if e.is::<Cancelled>() => return Err("video_cancelled"),
+        Ok(Err(e)) => {
+            log::info!("[tutorial] video {name:?}: {e:#}");
+            return Err("video_unreadable");
+        }
+        Err(_) => return Err("video_unreadable"),
+    };
+    let (secs, sampled, kept, pieces) = read.summary();
+    let (_, _, length) = read.stretch();
+    log::info!(
+        "[tutorial] video {name:?}: {secs} s read of {:?} s, {sampled} frames compared, {kept} kept, {pieces} pieces of sound, {} ms",
+        length.map(|ms| ms / 1000),
+        started.elapsed().as_millis()
+    );
+    let (heard, managed) = {
+        let mut r = router.lock().await;
+        let managed = r.config.api_provider == "managed";
+        (hear_video(&mut r, &read).await, managed)
+    };
+    let note = match &heard {
+        transcribe::Heard::Said { segments, lang } => {
+            log::info!("[tutorial] video {name:?}: {} parts of narration ({lang:?})", segments.len());
+            None
+        }
+        transcribe::Heard::NothingSaid => None,
+        // Managed is not the model's doing: the relay does not take sound yet.
+        transcribe::Heard::CannotHear if managed => Some("video_not_heard_managed"),
+        transcribe::Heard::CannotHear => Some("video_not_heard"),
+        transcribe::Heard::Failed => Some("video_heard_failed"),
+    };
+    if let Some(n) = note {
+        log::info!("[tutorial] video {name:?}: the panel notes {n}");
+    }
+    let n = name.clone();
+    let attached = tokio::task::spawn_blocking(move || finish_video(&n, read, &heard)).await.map_err(|_| "video_unreadable")?;
+    Ok((attached, note))
 }
 
 /// An attached tutorial: already converted, so only its pictures are read.
 pub async fn read_attached(a: Attached) -> ReadPage {
-    let Attached { doc, taken, prepared, more } = a;
+    let Attached { doc, taken, prepared, more, inline } = a;
     #[cfg(windows)]
     let pictures = {
         let started = std::time::Instant::now();
@@ -309,6 +511,7 @@ pub async fn read_attached(a: Attached) -> ReadPage {
         #[cfg(windows)]
         pictures,
         more,
+        inline,
     }
 }
 
@@ -413,10 +616,20 @@ pub async fn first_turn_block(
     } else if !videos.is_empty() && youtube.is_none() {
         log::info!("[tutorial] the page plays {} YouTube video(s), not watched: provider is {}", videos.len(), router.config.api_provider);
     }
-    let messages = match &youtube {
-        Some(v) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
-        None if watches => watch::with_embedded(digest::messages(&page.doc, &pictures), &parts),
-        None => digest::messages(&page.doc, &pictures),
+    // A video file sent whole goes only to the model it was made for: another provider would drop
+    // the video and digest an empty request.
+    if page.inline.is_some() && !router.watches_inline() {
+        log::info!("[tutorial] a video made to send whole, and the model is now {} {}: not sent", router.config.api_provider, router.active_model());
+        return (String::new(), None, Outcome::VideoModelChanged);
+    }
+    if let Some(v) = &page.inline {
+        log::info!("[tutorial] video {:?} watched whole by {} ({} KB)", v.name, router.active_model(), v.bytes / 1024);
+    }
+    let messages = match (&page.inline, &youtube) {
+        (Some(v), _) => watch::inline_messages(v),
+        (None, Some(v)) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
+        (None, None) if watches => watch::with_embedded(digest::messages(&page.doc, &pictures), &parts),
+        (None, None) => digest::messages(&page.doc, &pictures),
     };
     let more = match next {
         Some(n) => Some(route::More {
@@ -498,16 +711,50 @@ pub struct WatchedOn {
 pub async fn watch_on(
     router: &tokio::sync::Mutex<crate::ai::router::AiRouter>,
     followed: &mut route::Followed,
+    progress: Progress,
 ) -> Result<WatchedOn, &'static str> {
     let Some(more) = followed.more.clone().filter(route::More::available) else { return Err("tutorial_more_none") };
     let last = followed.digest.steps.iter().map(|s| s.n).max().unwrap_or(0);
     let so_far = followed.digest.list_text();
+    // A video file's next stretch goes whole when the model watches video; it falls back to its
+    // frames when it cannot be made small enough.
+    #[cfg(windows)]
+    let mut inline_made = match &more.from {
+        route::MoreFrom::File { path: Some(path), name, next_ms, .. } if router.lock().await.watches_inline() => {
+            let (p, from, pr) = (path.clone(), *next_ms, progress.clone());
+            let started = std::time::Instant::now();
+            match tokio::task::spawn_blocking(move || inline_video(&p, from, &*pr)).await {
+                Ok(Ok(made)) => {
+                    log::info!(
+                        "[tutorial] watching on: {name:?} sent whole, {}-{} ms, {} KB, {} ms to make",
+                        made.0.from_ms,
+                        made.0.to_ms,
+                        made.0.bytes / 1024,
+                        started.elapsed().as_millis()
+                    );
+                    Some(made)
+                }
+                Ok(Err(e)) if e.is::<Cancelled>() => return Err("video_cancelled"),
+                Ok(Err(e)) => {
+                    log::info!("[tutorial] watching on: {name:?} not sent whole ({e:#}); its frames are read instead");
+                    None
+                }
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+    #[cfg(not(windows))]
+    let mut inline_made: Option<(InlineVideo, Option<route::More>)> = None;
+    // A later clip sent whole has its own clock from 0:00; its steps' times move by its start.
+    let mut shift_s = 0u32;
     let (messages, page, next, to_s) = match &more.from {
         route::MoreFrom::Watch { videos, next } => {
             if router.lock().await.gemini().is_none() {
                 return Err("tutorial_youtube_needs_gemini");
             }
             let (parts, after) = watch::plan(videos, *next, watch::WATCH_BUDGET_S);
+            let _ = &progress;
             if parts.is_empty() {
                 followed.more = None;
                 return Err("tutorial_more_none");
@@ -519,16 +766,30 @@ pub async fn watch_on(
                 watched_s: more.watched_s + taken,
                 from: route::MoreFrom::Watch { videos: videos.clone(), next: n },
             });
-            (watch::continued(&followed.digest.title, &so_far, last, &parts), None, next, more.watched_s + taken)
+            let videos: Vec<serde_json::Value> = parts.iter().flat_map(watch::Part::attached).collect();
+            (watch::continued(&followed.digest.title, &so_far, last, videos), None, next, more.watched_s + taken)
+        }
+        _ if inline_made.is_some() => {
+            let (v, after) = inline_made.take().expect("checked");
+            shift_s = (v.from_ms / 1000) as u32;
+            let watched = v.to_ms / 1000;
+            let next = after.map(|mut m| {
+                m.watched_s = watched;
+                m
+            });
+            (watch::continued(&followed.digest.title, &so_far, last, watch::inline_parts(&v).to_vec()), None, next, watched)
         }
         #[cfg(windows)]
         route::MoreFrom::File { path: Some(path), name, next_ms, next_picture } => {
-            let (p, from, first) = (path.clone(), *next_ms, *next_picture);
+            let (p, from, first, pr) = (path.clone(), *next_ms, *next_picture, progress.clone());
             let started = std::time::Instant::now();
-            let read = tokio::task::spawn_blocking(move || read_video(&p, from, first))
+            let read = tokio::task::spawn_blocking(move || read_video(&p, from, first, &*pr))
                 .await
                 .map_err(|_| "video_unreadable")?
                 .map_err(|e| {
+                    if e.is::<Cancelled>() {
+                        return "video_cancelled";
+                    }
                     log::info!("[tutorial] video {name:?} from {} ms: {e:#}", from);
                     "video_unreadable"
                 })?;
@@ -558,7 +819,10 @@ pub async fn watch_on(
         let ms = started.elapsed().as_millis();
         match sent {
             Ok((args, _, _)) => {
-                let d = digest::parse(&args);
+                let mut d = digest::parse(&args);
+                for s in d.steps.iter_mut() {
+                    s.at = s.at.map(|a| a + shift_s);
+                }
                 let added = if matches!(d.kind, digest::Kind::NotTutorial | digest::Kind::Reference) { 0 } else { followed.digest.extend_with(d) };
                 log::info!("[tutorial] watched on to {to_s} s: {added} steps added, {ms} ms (attempt {attempt})");
                 followed.more = next;
@@ -582,6 +846,8 @@ pub enum Outcome {
     NotDigested,
     /// A YouTube video with a provider that cannot watch one: guided as an ordinary task.
     YoutubeNeedsGemini,
+    /// A video file made to send whole, and the provider changed before it went: not sent.
+    VideoModelChanged,
 }
 
 impl Outcome {
@@ -591,6 +857,7 @@ impl Outcome {
             Outcome::NotTutorial => "tutorial_not_tutorial",
             Outcome::NotDigested => "tutorial_not_digested",
             Outcome::YoutubeNeedsGemini => "tutorial_youtube_needs_gemini",
+            Outcome::VideoModelChanged => "tutorial_video_model_changed",
         }
     }
 }

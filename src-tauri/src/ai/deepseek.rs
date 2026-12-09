@@ -110,7 +110,15 @@ impl DeepSeekClient {
         if self.name == "Qwen" {
             payload["enable_thinking"] = json!(false);
         }
-        let response = self.client.post(&self.base_url).bearer_auth(&self.api_key).json(&payload).send().await?;
+        let mut request = self.client.post(&self.base_url).bearer_auth(&self.api_key).json(&payload);
+        // A whole video (`tutorial::watch::inline_messages`): 15 minutes took Qwen up to 148 s.
+        let watching = messages
+            .iter()
+            .any(|m| m["content"].as_array().is_some_and(|a| a.iter().any(|p| p["type"] == "video_url")));
+        if watching {
+            request = request.timeout(Duration::from_secs(300));
+        }
+        let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
             bail!("{} API error ({}): {}", self.name, status, response.text().await?);

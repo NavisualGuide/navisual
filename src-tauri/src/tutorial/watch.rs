@@ -69,16 +69,44 @@ and what is said; when they disagree, trust the screen. Copy on-screen names as 
 Leave image empty and give each step at, when it is shown being done, as m:ss of its video.";
 
 /// The digest request for the next part of watched videos (the card's "watch on"): the steps so
-/// far as text, and the parts to watch now.
-pub fn continued(title: &str, so_far: &str, last_step: u32, parts: &[Part]) -> Vec<Value> {
+/// far as text, and the videos to watch now, each after its label ([`Part::attached`],
+/// [`inline_parts`]).
+pub fn continued(title: &str, so_far: &str, last_step: u32, videos: Vec<Value>) -> Vec<Value> {
     let mut content = vec![json!({"type": "text", "text": format!(
         "[Tutorial video, continued] {title}\nSteps already taken, 1 to {last_step}:\n{so_far}"
     )})];
-    for p in parts {
-        content.extend(p.attached());
-    }
+    content.extend(videos);
     vec![
         json!({"role": "system", "content": format!("{}{CONTINUED_NOTE}", super::digest::SYSTEM)}),
+        json!({"role": "user", "content": content}),
+    ]
+}
+
+/// A video file sent whole (Qwen-omni, plan 4.4): its label and the video as a data URL. A
+/// later stretch is a clip of its own, whose clock starts at 0:00; the label says where it
+/// stands in the video, and the steps' times are moved by its start after (`watch_on`).
+pub fn inline_parts(v: &super::InlineVideo) -> [Value; 2] {
+    let clock = super::transcribe::clock;
+    let label = if v.from_ms > 0 {
+        format!(
+            "[Video: {}, the part from {} to {}, as a clip whose own clock starts at 0:00; give at by the clip's clock]",
+            v.name,
+            clock(v.from_ms),
+            clock(v.to_ms)
+        )
+    } else {
+        format!("[Video: {}, from 0:00 to {}]", v.name, clock(v.to_ms))
+    };
+    [json!({"type": "text", "text": label}), json!({"type": "video_url", "video_url": {"url": v.data_url}})]
+}
+
+/// The digest request for a video file sent whole: as [`messages`], with the video inline.
+pub fn inline_messages(v: &super::InlineVideo) -> Vec<Value> {
+    let length = super::transcribe::clock(v.length_ms.unwrap_or(v.to_ms));
+    let mut content = vec![json!({"type": "text", "text": format!("[Tutorial video] {}, {length} long", v.name)})];
+    content.extend(inline_parts(v));
+    vec![
+        json!({"role": "system", "content": format!("{}{VIDEO_NOTE}", super::digest::SYSTEM)}),
         json!({"role": "user", "content": content}),
     ]
 }
@@ -105,7 +133,7 @@ pub struct Part {
 
 impl Part {
     /// The label and the video, as the request carries them.
-    fn attached(&self) -> [Value; 2] {
+    pub fn attached(&self) -> [Value; 2] {
         let (from, to) = (super::transcribe::clock(self.from_s * 1000), super::transcribe::clock(self.to_s * 1000));
         let mut file = json!({"uri": self.url, "end_s": self.to_s});
         if self.from_s > 0 {
@@ -359,13 +387,36 @@ The page also plays videos"));
     #[test]
     fn a_later_part_starts_where_the_last_one_stopped() {
         let p = [Part { url: "https://www.youtube.com/watch?v=x".into(), from_s: 900, to_s: 1800 }];
-        let m = continued("Pants", "1. Click Add\n", 12, &p);
+        let m = continued("Pants", "1. Click Add\n", 12, p.iter().flat_map(Part::attached).collect());
         let body = crate::ai::one_call::gemini_body(&m, &super::super::digest::tool(), None);
         let parts = &body["contents"][0]["parts"];
         assert!(parts[0]["text"].as_str().unwrap().starts_with("[Tutorial video, continued] Pants\nSteps already taken, 1 to 12:"));
         assert_eq!(parts[1]["text"], "[Video: https://www.youtube.com/watch?v=x, watched from 15:00 to 30:00]");
         assert_eq!(parts[2]["videoMetadata"], json!({"startOffset": "900s", "endOffset": "1800s"}));
         assert!(body["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("give only the steps it adds after those"));
+    }
+
+    #[test]
+    fn a_video_sent_whole_goes_as_a_video_url_with_its_stretch() {
+        let v = |from_ms, to_ms| super::super::InlineVideo {
+            name: "pants.webm".into(),
+            data_url: "data:video/mp4;base64,AAAA".into(),
+            from_ms,
+            to_ms,
+            length_ms: Some(1_665_000),
+            bytes: 3,
+            compressed: true,
+        };
+        let m = inline_messages(&v(0, 900_000));
+        let c = m[1]["content"].as_array().unwrap();
+        assert_eq!(c[0]["text"], "[Tutorial video] pants.webm, 27:45 long");
+        assert_eq!(c[1]["text"], "[Video: pants.webm, from 0:00 to 15:00]");
+        assert_eq!(c[2], json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}));
+        // Qwen's body keeps it as it is (JSON mode, pictures on).
+        let body = crate::ai::one_call::chat_json_body("qwen3.8-omni-flash", &m, &super::super::digest::tool(), true, true, Some(100));
+        assert_eq!(body["messages"][1]["content"][2]["type"], "video_url");
+        let later = inline_parts(&v(900_000, 1_665_000));
+        assert!(later[0]["text"].as_str().unwrap().contains("the part from 15:00 to 27:45, as a clip whose own clock starts at 0:00"));
     }
 
     #[test]
