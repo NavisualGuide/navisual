@@ -383,6 +383,12 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   let attaching = $state<string | null>(null);
   // The file being read is a video: the chip shows how far it has got and a ✕ that stops it.
   let attachingVideo = $state(false);
+  /// A video met a Qwen model that is not an omni one (`video_qwen_not_omni`): the panel asks
+  /// whether to switch to `QWEN_VIDEO_MODEL`, and on yes runs this again; on no, nothing is read
+  /// (the founder, 2026-12-08).
+  let omniAsk = $state<(() => Promise<void>) | null>(null);
+  // The backend's `ai::router::QWEN_VIDEO_MODEL`.
+  const QWEN_VIDEO_MODEL = "qwen3.8-omni-flash";
   /// How far reading a video has got, in percent (`tutorial-video-progress`), while one is read
   /// for the 📎 or for Keep watching; else null.
   let videoPercent = $state<number | null>(null);
@@ -3501,6 +3507,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       }
     } catch (e) {
       const code = String(e);
+      if (code === "video_qwen_not_omni") {
+        const again = path;
+        omniAsk = () => attachFile(again);
+        return;
+      }
       addToHistory("system", "📎 " + (code === "video_cancelled" ? t("tut.videoStopped") : errText(code, "err.fileUnreadable")));
     } finally {
       attaching = null;
@@ -3626,6 +3637,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       addToHistory("system", "📖 " + (r.added > 0 ? t("tut.moreAdded", { min, n: r.added }) : t("tut.moreNoSteps", { min })));
     } catch (e) {
       const code = String(e);
+      if (code === "video_qwen_not_omni") {
+        omniAsk = () => watchOn();
+        return;
+      }
       if (code !== "tutorial_more_stale") {
         addToHistory("system", "📖 " + t(WATCH_ON_ERRORS[code] ?? "tut.moreFailed"));
       }
@@ -3634,6 +3649,27 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       watchingOn = false;
       videoPercent = null;
     }
+  }
+
+  // The answer to `omniAsk`. Yes saves the Qwen model as the Settings tab would, then reads the
+  // video; no reads nothing.
+  async function answerOmni(yes: boolean) {
+    const again = omniAsk;
+    omniAsk = null;
+    if (!again) return;
+    if (!yes) {
+      addToHistory("system", "🎬 " + t("tut.omniDeclined"));
+      return;
+    }
+    settingsForm = { ...settingsForm, qwen_model: QWEN_VIDEO_MODEL };
+    try {
+      await invoke("save_settings", { payload: settingsForm });
+    } catch (e) {
+      addToHistory("system", "🎬 " + String(e));
+      return;
+    }
+    addToHistory("system", "🎬 " + t("tut.omniSwitched", { model: QWEN_VIDEO_MODEL }));
+    await again();
   }
 
   // The ✕ beside a video being read: it stops at its next frame, and the call that read it
@@ -5573,6 +5609,13 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
           {t("tut.openPageOffer", { app: friendlyName(sharedApp.exe_name) || sharedApp.app_name })}
           <span class="pasted-chip-meta"> · {browserOffer}</span>
         </button>
+      {/if}
+      {#if omniAsk}
+        <div class="pasted-chip" role="status">
+          <span class="pasted-chip-text omni-ask">{t("tut.omniAsk", { model: QWEN_VIDEO_MODEL })}</span>
+          <button class="tut-drop" onclick={() => answerOmni(true)}>{t("tut.omniYes")}</button>
+          <button class="tut-drop" onclick={() => answerOmni(false)}>{t("tut.omniNo")}</button>
+        </div>
       {/if}
       {#if attaching}
         <div class="pasted-chip" role="status">
@@ -8826,6 +8869,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     white-space: nowrap;
   }
   .pasted-chip-meta { color: var(--text-tertiary); }
+  /* The question wraps: it is the whole message, not a title to cut short. */
+  .pasted-chip-text.omni-ask { white-space: normal; }
   .open-page-offer {
     display: block;
     width: 100%;

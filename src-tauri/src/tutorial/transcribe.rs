@@ -145,7 +145,7 @@ pub async fn run(router: &mut crate::ai::router::AiRouter, pieces: &[(u64, u64, 
     let (mut all, mut lang) = (Vec::new(), None);
     for (offset, ms, mp3) in pieces {
         let started = std::time::Instant::now();
-        let sent = router.send_video_request(messages(mp3, *ms), tool(), MAX_TOKENS).await;
+        let sent = router.send_tool_request(messages(mp3, *ms), tool(), MAX_TOKENS, None).await;
         let parsed = sent.and_then(|(args, input, output)| {
             log::info!(
                 "[tutorial] transcript of {}-{}: {input} in / {output} out, {} ms",

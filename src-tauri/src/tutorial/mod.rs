@@ -501,6 +501,10 @@ pub async fn read_video_file(
 ) -> Result<(Attached, Option<&'static str>), &'static str> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let started = std::time::Instant::now();
+    if router.lock().await.qwen_needs_omni() {
+        log::info!("[tutorial] video {name:?} not read: Qwen without an omni model; the panel offers {}", crate::ai::router::QWEN_VIDEO_MODEL);
+        return Err("video_qwen_not_omni");
+    }
     let watcher = router.lock().await.video_watcher();
     if let Some(w) = watcher {
         let (p, pr) = (path.clone(), progress.clone());
@@ -706,11 +710,7 @@ pub async fn first_turn_block(
     // upload is deleted when `_upload` goes, however this ends.
     let (video, _upload) = match &page.inline {
         Some(v) => {
-            let model = match v.watcher {
-                crate::ai::router::VideoWatcher::Qwen => router.qwen_video_model(),
-                crate::ai::router::VideoWatcher::Gemini => router.active_model(),
-            };
-            log::info!("[tutorial] video {:?} watched whole by {model} ({} KB)", v.name, v.bytes / 1024);
+            log::info!("[tutorial] video {:?} watched whole by {} ({} KB)", v.name, router.active_model(), v.bytes / 1024);
             match video_part(v, router.gemini().map(|g| g.files())).await {
                 Ok((part, up)) => (Some(part), up),
                 Err(e) => {
@@ -736,11 +736,7 @@ pub async fn first_turn_block(
     };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
-        let sent = if page.inline.is_some() {
-            router.send_video_request(messages.clone(), digest::tool(), digest::MAX_TOKENS).await
-        } else {
-            router.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await
-        };
+        let sent = router.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
         let ms = started.elapsed().as_millis();
         match sent {
             Ok((args, _, _)) => {
@@ -818,6 +814,10 @@ pub async fn watch_on(
     let so_far = followed.digest.list_text();
     // A video file's next stretch goes whole when the model watches video; it falls back to its
     // frames when it cannot be made small enough.
+    if matches!(more.from, route::MoreFrom::File { .. }) && router.lock().await.qwen_needs_omni() {
+        log::info!("[tutorial] watching on: Qwen without an omni model; the panel offers {}", crate::ai::router::QWEN_VIDEO_MODEL);
+        return Err("video_qwen_not_omni");
+    }
     #[cfg(windows)]
     let watcher = router.lock().await.video_watcher();
     #[cfg(windows)]
@@ -850,8 +850,8 @@ pub async fn watch_on(
     let mut inline_made: Option<(InlineVideo, Option<route::More>)> = None;
     // A later clip made smaller has its own clock from 0:00; its steps' times move by its start.
     let mut shift_s = 0u32;
-    // A video sent whole goes to the model that watches it; an upload is deleted when this goes.
-    let (mut whole, mut _upload) = (false, None);
+    // An upload is deleted when this goes.
+    let mut _upload = None;
     let (messages, page, next, to_s) = match &more.from {
         route::MoreFrom::Watch { videos, next } => {
             if router.lock().await.gemini().is_none() {
@@ -883,7 +883,7 @@ pub async fn watch_on(
                 log::warn!("[tutorial] watching on: {:?} could not be sent whole: {e:#}", v.name);
                 "tutorial_more_failed"
             })?;
-            (whole, _upload) = (true, up);
+            _upload = up;
             let watched = v.to_ms / 1000;
             let next = after.map(|mut m| {
                 m.watched_s = watched;
@@ -927,11 +927,7 @@ pub async fn watch_on(
     };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
-        let sent = if whole {
-            router.lock().await.send_video_request(messages.clone(), digest::tool(), digest::MAX_TOKENS).await
-        } else {
-            router.lock().await.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await
-        };
+        let sent = router.lock().await.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
         let ms = started.elapsed().as_millis();
         match sent {
             Ok((args, _, _)) => {
