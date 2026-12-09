@@ -542,6 +542,12 @@ on screen is never a target.\n",
     /// stated in place of the note asking the model to pick. A part that does not exist is no
     /// choice.
     pub fn list_text_for(&self, chosen: Option<u32>) -> String {
+        self.list_text_from(chosen, 1)
+    }
+
+    /// [`Digest::list_text_for`] from step `from` on, the ones before it said to be left out: a
+    /// long page's turns carry the part read last (`route::Followed::part_from`), not every part.
+    pub fn list_text_from(&self, chosen: Option<u32>, from: u32) -> String {
         let chosen = chosen
             .filter(|_| self.kind == Kind::Sections)
             .and_then(|c| self.sections.iter().find(|x| x.n == c));
@@ -552,8 +558,11 @@ on screen is never a target.\n",
         for f in &self.facts {
             out.push_str(&format!("- {f}\n"));
         }
+        if from > 1 && self.steps.iter().any(|s| s.n < from) {
+            out.push_str(&format!("(Steps 1 to {} came from the parts of the page read before; they are left out here.)\n", from - 1));
+        }
         let mut section = None;
-        for s in self.steps.iter().filter(|s| chosen.is_none_or(|c| s.section.is_none_or(|n| n == c.n))) {
+        for s in self.steps.iter().filter(|s| s.n >= from && chosen.is_none_or(|c| s.section.is_none_or(|n| n == c.n))) {
             if s.section != section {
                 if let Some(t) = s.section.and_then(|n| self.sections.iter().find(|x| x.n == n)) {
                     out.push_str(&format!("## Part {}: {}\n", t.n, t.title));

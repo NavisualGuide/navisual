@@ -141,7 +141,14 @@ pub struct Followed {
     /// "keep reading"; None when everything was taken in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more: Option<More>,
+    /// A long page read in parts: the first step of the part read last. Turns carry the steps
+    /// from a few before it, not every part's (the founder, 2026-12-08: the list goes by part).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_from: Option<u32>,
 }
+
+/// Steps of the part before that a turn carries with the part read last: where it picks up.
+const PART_OVERLAP: u32 = 3;
 
 /// The rest of a tutorial, past what one request takes in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -210,7 +217,33 @@ fn yes() -> bool {
 
 impl Followed {
     pub fn new(url: &str, digest: Digest, each_turn: bool) -> Self {
-        Self { url: super::for_log(url), digest, each_turn, chosen: None, pictures: Vec::new(), more: None }
+        Self { url: super::for_log(url), digest, each_turn, chosen: None, pictures: Vec::new(), more: None, part_from: None }
+    }
+
+    /// The step a turn's list starts at: a few before the part read last, or the first.
+    pub fn list_from(&self) -> u32 {
+        self.part_from.map(|f| f.saturating_sub(PART_OVERLAP).max(1)).unwrap_or(1)
+    }
+
+    /// What a prompt says when the tutorial goes on past what was read (the founder, 2026-12-08):
+    /// the model would otherwise call the last step listed the end. Only while the card can offer
+    /// the rest; empty otherwise.
+    pub fn more_line(&self) -> String {
+        let Some(m) = self.more.as_ref().filter(|m| m.available()) else { return String::new() };
+        let (what, button, zh) = match &m.from {
+            MoreFrom::Text { next, parts, .. } => (
+                format!("the page is long and is read in {parts} parts, and {next} of them {} been read so far", if *next == 1 { "has" } else { "have" }),
+                "Keep reading",
+                "继续整理",
+            ),
+            _ => (format!("only the first {} minutes of its video have been watched", m.watched_s.div_ceil(60)), "Keep watching", "继续看"),
+        };
+        format!(
+            "This is not the whole tutorial: {what}, so more steps follow the ones listed. When the user \
+has done the last step listed, do not say the tutorial is finished: say the rest has not been read yet, \
+and that the \"{button}\" button on the tutorial card in the panel (\"{zh}\" in Chinese) adds the next part. \
+The panel is not in the screenshot: the user presses the button themselves; do not point at it.\n"
+        )
     }
 
     pub fn card(&self) -> Card {
@@ -301,21 +334,23 @@ impl Followed {
         if d.kind == Kind::Reference {
             return format!(
                 "[Reference] Still at hand: the help page \"{}\" ({}), as in the first request. Use \
-these facts where they fit; the screen decides the route.\n{}[End of reference]",
+these facts where they fit; the screen decides the route.\n{}{}[End of reference]",
                 d.title,
                 self.url,
-                d.list_text()
+                d.list_text(),
+                self.more_line()
             );
         }
         format!(
             "[Tutorial] Still following the tutorial \"{}\" ({}), as in the first request. Work out \
 from the screen and the conversation which step the user is on, and guide from there in order, using \
 the names exactly as written; when the tutorial and the screen disagree, say so in one short clause and \
-guide by the screen. Before a step marked RISK, say what it does and let the user decide.\n{}{}[End of tutorial]",
+guide by the screen. Before a step marked RISK, say what it does and let the user decide.\n{}{}{}[End of tutorial]",
             d.title,
             self.url,
             self.system_line(false),
-            d.list_text_for(self.chosen)
+            d.list_text_from(self.chosen, self.list_from()),
+            self.more_line()
         )
     }
 }
@@ -507,9 +542,19 @@ mod tests {
         f.more = Some(More { watched_s: 0, from: MoreFrom::Text { page: Some(KeptPage(std::sync::Arc::new(page))), next: 1, parts: 3 } });
         let card = f.card();
         assert_eq!((card.more_parts, card.more_after_s), (Some([1, 3]), None));
-        // Saved and reopened: the page is not kept, so nothing is offered.
+        // The model is told the rest is unread, and where the button is.
+        let b = f.turn_block();
+        assert!(b.contains("read in 3 parts, and 1 of them has been read so far") && b.contains("\"Keep reading\""), "{b}");
+        // A later part read: turns carry it from three steps before, the earlier ones said left out.
+        f.digest.steps = (1..=10).map(|i| Step { n: i, action: format!("Do {i}"), ..Default::default() }).collect();
+        f.part_from = Some(8);
+        let b = f.turn_block();
+        assert!(b.contains("(Steps 1 to 4 came from the parts of the page read before; they are left out here.)\n5. Do 5\n"), "{b}");
+        assert!(!b.contains("4. Do 4\n") && b.contains("10. Do 10\n"), "{b}");
+        // Saved and reopened: the page is not kept, so nothing is offered, and nothing said.
         let back: Followed = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
         assert!(matches!(back.more.as_ref().unwrap().from, MoreFrom::Text { page: None, next: 1, parts: 3 }));
-        assert_eq!(back.card().more_parts, None);
+        assert_eq!((back.card().more_parts, back.part_from), (None, Some(8)));
+        assert!(!back.turn_block().contains("not the whole tutorial"));
     }
 }

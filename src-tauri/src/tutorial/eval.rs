@@ -645,3 +645,66 @@ fn compress_live() {
         }
     }
 }
+
+/// The guide at the end of a long page's first part (the founder, 2026-12-08: when there is more,
+/// the model must be told). NAVISUAL_PAGES: one long page, digested once by the first of
+/// NAVISUAL_DIGEST_MODELS (`provider:model`, comma-separated); then each model is asked, as a
+/// typed reply after the part's last step, what comes next, NAVISUAL_ROUNDS times (default 3),
+/// with the line about the unread rest (`Followed::more_line`) and without it. The screen is the
+/// part's last picture. Prints each answer's instructions.
+#[tokio::test]
+#[ignore]
+async fn more_line_live() {
+    use base64::Engine as _;
+    let models: Vec<String> = env("NAVISUAL_DIGEST_MODELS").split(',').map(|s| s.trim().to_string()).collect();
+    let rounds: usize = std::env::var("NAVISUAL_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let router_for = |model: &str| {
+        let (provider, name) = model.split_once(':').expect("provider:model");
+        let mut config = Config::load(Some(&env_path));
+        config.api_provider = provider.to_string();
+        match provider {
+            "gemini" => config.gemini_model = name.into(),
+            "qwen" => config.qwen_model = name.into(),
+            "openai" => config.openai_model = name.into(),
+            other => panic!("unknown provider {other:?}"),
+        }
+        let dir = std::env::temp_dir().join(format!("navisual-more-line-{}", std::process::id()));
+        AiRouter::new(config, CostTracker::new(None), SessionManager::new(dir), None)
+    };
+    let page = std::sync::Arc::new(read_page(&env("NAVISUAL_PAGES"), None).await.expect("read page"));
+    let (_, followed, outcome) = super::first_turn_block(&mut router_for(&models[0]), &page).await;
+    let followed = followed.unwrap_or_else(|| panic!("not digested: {outcome:?}"));
+    let last = followed.digest.steps.last().expect("steps").clone();
+    let pieces = page.doc.parts(digest::MAX_TEXT);
+    // The last step's own picture when it has one: the screen as it should look there.
+    let shot = page.picture_jpeg(last.image.unwrap_or(0)).map(<[u8]>::to_vec).unwrap_or_else(|| {
+        page.picture_inputs_in(pieces[0].clone()).into_iter().rev().find_map(|p| p.jpeg).expect("a picture").to_vec()
+    });
+    println!("[more-line] the screen: picture {:?}", last.image);
+    let task = std::env::var("NAVISUAL_TASK").unwrap_or_else(|_| "Follow this LibreOffice Calc guide".into());
+    let shot = base64::engine::general_purpose::STANDARD.encode(shot);
+    println!("[more-line] {} steps in part 1 of {}; the last: {}", followed.digest.steps.len(), pieces.len(), last.action);
+    let without = super::route::Followed { more: None, ..followed.clone() };
+    // NAVISUAL_REPLY: the user's words, `{n}` for the last step's number (default English).
+    let reply = match std::env::var("NAVISUAL_REPLY") {
+        Ok(r) => r.replace("{n}", &last.n.to_string()),
+        Err(_) => format!("I've done step {} ({}). What's next?", last.n, last.action),
+    };
+    for model in &models {
+        let mut router = router_for(model);
+        for (arm, f) in [("with", &followed), ("without", &without)] {
+            for round in 1..=rounds {
+                let context = format!("[Current Window Info] Window title: \"Untitled 1 - LibreOffice Calc\"\n\n{}", f.turn_block());
+                let prompt = crate::compose_continuation_prompt(&reply, "", &context, &task, None, "auto");
+                match router.send_guidance_request(&prompt, Some(&shot), None, |_, _| {}).await {
+                    Ok(r) => {
+                        let said: Vec<&str> = r.steps.iter().map(|s| s.instruction.as_str()).collect();
+                        println!("[more-line] {model} {arm} r{round}: {}", said.join(" / "));
+                    }
+                    Err(e) => println!("[more-line] {model} {arm} r{round}: FAILED {e:#}"),
+                }
+            }
+        }
+    }
+}

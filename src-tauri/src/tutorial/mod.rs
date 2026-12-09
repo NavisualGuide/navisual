@@ -836,7 +836,7 @@ platform {:?}, {} ms (attempt {attempt})",
                         // Says the card and the prompt flagged it: the comparison is local code's.
                         log::info!("[tutorial] written for {:?}, this computer {:?}: {m}", card.platform, card.this_os);
                     }
-                    let line = followed.system_line(true);
+                    let line = followed.system_line(true) + &followed.more_line();
                     if !line.is_empty() {
                         block.push_str(&line);
                         block.push('\n');
@@ -876,7 +876,8 @@ pub async fn watch_on(
 ) -> Result<WatchedOn, &'static str> {
     let Some(more) = followed.more.clone().filter(route::More::available) else { return Err("tutorial_more_none") };
     let last = followed.digest.steps.iter().map(|s| s.n).max().unwrap_or(0);
-    let so_far = followed.digest.list_text();
+    // A long page's next part is told the steps of the part before, not every part's.
+    let so_far = followed.digest.list_text_from(None, followed.part_from.unwrap_or(1));
     // A video file's next stretch goes whole when the model watches video; it falls back to its
     // frames when it cannot be made small enough.
     if matches!(more.from, route::MoreFrom::File { .. }) && router.lock().await.qwen_needs_omni() {
@@ -1025,7 +1026,13 @@ pub async fn watch_on(
                     continue;
                 }
                 // A part read as a help page still brings its facts (`extend_with`).
+                let new_steps = d.kind != digest::Kind::NotTutorial && !d.steps.is_empty();
                 let added = if d.kind == digest::Kind::NotTutorial { 0 } else { followed.digest.extend_with(d) };
+                // Later turns carry this part's steps, from a few before it (`Followed::list_from`).
+                if part.is_some() && new_steps {
+                    followed.part_from = Some(last + 1);
+                    log::info!("[tutorial] later turns carry the steps from {} on", followed.list_from());
+                }
                 match part {
                     Some([k, of]) => log::info!("[tutorial] read on to part {k} of {of}: {added} steps added, {ms} ms (attempt {attempt})"),
                     None => log::info!("[tutorial] watched on to {to_s} s: {added} steps added, {ms} ms (attempt {attempt})"),
