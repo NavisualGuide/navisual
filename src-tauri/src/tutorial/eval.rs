@@ -270,7 +270,7 @@ async fn video_watch_live() {
         let mime = super::watch::mime_of(&path);
         let gemini = router.gemini().expect("gemini client");
         let t0 = Instant::now();
-        let up = match gemini.upload_file(bytes, mime, &file).await {
+        let up = match gemini.files().upload_file(bytes, mime, &file).await {
             Ok(u) => u,
             Err(e) => {
                 println!("[watch] {file}: upload failed: {e:#}");
@@ -279,11 +279,11 @@ async fn video_watch_live() {
         };
         let t_up = t0.elapsed().as_millis();
         let t1 = Instant::now();
-        let ready = gemini.wait_file(&up, std::time::Duration::from_secs(600)).await;
+        let ready = gemini.files().wait_file(&up, std::time::Duration::from_secs(600)).await;
         let t_proc = t1.elapsed().as_millis();
         if let Err(e) = ready {
             println!("[watch] {file}: {e:#}");
-            let _ = gemini.delete_file(&up).await;
+            let _ = gemini.files().delete_file(&up).await;
             continue;
         }
         let t2 = Instant::now();
@@ -292,7 +292,7 @@ async fn video_watch_live() {
         let t_digest = t2.elapsed().as_millis();
         let gemini = router.gemini().expect("gemini client");
         let by_kind = gemini.take_modalities();
-        let deleted = gemini.delete_file(&up).await;
+        let deleted = gemini.files().delete_file(&up).await;
         println!(
             "[watch] {file}: {:.1} MB uploaded with no key on the bytes in {t_up} ms, processed in {t_proc} ms, deleted: {}",
             size as f64 / 1e6,
@@ -383,9 +383,31 @@ async fn youtube_watch_live() {
 /// is (`first_turn_block`), then watched on (`watch_on`) up to NAVISUAL_WATCH_ON_TIMES times
 /// (default 1) while there is more. NAVISUAL_DIGEST_MODELS=provider:model. Prints each stretch's
 /// steps with their times and tokens; writes the final digest to NAVISUAL_DIGEST_OUT.
+/// The app's own log lines, printed, so a live eval shows what the app would log.
+struct PrintLog;
+
+impl log::Log for PrintLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            println!("    log: {}", r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn print_log() {
+    if log::set_logger(&PrintLog).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn watch_on_live() {
+    print_log();
     let out = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
     std::fs::create_dir_all(&out).expect("out dir");
     let model = env("NAVISUAL_DIGEST_MODELS");
@@ -471,6 +493,8 @@ async fn watch_on_live() {
         let id: String = item.rsplit(['=', '/', '\\']).next().unwrap_or("video").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
         std::fs::write(out.join(format!("watch-on-{id}.json")), serde_json::to_string_pretty(&f.digest).unwrap()).expect("write digest");
     }
+    // An uploaded video is deleted in the background (`FileGuard`): let the last one finish.
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 }
 
 /// Plan 4.4: can Qwen watch a video itself, as Gemini does? Each file in NAVISUAL_VIDEO

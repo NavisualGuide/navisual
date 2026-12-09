@@ -83,10 +83,16 @@ impl DeepSeekClient {
     /// the Responses API with a real tool, as its guidance does; DeepSeek, Qwen and Custom in
     /// JSON mode, as their guidance does. DeepSeek's text-only models get no pictures.
     pub async fn send_tool_call(&self, messages: &[Value], tool: &Value, max_tokens: u32) -> Result<(Value, u64, u64)> {
+        self.send_tool_call_as(&self.model, messages, tool, max_tokens).await
+    }
+
+    /// As `send_tool_call`, by `model` on the same key: on a Qwen key, the omni model watches a
+    /// tutorial video whatever model guides (`AiRouter::send_video_request`).
+    pub async fn send_tool_call_as(&self, model: &str, messages: &[Value], tool: &Value, max_tokens: u32) -> Result<(Value, u64, u64)> {
         use crate::ai::one_call;
         if self.name == "OpenAI" {
             let (instructions, input) = messages_to_responses_input(messages);
-            let payload = one_call::responses_body(&self.model, instructions, input, tool, self.reasoning_effort.as_deref());
+            let payload = one_call::responses_body(model, instructions, input, tool, self.reasoning_effort.as_deref());
             let response = self
                 .client
                 .post("https://api.openai.com/v1/responses")
@@ -100,9 +106,9 @@ impl DeepSeekClient {
             }
             return one_call::responses_answer(&response.json::<Value>().await?);
         }
-        let images = self.name != "DeepSeek" || takes_images(&self.model);
+        let images = self.name != "DeepSeek" || takes_images(model);
         let cap = (self.name != "DeepSeek").then_some(max_tokens);
-        let mut payload = one_call::chat_json_body(&self.model, messages, tool, images, self.name != "Custom", cap);
+        let mut payload = one_call::chat_json_body(model, messages, tool, images, self.name != "Custom", cap);
         // Qwen thinks with any effort word set but none/minimal, and thinking ran omni-flash past
         // the 90 s timeout on 6 of 9 test pages (5,000+ output tokens on a short page, 2026-12-07).
         // Copying a page into steps needs no reasoning (founder, 2026-12-05, on Smart's digest),

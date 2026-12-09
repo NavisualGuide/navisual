@@ -103,14 +103,11 @@ impl GeminiClient {
     }
 }
 
-// The File API half of plan 4.4's first way is measured (`tutorial::eval::video_watch_live`) but
-// not used by the app: a local video stays on the machine (privacy page, 2026-12-07) until the
-// founder decides otherwise. Hence the dead-code allowances below.
+// The File API: a tutorial video uploaded for Gemini to watch (plan 4.4), deleted once read.
 
 /// A file uploaded to Gemini's File API (a tutorial video, plan 4.4): kept by Google for 48 hours
-/// unless deleted, which `delete_file` does as soon as the digest is back.
+/// unless deleted, which [`FileGuard`] does as soon as the request that named it is done.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct UploadedFile {
     /// `files/<id>`, for `wait_file` and `delete_file`.
     pub name: String,
@@ -119,21 +116,25 @@ pub struct UploadedFile {
     pub mime: String,
 }
 
-#[allow(dead_code)]
 const GEMINI_FILES_BASE: &str = "https://generativelanguage.googleapis.com";
 
 /// A transport error without its URL: the upload address works as a credential for the upload
 /// it names (rule 20 keeps credentials out of anything printed).
-#[allow(dead_code)]
 fn no_url(e: reqwest::Error) -> anyhow::Error {
     anyhow!("{}", e.without_url())
 }
 
-#[allow(dead_code)]
-impl GeminiClient {
+/// The File API on one key: upload, wait, delete. A handle of its own, so a video is uploaded
+/// without holding the router (`tutorial::watch_on` reads while guidance goes on).
+#[derive(Clone)]
+pub struct GeminiFiles {
+    api_key: String,
+}
+
+impl GeminiFiles {
     /// A client for the File API: no JSON default header (the upload is bytes) and a timeout
     /// that fits a large video on a slow line.
-    fn files_client() -> Result<Client> {
+    fn http() -> Result<Client> {
         Ok(Client::builder().timeout(Duration::from_secs(900)).build()?)
     }
 
@@ -141,7 +142,7 @@ impl GeminiClient {
     /// the upload only; the bytes go to the address Google returns, with no key -- the shape a
     /// managed upload would take, with the relay opening it (plan 4.4, "to be verified").
     pub async fn upload_file(&self, bytes: Vec<u8>, mime: &str, display_name: &str) -> Result<UploadedFile> {
-        let http = Self::files_client()?;
+        let http = Self::http()?;
         let start = http
             .post(format!("{GEMINI_FILES_BASE}/upload/v1beta/files"))
             .header("x-goog-api-key", &self.api_key)
@@ -186,7 +187,7 @@ impl GeminiClient {
 
     /// Waits until Google has processed the file (a video is `PROCESSING` for a while first).
     pub async fn wait_file(&self, file: &UploadedFile, most: Duration) -> Result<()> {
-        let http = Self::files_client()?;
+        let http = Self::http()?;
         let until = std::time::Instant::now() + most;
         loop {
             let r = http
@@ -208,7 +209,7 @@ impl GeminiClient {
     /// Deletes an uploaded file. Errors are the caller's to log: Google deletes it after 48
     /// hours anyway.
     pub async fn delete_file(&self, file: &UploadedFile) -> Result<()> {
-        let r = Self::files_client()?
+        let r = Self::http()?
             .delete(format!("{GEMINI_FILES_BASE}/v1beta/{}", file.name))
             .header("x-goog-api-key", &self.api_key)
             .send()
@@ -218,6 +219,44 @@ impl GeminiClient {
             bail!("Gemini file delete ({}): {}", r.status(), r.text().await.unwrap_or_default());
         }
         Ok(())
+    }
+}
+
+/// An uploaded file, deleted from Google when this is dropped, however the request that named it
+/// ended (Google deletes it after 48 hours anyway). The deletion is logged: nothing else shows it.
+pub struct FileGuard {
+    files: GeminiFiles,
+    file: Option<UploadedFile>,
+}
+
+impl FileGuard {
+    pub fn new(files: GeminiFiles, file: UploadedFile) -> Self {
+        Self { files, file: Some(file) }
+    }
+}
+
+impl Drop for FileGuard {
+    fn drop(&mut self) {
+        let Some(file) = self.file.take() else { return };
+        let files = self.files.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    match files.delete_file(&file).await {
+                        Ok(()) => log::info!("[gemini] uploaded video {} deleted from Google", file.name),
+                        Err(e) => log::warn!("[gemini] uploaded video {} not deleted ({e:#}); Google removes it after 48 hours", file.name),
+                    }
+                });
+            }
+            Err(_) => log::warn!("[gemini] uploaded video {} left for Google to remove after 48 hours", file.name),
+        }
+    }
+}
+
+impl GeminiClient {
+    /// The File API on this client's key.
+    pub fn files(&self) -> GeminiFiles {
+        GeminiFiles { api_key: self.api_key.clone() }
     }
 }
 

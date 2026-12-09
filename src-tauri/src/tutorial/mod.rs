@@ -95,19 +95,25 @@ pub struct ReadPage {
     pub inline: Option<InlineVideo>,
 }
 
-/// A video file's stretch sent whole to a model that watches video (BYOK Qwen-omni; plan 4.4,
-/// the founder's go-ahead of 2026-12-08), as the data URL the request carries.
+/// A video file's stretch sent whole to a model that watches video (plan 4.4; the founder's
+/// go-ahead of 2026-12-08): BYOK Qwen inline, BYOK Gemini by upload (`video_part`). Held as
+/// bytes until the request goes, so nothing leaves the machine before the user sends.
 #[derive(Clone)]
 pub struct InlineVideo {
     pub name: String,
-    pub data_url: String,
+    /// The file as it is, or the stretch made smaller (`compressed`).
+    pub data: std::sync::Arc<Vec<u8>>,
+    pub mime: String,
     pub from_ms: u64,
     pub to_ms: u64,
     pub length_ms: Option<u64>,
     /// The bytes sent, before base64.
     pub bytes: usize,
-    /// Made smaller here (`compress`), or sent as it is.
+    /// Made smaller here (`compress`): a clip of the stretch, whose clock starts at 0:00. Else
+    /// the file as it is, on the video's own clock.
     pub compressed: bool,
+    /// Who it was made for: a video made for one goes to no other.
+    pub watcher: crate::ai::router::VideoWatcher,
 }
 
 /// The user stopped reading a video (the panel's ✕).
@@ -336,29 +342,51 @@ fn percent(ms: u64, from_ms: u64, span: u64) -> u32 {
     (ms.saturating_sub(from_ms) * 100 / span.max(1)).min(100) as u32
 }
 
-/// Bytes a video may have to go inline: DashScope takes a data URL up to 20 MiB (measured
-/// 2026-12-08), and base64 makes 3 bytes 4, with room to spare.
+/// Bytes a video may have to go inline to Qwen: DashScope takes a data URL up to 20 MiB
+/// (measured 2026-12-08), and base64 makes 3 bytes 4, with room to spare.
 pub const MAX_INLINE_BYTES: usize = 15_000_000;
 
-/// A video file's stretch from `from_ms`, ready to send whole ([`InlineVideo`]), and the rest
-/// when the video goes on. A small file that starts here and fits the budget goes as it is
-/// (MP4 and WebM: the two formats Qwen was measured on); anything else is made smaller here,
-/// 1280 wide, then 960 at a lower quality when that is still too big for the request. Blocking.
+/// Bytes a video file may have to be uploaded to Google as it is. Uploads ran at 1.5-3.4 MB/s
+/// (2026-12-08) and the graphics card makes 15 minutes of 1080p smaller in about half a minute,
+/// so past this making it smaller first is quicker. Google takes up to 2 GB either way.
+pub const GEMINI_AS_IS_BYTES: usize = 50_000_000;
+
+/// A video file's stretch from `from_ms`, ready to send whole to `watcher` ([`InlineVideo`]),
+/// and the rest when the video goes on. An MP4 or WebM (the formats measured) small enough goes
+/// as it is: to Qwen from its start and within the budget; to Gemini from any point, since the
+/// request names the stretch to watch. Anything else is made smaller here, 1280 wide; for Qwen
+/// at 960 and a lower quality when that is still too big for the request. Blocking.
 #[cfg(windows)]
-pub fn inline_video(path: &std::path::Path, from_ms: u64, progress: &dyn Fn(u32) -> bool) -> anyhow::Result<(InlineVideo, Option<route::More>)> {
-    use base64::Engine as _;
+pub fn inline_video(
+    path: &std::path::Path,
+    from_ms: u64,
+    watcher: crate::ai::router::VideoWatcher,
+    progress: &dyn Fn(u32) -> bool,
+) -> anyhow::Result<(InlineVideo, Option<route::More>)> {
+    use crate::ai::router::VideoWatcher;
     let window = watch::WATCH_BUDGET_S * 1000;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let length_ms = video::length_ms(path);
     let size = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(usize::MAX);
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let as_it_is = from_ms == 0 && size <= MAX_INLINE_BYTES && matches!(ext.as_str(), "mp4" | "webm") && length_ms.is_some_and(|l| l <= window);
+    let measured = matches!(ext.as_str(), "mp4" | "webm");
+    let as_it_is = measured
+        && match watcher {
+            VideoWatcher::Qwen => from_ms == 0 && size <= MAX_INLINE_BYTES && length_ms.is_some_and(|l| l <= window),
+            VideoWatcher::Gemini => size <= GEMINI_AS_IS_BYTES && length_ms.is_some_and(|l| l > from_ms),
+        };
+    let (ladder, fits): (&[(u32, u32)], usize) = match watcher {
+        VideoWatcher::Qwen => (&[(1280, 50), (960, 35)], MAX_INLINE_BYTES),
+        VideoWatcher::Gemini => (&[(1280, 50)], usize::MAX),
+    };
     let (bytes, mime, to_ms, cut) = if as_it_is {
-        (std::fs::read(path)?, watch::mime_of(path), length_ms.unwrap_or(0), false)
+        let length = length_ms.unwrap_or(0);
+        let to = length.min(from_ms + window);
+        (std::fs::read(path)?, watch::mime_of(path), to, to < length)
     } else {
         let span = length_ms.map(|l| l.saturating_sub(from_ms).min(window)).filter(|&s| s > 0).unwrap_or(window);
         let mut made = None;
-        for (width, quality) in [(1280, 50), (960, 35)] {
+        for &(width, quality) in ladder {
             let tmp = std::env::temp_dir().join(format!(
                 "navisual-video-{}-{}.mp4",
                 std::process::id(),
@@ -381,12 +409,12 @@ pub fn inline_video(path: &std::path::Path, from_ms: u64, progress: &dyn Fn(u32)
                 m.height,
                 started.elapsed().as_millis()
             );
-            if bytes.len() <= MAX_INLINE_BYTES {
+            if bytes.len() <= fits {
                 made = Some((bytes, m));
                 break;
             }
         }
-        let (bytes, m) = made.ok_or_else(|| anyhow::anyhow!("too large to send whole even at 960 wide"))?;
+        let (bytes, m) = made.ok_or_else(|| anyhow::anyhow!("too large to send whole even when made smaller"))?;
         let to = if m.cut { from_ms + window } else { m.length_ms.unwrap_or(m.duration_ms).max(m.duration_ms) };
         (bytes, "video/mp4", to, m.cut)
     };
@@ -394,8 +422,59 @@ pub fn inline_video(path: &std::path::Path, from_ms: u64, progress: &dyn Fn(u32)
         watched_s: to_ms / 1000,
         from: route::MoreFrom::File { path: Some(path.to_path_buf()), name: name.clone(), next_ms: to_ms, next_picture: 1 },
     });
-    let data_url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
-    Ok((InlineVideo { name, data_url, from_ms, to_ms, length_ms, bytes: bytes.len(), compressed: !as_it_is }, more))
+    let len = bytes.len();
+    let video = InlineVideo {
+        name,
+        data: std::sync::Arc::new(bytes),
+        mime: mime.to_string(),
+        from_ms,
+        to_ms,
+        length_ms,
+        bytes: len,
+        compressed: !as_it_is,
+        watcher,
+    };
+    Ok((video, more))
+}
+
+/// The part of a request that carries a video sent whole: a data URL for Qwen; for Gemini the
+/// file uploaded to Google and processed, named with the stretch to watch when it went as it is,
+/// and deleted once the request is done (the guard, however the request ends). `files` is the
+/// Gemini key's File API, taken from the router so the upload holds no lock.
+pub async fn video_part(
+    v: &InlineVideo,
+    files: Option<crate::ai::gemini::GeminiFiles>,
+) -> anyhow::Result<(serde_json::Value, Option<crate::ai::gemini::FileGuard>)> {
+    use base64::Engine as _;
+    use serde_json::json;
+    match v.watcher {
+        crate::ai::router::VideoWatcher::Qwen => {
+            let url = format!("data:{};base64,{}", v.mime, base64::engine::general_purpose::STANDARD.encode(&*v.data));
+            Ok((json!({"type": "video_url", "video_url": {"url": url}}), None))
+        }
+        crate::ai::router::VideoWatcher::Gemini => {
+            let files = files.ok_or_else(|| anyhow::anyhow!("no Gemini key to upload the video with"))?;
+            let started = std::time::Instant::now();
+            let up = files.upload_file(v.data.to_vec(), &v.mime, &v.name).await?;
+            let uploaded = started.elapsed().as_millis();
+            let guard = crate::ai::gemini::FileGuard::new(files.clone(), up.clone());
+            files.wait_file(&up, std::time::Duration::from_secs(600)).await?;
+            log::info!(
+                "[tutorial] video {:?} uploaded to Google: {} KB in {uploaded} ms, ready in {} ms",
+                v.name,
+                v.bytes / 1024,
+                started.elapsed().as_millis()
+            );
+            let mut file = json!({"uri": up.uri, "mime": up.mime});
+            if !v.compressed {
+                if v.from_ms > 0 {
+                    file["start_s"] = json!(v.from_ms / 1000);
+                }
+                file["end_s"] = json!(v.to_ms.div_ceil(1000));
+            }
+            Ok((json!({"type": "file_data", "file_data": file}), Some(guard)))
+        }
+    }
 }
 
 /// What a video sent whole stands as before the request: its name and length. The model reads
@@ -422,12 +501,13 @@ pub async fn read_video_file(
 ) -> Result<(Attached, Option<&'static str>), &'static str> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let started = std::time::Instant::now();
-    if router.lock().await.watches_inline() {
+    let watcher = router.lock().await.video_watcher();
+    if let Some(w) = watcher {
         let (p, pr) = (path.clone(), progress.clone());
-        match tokio::task::spawn_blocking(move || inline_video(&p, 0, &*pr)).await {
+        match tokio::task::spawn_blocking(move || inline_video(&p, 0, w, &*pr)).await {
             Ok(Ok((v, more))) => {
                 log::info!(
-                    "[tutorial] video {name:?}: sent whole, {} KB ({}), 0-{} ms of {:?}, {} ms",
+                    "[tutorial] video {name:?}: to send whole to {w:?}, {} KB ({}), 0-{} ms of {:?}, {} ms",
                     v.bytes / 1024,
                     if v.compressed { "made smaller" } else { "as it is" },
                     v.to_ms,
@@ -618,15 +698,31 @@ pub async fn first_turn_block(
     }
     // A video file sent whole goes only to the model it was made for: another provider would drop
     // the video and digest an empty request.
-    if page.inline.is_some() && !router.watches_inline() {
+    if page.inline.as_ref().is_some_and(|v| router.video_watcher() != Some(v.watcher)) {
         log::info!("[tutorial] a video made to send whole, and the model is now {} {}: not sent", router.config.api_provider, router.active_model());
         return (String::new(), None, Outcome::VideoModelChanged);
     }
-    if let Some(v) = &page.inline {
-        log::info!("[tutorial] video {:?} watched whole by {} ({} KB)", v.name, router.active_model(), v.bytes / 1024);
-    }
+    // A video sent whole: its part of the request, uploaded to Google first for Gemini. The
+    // upload is deleted when `_upload` goes, however this ends.
+    let (video, _upload) = match &page.inline {
+        Some(v) => {
+            let model = match v.watcher {
+                crate::ai::router::VideoWatcher::Qwen => router.qwen_video_model(),
+                crate::ai::router::VideoWatcher::Gemini => router.active_model(),
+            };
+            log::info!("[tutorial] video {:?} watched whole by {model} ({} KB)", v.name, v.bytes / 1024);
+            match video_part(v, router.gemini().map(|g| g.files())).await {
+                Ok((part, up)) => (Some(part), up),
+                Err(e) => {
+                    log::warn!("[tutorial] video {:?} could not be sent whole: {e:#}", v.name);
+                    return (stopgap_prompt(&page.doc), None, Outcome::NotDigested);
+                }
+            }
+        }
+        None => (None, None),
+    };
     let messages = match (&page.inline, &youtube) {
-        (Some(v), _) => watch::inline_messages(v),
+        (Some(v), _) => watch::inline_messages(v, video.clone().expect("made above")),
         (None, Some(v)) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
         (None, None) if watches => watch::with_embedded(digest::messages(&page.doc, &pictures), &parts),
         (None, None) => digest::messages(&page.doc, &pictures),
@@ -640,7 +736,11 @@ pub async fn first_turn_block(
     };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
-        let sent = router.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
+        let sent = if page.inline.is_some() {
+            router.send_video_request(messages.clone(), digest::tool(), digest::MAX_TOKENS).await
+        } else {
+            router.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await
+        };
         let ms = started.elapsed().as_millis();
         match sent {
             Ok((args, _, _)) => {
@@ -719,11 +819,13 @@ pub async fn watch_on(
     // A video file's next stretch goes whole when the model watches video; it falls back to its
     // frames when it cannot be made small enough.
     #[cfg(windows)]
-    let mut inline_made = match &more.from {
-        route::MoreFrom::File { path: Some(path), name, next_ms, .. } if router.lock().await.watches_inline() => {
+    let watcher = router.lock().await.video_watcher();
+    #[cfg(windows)]
+    let mut inline_made = match (&more.from, watcher) {
+        (route::MoreFrom::File { path: Some(path), name, next_ms, .. }, Some(w)) => {
             let (p, from, pr) = (path.clone(), *next_ms, progress.clone());
             let started = std::time::Instant::now();
-            match tokio::task::spawn_blocking(move || inline_video(&p, from, &*pr)).await {
+            match tokio::task::spawn_blocking(move || inline_video(&p, from, w, &*pr)).await {
                 Ok(Ok(made)) => {
                     log::info!(
                         "[tutorial] watching on: {name:?} sent whole, {}-{} ms, {} KB, {} ms to make",
@@ -746,8 +848,10 @@ pub async fn watch_on(
     };
     #[cfg(not(windows))]
     let mut inline_made: Option<(InlineVideo, Option<route::More>)> = None;
-    // A later clip sent whole has its own clock from 0:00; its steps' times move by its start.
+    // A later clip made smaller has its own clock from 0:00; its steps' times move by its start.
     let mut shift_s = 0u32;
+    // A video sent whole goes to the model that watches it; an upload is deleted when this goes.
+    let (mut whole, mut _upload) = (false, None);
     let (messages, page, next, to_s) = match &more.from {
         route::MoreFrom::Watch { videos, next } => {
             if router.lock().await.gemini().is_none() {
@@ -771,13 +875,21 @@ pub async fn watch_on(
         }
         _ if inline_made.is_some() => {
             let (v, after) = inline_made.take().expect("checked");
-            shift_s = (v.from_ms / 1000) as u32;
+            if v.compressed {
+                shift_s = (v.from_ms / 1000) as u32;
+            }
+            let files = router.lock().await.gemini().map(|g| g.files());
+            let (part, up) = video_part(&v, files).await.map_err(|e| {
+                log::warn!("[tutorial] watching on: {:?} could not be sent whole: {e:#}", v.name);
+                "tutorial_more_failed"
+            })?;
+            (whole, _upload) = (true, up);
             let watched = v.to_ms / 1000;
             let next = after.map(|mut m| {
                 m.watched_s = watched;
                 m
             });
-            (watch::continued(&followed.digest.title, &so_far, last, watch::inline_parts(&v).to_vec()), None, next, watched)
+            (watch::continued(&followed.digest.title, &so_far, last, watch::inline_parts(&v, part).to_vec()), None, next, watched)
         }
         #[cfg(windows)]
         route::MoreFrom::File { path: Some(path), name, next_ms, next_picture } => {
@@ -815,7 +927,11 @@ pub async fn watch_on(
     };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
-        let sent = router.lock().await.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
+        let sent = if whole {
+            router.lock().await.send_video_request(messages.clone(), digest::tool(), digest::MAX_TOKENS).await
+        } else {
+            router.lock().await.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await
+        };
         let ms = started.elapsed().as_millis();
         match sent {
             Ok((args, _, _)) => {

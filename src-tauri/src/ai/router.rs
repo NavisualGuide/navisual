@@ -34,6 +34,18 @@ pub enum ApiClient {
     Managed(ManagedClient),
 }
 
+/// Who watches a tutorial video file sent whole (`AiRouter::video_watcher`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoWatcher {
+    /// Uploaded to Google's File API and named in the request.
+    Gemini,
+    /// Inline as a data URL, to the omni model on the Qwen key.
+    Qwen,
+}
+
+/// The Qwen model that watches a video when the model in use is not an omni one.
+pub const QWEN_VIDEO_MODEL: &str = "qwen3.8-omni-flash";
+
 pub struct AiRouter {
     pub config: Config,
     pub cost_tracker: CostTracker,
@@ -138,9 +150,6 @@ impl AiRouter {
         }
     }
 
-    /// Whether the model in use can be sent sound: a tutorial video's narration is transcribed
-    /// by it (`tutorial::transcribe`). Gemini hears; of Qwen, the omni models. The relay
-    /// carries no sound yet, and the others hear nothing; a video is then read from its frames.
     /// The Gemini client, when the provider is BYOK Gemini: the one path that can upload a video
     /// for the model to watch (plan 4.4).
     pub fn gemini(&self) -> Option<&crate::ai::gemini::GeminiClient> {
@@ -150,19 +159,60 @@ impl AiRouter {
         }
     }
 
-    /// Whether the model in use takes a whole video file in the request (a data URL), so a
-    /// tutorial video goes to it as it is rather than as frames and a transcript (plan 4.4): BYOK
-    /// Qwen-omni, measured 2026-12-08. The relay does not pass one on yet.
-    pub fn watches_inline(&self) -> bool {
-        self.config.api_provider == "qwen" && self.config.qwen_model.contains("omni")
+    /// Who watches a tutorial video file sent whole (plan 4.4), when the provider can: BYOK
+    /// Gemini (the file uploaded to Google), or BYOK Qwen (inline, by [`Self::qwen_video_model`]).
+    /// The relay passes no video on yet, and the others take none; a video is then read here.
+    pub fn video_watcher(&self) -> Option<VideoWatcher> {
+        match self.config.api_provider.as_str() {
+            "gemini" if self.gemini().is_some() => Some(VideoWatcher::Gemini),
+            "qwen" => Some(VideoWatcher::Qwen),
+            _ => None,
+        }
     }
 
-    pub fn hears(&self) -> bool {
-        match self.config.api_provider.as_str() {
-            "gemini" => true,
-            "qwen" => self.config.qwen_model.contains("omni"),
-            _ => false,
+    /// The Qwen model that watches and hears a tutorial video: the one in use when it is an omni
+    /// model, else [`QWEN_VIDEO_MODEL`] on the same key. Measured 2026-12-08 on a 9-minute
+    /// narrated video: qwen4-max answered in the wrong shape (an array, not the digest) after
+    /// 76 s and ~$0.37; qwen3.8-flash took 142 s for 18 coarser steps; omni-flash 41 s, 27
+    /// steps, ~$0.02, and it hears.
+    pub fn qwen_video_model(&self) -> String {
+        if self.config.qwen_model.contains("omni") {
+            self.config.qwen_model.clone()
+        } else {
+            QWEN_VIDEO_MODEL.to_string()
         }
+    }
+
+    /// Whether a tutorial video's narration can be written down (`tutorial::transcribe`): Gemini
+    /// hears, and on a Qwen key the omni model does ([`Self::send_video_request`]). The relay
+    /// carries no sound yet, and the others hear nothing; a video is then read from its frames.
+    pub fn hears(&self) -> bool {
+        matches!(self.config.api_provider.as_str(), "gemini" | "qwen")
+    }
+
+    /// A tutorial video's request -- its digest, or its sound to write down: on a Qwen key it
+    /// goes to [`Self::qwen_video_model`] whatever model guides, and is counted against that
+    /// model; anything else goes as [`Self::send_tool_request`].
+    pub async fn send_video_request(
+        &mut self,
+        messages: Vec<serde_json::Value>,
+        tool: serde_json::Value,
+        max_tokens: u32,
+    ) -> Result<(serde_json::Value, u64, u64)> {
+        let model = self.qwen_video_model();
+        if let Some(ApiClient::Qwen(c)) = &self.client {
+            if c.model != model {
+                log::info!("[tutorial] the video goes to {model} on the Qwen key; {} guides", c.model);
+                let (args, input, output) =
+                    c.send_tool_call_as(&model, &messages, &tool, max_tokens).await.map_err(redact::request_urls)?;
+                self.cost_tracker.record_usage("qwen", &model, input, output);
+                if let Some(session) = &mut self.session_manager.current_session {
+                    session.record_tokens(input, output);
+                }
+                return Ok((args, input, output));
+            }
+        }
+        self.send_tool_request(messages, tool, max_tokens, None).await
     }
 
     /// Returns the number of free requests remaining for the managed provider,

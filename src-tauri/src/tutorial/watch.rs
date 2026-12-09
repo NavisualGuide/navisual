@@ -82,12 +82,14 @@ pub fn continued(title: &str, so_far: &str, last_step: u32, videos: Vec<Value>) 
     ]
 }
 
-/// A video file sent whole (Qwen-omni, plan 4.4): its label and the video as a data URL. A
-/// later stretch is a clip of its own, whose clock starts at 0:00; the label says where it
-/// stands in the video, and the steps' times are moved by its start after (`watch_on`).
-pub fn inline_parts(v: &super::InlineVideo) -> [Value; 2] {
+/// A video file sent whole (plan 4.4): its label and `video`, the part that carries it (a data
+/// URL for Qwen, the uploaded file for Gemini: `tutorial::video_part`). A later stretch made
+/// smaller is a clip of its own, whose clock starts at 0:00; the label says where it stands in
+/// the video, and the steps' times are moved by its start after (`watch_on`). A file sent as it
+/// is keeps the video's own clock.
+pub fn inline_parts(v: &super::InlineVideo, video: Value) -> [Value; 2] {
     let clock = super::transcribe::clock;
-    let label = if v.from_ms > 0 {
+    let label = if v.from_ms > 0 && v.compressed {
         format!(
             "[Video: {}, the part from {} to {}, as a clip whose own clock starts at 0:00; give at by the clip's clock]",
             v.name,
@@ -95,16 +97,16 @@ pub fn inline_parts(v: &super::InlineVideo) -> [Value; 2] {
             clock(v.to_ms)
         )
     } else {
-        format!("[Video: {}, from 0:00 to {}]", v.name, clock(v.to_ms))
+        format!("[Video: {}, from {} to {}]", v.name, clock(v.from_ms), clock(v.to_ms))
     };
-    [json!({"type": "text", "text": label}), json!({"type": "video_url", "video_url": {"url": v.data_url}})]
+    [json!({"type": "text", "text": label}), video]
 }
 
-/// The digest request for a video file sent whole: as [`messages`], with the video inline.
-pub fn inline_messages(v: &super::InlineVideo) -> Vec<Value> {
+/// The digest request for a video file sent whole: as [`messages`], with the video (`video`).
+pub fn inline_messages(v: &super::InlineVideo, video: Value) -> Vec<Value> {
     let length = super::transcribe::clock(v.length_ms.unwrap_or(v.to_ms));
     let mut content = vec![json!({"type": "text", "text": format!("[Tutorial video] {}, {length} long", v.name)})];
-    content.extend(inline_parts(v));
+    content.extend(inline_parts(v, video));
     vec![
         json!({"role": "system", "content": format!("{}{VIDEO_NOTE}", super::digest::SYSTEM)}),
         json!({"role": "user", "content": content}),
@@ -269,9 +271,8 @@ pub async fn youtube_title(address: &str) -> Option<String> {
     v["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
 }
 
-/// The mime type Google takes for a video file, by its extension. For the upload, which only
-/// the eval does so far (`GeminiClient::upload_file`).
-#[allow(dead_code)]
+/// The mime type of a video file, by its extension, for a video sent as it is: an upload to
+/// Google, a data URL to Qwen.
 pub fn mime_of(path: &std::path::Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "webm" => "video/webm",
@@ -400,14 +401,17 @@ The page also plays videos"));
     fn a_video_sent_whole_goes_as_a_video_url_with_its_stretch() {
         let v = |from_ms, to_ms| super::super::InlineVideo {
             name: "pants.webm".into(),
-            data_url: "data:video/mp4;base64,AAAA".into(),
+            data: std::sync::Arc::new(vec![0, 0, 0]),
+            mime: "video/mp4".into(),
             from_ms,
             to_ms,
             length_ms: Some(1_665_000),
             bytes: 3,
             compressed: true,
+            watcher: crate::ai::router::VideoWatcher::Qwen,
         };
-        let m = inline_messages(&v(0, 900_000));
+        let url = json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}});
+        let m = inline_messages(&v(0, 900_000), url.clone());
         let c = m[1]["content"].as_array().unwrap();
         assert_eq!(c[0]["text"], "[Tutorial video] pants.webm, 27:45 long");
         assert_eq!(c[1]["text"], "[Video: pants.webm, from 0:00 to 15:00]");
@@ -415,8 +419,12 @@ The page also plays videos"));
         // Qwen's body keeps it as it is (JSON mode, pictures on).
         let body = crate::ai::one_call::chat_json_body("qwen3.8-omni-flash", &m, &super::super::digest::tool(), true, true, Some(100));
         assert_eq!(body["messages"][1]["content"][2]["type"], "video_url");
-        let later = inline_parts(&v(900_000, 1_665_000));
+        let later = inline_parts(&v(900_000, 1_665_000), url.clone());
         assert!(later[0]["text"].as_str().unwrap().contains("the part from 15:00 to 27:45, as a clip whose own clock starts at 0:00"));
+        // A file sent as it is (Gemini, from its offsets) keeps the video's clock.
+        let mut whole = v(900_000, 1_665_000);
+        whole.compressed = false;
+        assert_eq!(inline_parts(&whole, url)[0]["text"], "[Video: pants.webm, from 15:00 to 27:45]");
     }
 
     #[test]
