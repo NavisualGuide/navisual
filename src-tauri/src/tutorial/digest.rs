@@ -18,21 +18,28 @@ use super::TutorialDoc;
 pub const TOOL_NAME: &str = "tutorial_digest";
 /// Room for a 60-step answer with its verbatim names.
 pub const MAX_TOKENS: u32 = 8000;
-/// Text past this is cut and the cut said; the outline-first path for long guides (plan 3.2)
-/// replaces it.
-const MAX_TEXT: usize = 40_000;
+/// A longer page is read in parts of this size (`TutorialDoc::parts`, plan 3.2: the first part
+/// with an outline of the whole, the next on the card's "keep reading"); text past it in one
+/// request -- a single block this long, or a page whose videos also go on -- is cut and the cut said.
+pub const MAX_TEXT: usize = 40_000;
 /// Pictures attached as images; the rest go as their machine-read text only.
 pub const MAX_ATTACHED: usize = 16;
 /// Machine-read lines per picture.
 const MAX_OCR_LINES: usize = 40;
 
-const MAX_STEPS: usize = 60;
+/// Steps kept from one answer. Was 60, which cut a long page's part silently: Qwen 3.8 Flash gave
+/// 126 for the first 40,000 characters of LibreOffice's Calc chapter (2026-12-08), and the part
+/// after it is told the steps so far, so the cut ones never came back. The answer's own budget
+/// (`MAX_TOKENS`) bounds it before this does; a cut is logged.
+const MAX_STEPS: usize = 150;
 const MAX_SECTIONS: usize = 12;
 const MAX_NAMES: usize = 8;
 /// A reference page's facts: what a guide could use, each one line. On LibreOffice's Validity
 /// help page (2026-12-06) four models wrote 11-26 facts, the longest 350 characters, at most
 /// ~3,400 characters in all.
 const MAX_FACTS: usize = 40;
+/// Facts kept from a long page's parts together (`Digest::extend_with`).
+const MAX_FACTS_KEPT: usize = 120;
 const MAX_CHARS: usize = 300;
 /// A command or a path can be long and must not be shortened.
 const MAX_VALUE_CHARS: usize = 600;
@@ -137,7 +144,32 @@ pub struct PictureIn<'a> {
     pub text: &'a [String],
 }
 
-const CONTINUED_NOTE: &str = "\n\nThis is a later stretch of a video read in parts: the steps already taken from the stretches before are listed first. Give only the steps this stretch adds after those, numbered on from them; do not repeat a step already listed.";
+const CONTINUED_NOTE: &str = "\n\nThis is a later stretch of a tutorial read in parts (a video, or a long page): the steps already taken from the stretches before are listed first. Give only the steps this stretch adds after those, numbered on from them; do not repeat a step already listed.";
+
+const FIRST_PART_NOTE: &str = "\n\nThis is the first part of a long page read in parts; an outline of the whole page comes first. Give what this part holds -- its steps, or for a help page its facts -- and only this part's: the later parts are read when the user goes on, and what they hold is added after this.";
+
+/// A digest request for part `k` (from 0) of a long page cut into `parts` (`TutorialDoc::parts`):
+/// that part's text and pictures, after an outline of the whole page. The first part says the
+/// rest comes later; a later one goes through [`continued`] as a video's later stretch does.
+pub fn part_messages(doc: &TutorialDoc, pictures: &[PictureIn], k: usize, parts: &[std::ops::Range<usize>]) -> Vec<Value> {
+    let mut messages = messages(&doc.part(parts[k].clone()), pictures);
+    if k == 0 {
+        if let Some(system) = messages.first_mut().and_then(|m| m.get_mut("content")) {
+            if let Some(text) = system.as_str() {
+                *system = json!(format!("{text}{FIRST_PART_NOTE}"));
+            }
+        }
+    }
+    let outline = doc.outline();
+    let outline = if outline.is_empty() { "(the page has no headings)".to_string() } else { outline.join("\n") };
+    if let Some(content) = messages.get_mut(1).and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut) {
+        content.insert(
+            0,
+            json!({"type": "text", "text": format!("[A long page read in {} parts; this is part {}]\nOutline of the whole page:\n{outline}", parts.len(), k + 1)}),
+        );
+    }
+    messages
+}
 
 /// A digest request ([`messages`]) for a later stretch of a video file (the card's "watch on"):
 /// the steps so far go first, and only the steps after them are asked for.
@@ -324,6 +356,9 @@ pub fn parse(args: &Value) -> Digest {
                 .collect()
         })
         .unwrap_or_default();
+    if let Some(n) = args["steps"].as_array().map(Vec::len).filter(|n| *n > MAX_STEPS) {
+        log::warn!("[tutorial] the digest gave {n} steps; the first {MAX_STEPS} are kept");
+    }
     let steps: Vec<Step> = args["steps"]
         .as_array()
         .map(|a| {
@@ -382,12 +417,24 @@ impl Digest {
         }
     }
 
-    /// A later part's steps added after this one's (the card's "watch on"), numbered on from the
-    /// last step whatever the model numbered them, and its cautions and prerequisites added when
-    /// new. Its alternative parts are kept, numbered on, only when this one has alternatives too:
-    /// a later stretch of one video does not make the steps before it optional. How many steps
-    /// were added.
+    /// A later part's steps added after this one's (the card's "watch on" or "keep reading"),
+    /// numbered on from the last step whatever the model numbered them, and its cautions,
+    /// prerequisites and facts added when new. Its alternative parts are kept, numbered on, only
+    /// when this one has alternatives too: a later stretch of one video does not make the steps
+    /// before it optional. A help page whose later part brings steps becomes a tutorial, its facts
+    /// kept with the list (LibreOffice's "Configuring" chapter, 2026-12-08: part 1 all settings,
+    /// part 2 the steps to change them). How many steps and facts were added.
     pub fn extend_with(&mut self, more: Digest) -> usize {
+        let mut facts = 0;
+        for f in more.facts {
+            if self.facts.len() < MAX_FACTS_KEPT && !self.facts.contains(&f) {
+                self.facts.push(f);
+                facts += 1;
+            }
+        }
+        if self.kind == Kind::Reference && !more.steps.is_empty() {
+            self.kind = Kind::Tutorial;
+        }
         let next_step = self.steps.iter().map(|s| s.n).max().unwrap_or(0);
         let next_part = self.sections.iter().map(|s| s.n).max().unwrap_or(0);
         let parts: std::collections::HashMap<u32, u32> = if self.kind == Kind::Sections {
@@ -400,7 +447,7 @@ impl Digest {
                 self.sections.push(Section { n, title: s.title });
             }
         }
-        let added = more.steps.len();
+        let added = more.steps.len() + facts;
         for (i, mut s) in more.steps.into_iter().enumerate() {
             s.n = next_step + i as u32 + 1;
             s.section = s.section.and_then(|n| parts.get(&n).copied());
@@ -557,6 +604,13 @@ mod tests {
         s.extend_with(more);
         assert_eq!(s.sections.iter().map(|x| x.n).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(s.steps.iter().map(|x| (x.n, x.section)).collect::<Vec<_>>(), [(1, Some(2)), (2, Some(3)), (3, None)]);
+        // A help page's later part: new facts join, and steps make it a tutorial that keeps them.
+        let mut r = Digest { kind: Kind::Reference, facts: vec!["a".into()], ..Default::default() };
+        assert_eq!(r.extend_with(Digest { kind: Kind::Reference, facts: vec!["a".into(), "b".into()], ..Default::default() }), 1);
+        assert_eq!((r.kind, r.facts.len()), (Kind::Reference, 2));
+        assert_eq!(r.extend_with(Digest { kind: Kind::Tutorial, steps: vec![step(1, None, "x")], ..Default::default() }), 1);
+        assert_eq!((r.kind, r.facts.len(), r.steps.len()), (Kind::Tutorial, 2, 1));
+        assert!(r.list_text().starts_with("- a\n- b\n1. x\n"), "{}", r.list_text());
     }
 
     #[test]
@@ -632,6 +686,35 @@ mod tests {
         assert_eq!(parts[2]["text"], "Image 1:");
         assert!(parts[3]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
         assert_eq!(parts.len(), 4, "a picture with no text and no image adds nothing");
+    }
+
+    #[test]
+    fn a_long_pages_part_comes_with_the_outline_and_its_own_text() {
+        let doc = TutorialDoc {
+            source: Source { url: "https://a.example/long".into(), title: Some("Long".into()), lang: None },
+            blocks: vec![
+                Block::Heading { level: 1, text: "Install".into() },
+                Block::Para { text: "Run setup.".into() },
+                Block::Heading { level: 1, text: "Configure".into() },
+                Block::Para { text: "Open Settings.".into() },
+                Block::Image(ImageRef { n: 1, url: "https://a.example/1.png".into(), alt: None, caption: None }),
+            ],
+        };
+        let parts = vec![0..2, 2..5];
+        let first = part_messages(&doc, &[], 0, &parts);
+        assert!(first[0]["content"].as_str().unwrap().ends_with(FIRST_PART_NOTE));
+        let content = first[1]["content"].as_array().unwrap();
+        assert_eq!(content[0]["text"], "[A long page read in 2 parts; this is part 1]\nOutline of the whole page:\n- Install\n- Configure");
+        let page = content[1]["text"].as_str().unwrap();
+        assert!(page.contains("# Install\nRun setup.") && !page.contains("Configure"), "{page}");
+        // A later part: its own text, after the steps so far; no first-part note.
+        let later = continued(part_messages(&doc, &[], 1, &parts), "1. Run setup.\n", 1);
+        assert!(later[0]["content"].as_str().unwrap().ends_with(CONTINUED_NOTE));
+        let content = later[1]["content"].as_array().unwrap();
+        assert!(content[0]["text"].as_str().unwrap().starts_with("[Steps already taken, 1 to 1]"));
+        assert!(content[1]["text"].as_str().unwrap().contains("this is part 2"));
+        let page = content[2]["text"].as_str().unwrap();
+        assert!(page.contains("# Configure\nOpen Settings.\n[Image 1]") && !page.contains("Run setup"), "{page}");
     }
 
     #[test]

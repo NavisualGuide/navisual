@@ -356,6 +356,7 @@ async fn youtube_watch_live() {
         }
         let t1 = Instant::now();
         let before = tokens(&mut router);
+        let page = std::sync::Arc::new(page);
         let (_, followed, outcome) = super::first_turn_block(&mut router, &page).await;
         let after = tokens(&mut router);
         let by_kind = router.gemini().and_then(|g| g.take_modalities()).map(|v| v.to_string()).unwrap_or_default();
@@ -485,7 +486,7 @@ async fn watch_on_live() {
             }
         };
         let before = tokens(&mut *router.lock().await);
-        let (_, followed, outcome) = super::first_turn_block(&mut *router.lock().await, &page).await;
+        let (_, followed, outcome) = super::first_turn_block(&mut *router.lock().await, &std::sync::Arc::new(page)).await;
         let after = tokens(&mut *router.lock().await);
         println!(
             "[watch-on] {item}: {outcome:?} in {} ms, {} in / {} out",
@@ -505,9 +506,10 @@ async fn watch_on_live() {
                 Ok(w) => {
                     let after = tokens(&mut *router.lock().await);
                     println!(
-                        "  watched on {}-{} s: {} steps added in {} ms, {} in / {} out; more: {:?}",
+                        "  watched on {}-{} s (part {:?}): {} steps added in {} ms, {} in / {} out; more: {:?}",
                         w.from_s,
                         w.to_s,
+                        w.part,
                         w.added,
                         t1.elapsed().as_millis(),
                         after.0 - before.0,
@@ -577,7 +579,7 @@ async fn qwen_watch_live() {
             continue;
         }
         println!("[qwen-watch] {file}: {:.1} MB inline ({:.1} MB base64), {ms} ms, usage {}", bytes.len() as f64 / 1e6, b64.len() as f64 / 1e6, answer["usage"]);
-        match crate::ai::one_call::chat_answer(&answer, "Qwen") {
+        match crate::ai::one_call::chat_answer(&answer, "Qwen", &digest::tool()) {
             Ok((args, _, _)) => {
                 let d = digest::parse(&args);
                 println!("[qwen-watch] {file}: digest {:?}, {} steps", d.kind, d.steps.len());

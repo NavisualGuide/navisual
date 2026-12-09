@@ -647,6 +647,37 @@ impl ReadPage {
         #[cfg(not(windows))]
         Vec::new()
     }
+
+    /// [`ReadPage::picture_inputs`] for one part of a long page (`TutorialDoc::parts`): the
+    /// pictures standing in it, its first `MAX_ATTACHED` as images too.
+    pub(crate) fn picture_inputs_in(&self, r: std::ops::Range<usize>) -> Vec<digest::PictureIn<'_>> {
+        #[cfg(windows)]
+        {
+            let here: std::collections::HashSet<usize> = self.doc.blocks[r]
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Image(i) => Some(i.n),
+                    _ => None,
+                })
+                .collect();
+            self.pictures
+                .read
+                .iter()
+                .filter(|p| here.contains(&p.n))
+                .enumerate()
+                .map(|(i, p)| digest::PictureIn {
+                    n: p.n,
+                    jpeg: (i < digest::MAX_ATTACHED).then_some(p.jpeg.as_slice()),
+                    text: &p.text,
+                })
+                .collect()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = r;
+            Vec::new()
+        }
+    }
 }
 
 /// What goes in front of the first request for a page that was read: the digested step list,
@@ -655,9 +686,11 @@ impl ReadPage {
 /// nothing when the digest says nothing on the page would help (the address stays in the request);
 /// or the page text, as in phase 0, when no digest can be had -- no usable answer twice (plan 3.6:
 /// one retry). Only a digest is kept for later turns. Every provider digests (`ai::one_call`).
+/// A page longer than `digest::MAX_TEXT` is digested a part at a time: the first part now, the
+/// rest on the card's "keep reading", the page kept for it.
 pub async fn first_turn_block(
     router: &mut crate::ai::router::AiRouter,
-    page: &ReadPage,
+    page: &std::sync::Arc<ReadPage>,
 ) -> (String, Option<route::Followed>, Outcome) {
     let url = &page.doc.source.url;
     let pictures = page.picture_inputs();
@@ -723,16 +756,44 @@ pub async fn first_turn_block(
         }
         None => (None, None),
     };
+    // A long page, read a part at a time (plan 3.2). Not when its videos also go on past the
+    // budget: the card offers one "more", so the text is cut as before, and the log says so.
+    let pieces = if page.inline.is_none() && youtube.is_none() { page.doc.parts(digest::MAX_TEXT) } else { Vec::new() };
+    let long = pieces.len() > 1 && next.is_none();
+    if pieces.len() > 1 {
+        if long {
+            log::info!(
+                "[tutorial] long page: {} chars in {} parts; part 1 is blocks {:?}, the rest on the card",
+                page.doc.to_text().chars().count(),
+                pieces.len(),
+                pieces[0]
+            );
+        } else {
+            log::info!("[tutorial] long page, and its videos go on too: its text is cut at {} chars", digest::MAX_TEXT);
+        }
+    }
+    let part_pictures = if long { page.picture_inputs_in(pieces[0].clone()) } else { Vec::new() };
+    // The pictures this request carries, for the log: a long page's first part's.
+    let (attached, total) = if long {
+        (part_pictures.iter().filter(|p| p.jpeg.is_some()).count(), part_pictures.len())
+    } else {
+        (attached, pictures.len())
+    };
+    let text_messages = || if long { digest::part_messages(&page.doc, &part_pictures, 0, &pieces) } else { digest::messages(&page.doc, &pictures) };
     let messages = match (&page.inline, &youtube) {
         (Some(v), _) => watch::inline_messages(v, video.clone().expect("made above")),
         (None, Some(v)) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
-        (None, None) if watches => watch::with_embedded(digest::messages(&page.doc, &pictures), &parts),
-        (None, None) => digest::messages(&page.doc, &pictures),
+        (None, None) if watches => watch::with_embedded(text_messages(), &parts),
+        (None, None) => text_messages(),
     };
     let more = match next {
         Some(n) => Some(route::More {
             watched_s: parts.iter().map(|p| p.to_s - p.from_s).sum(),
             from: route::MoreFrom::Watch { videos: std::mem::take(&mut clips), next: n },
+        }),
+        None if long => Some(route::More {
+            watched_s: 0,
+            from: route::MoreFrom::Text { page: Some(route::KeptPage(page.clone())), next: 1, parts: pieces.len() },
         }),
         None => page.more.clone(),
     };
@@ -752,7 +813,7 @@ platform {:?}, {} ms (attempt {attempt})",
                     d.sections.len(),
                     d.steps.iter().filter(|s| !s.risk.is_empty()).count(),
                     attached,
-                    pictures.len(),
+                    total,
                     d.platform,
                     ms
                 );
@@ -797,8 +858,10 @@ pub struct WatchedOn {
     /// The stretch taken in, in seconds of video counted together (from, to).
     pub from_s: u64,
     pub to_s: u64,
-    /// A video file's stretch as read, for keeping the pictures its steps show.
-    pub page: Option<ReadPage>,
+    /// A video file's stretch as read, or a long page, for keeping the pictures its steps show.
+    pub page: Option<std::sync::Arc<ReadPage>>,
+    /// A long page's part just read and its parts in all (both from 1); None for a video.
+    pub part: Option<[usize; 2]>,
 }
 
 /// The card's "watch on" (the founder, 2026-12-08: the budget reached, the user can go on): the
@@ -854,7 +917,24 @@ pub async fn watch_on(
     let mut shift_s = 0u32;
     // An upload is deleted when this goes.
     let mut _upload = None;
+    let mut part = None;
     let (messages, page, next, to_s) = match &more.from {
+        route::MoreFrom::Text { page: Some(kept), next, .. } => {
+            let pieces = kept.0.doc.parts(digest::MAX_TEXT);
+            let Some(r) = pieces.get(*next).cloned() else {
+                followed.more = None;
+                return Err("tutorial_more_none");
+            };
+            log::info!("[tutorial] reading on: part {} of {}, blocks {r:?}", next + 1, pieces.len());
+            let pictures = kept.0.picture_inputs_in(r);
+            let messages = digest::continued(digest::part_messages(&kept.0.doc, &pictures, *next, &pieces), &so_far, last);
+            let after = (next + 1 < pieces.len()).then(|| route::More {
+                watched_s: 0,
+                from: route::MoreFrom::Text { page: Some(kept.clone()), next: next + 1, parts: pieces.len() },
+            });
+            part = Some([next + 1, pieces.len()]);
+            (messages, Some(kept.0.clone()), after, 0)
+        }
         route::MoreFrom::Watch { videos, next } => {
             if router.lock().await.gemini().is_none() {
                 return Err("tutorial_youtube_needs_gemini");
@@ -912,7 +992,7 @@ pub async fn watch_on(
             let heard = hear_video(&mut *router.lock().await, &read).await;
             let n = name.clone();
             let attached = tokio::task::spawn_blocking(move || finish_video(&n, read, &heard)).await.map_err(|_| "video_unreadable")?;
-            let page = read_attached(attached).await;
+            let page = std::sync::Arc::new(read_attached(attached).await);
             let messages = digest::continued(digest::messages(&page.doc, &page.picture_inputs()), &so_far, last);
             let next = page.more.clone().map(|mut m| {
                 // A later stretch's own count starts at its start; the card counts from the video's.
@@ -937,10 +1017,21 @@ pub async fn watch_on(
                 for s in d.steps.iter_mut() {
                     s.at = s.at.map(|a| a + shift_s);
                 }
-                let added = if matches!(d.kind, digest::Kind::NotTutorial | digest::Kind::Reference) { 0 } else { followed.digest.extend_with(d) };
-                log::info!("[tutorial] watched on to {to_s} s: {added} steps added, {ms} ms (attempt {attempt})");
+                // A page's part of up to 40,000 characters with nothing in it is a bad answer, not
+                // an empty part: Qwen 3.8 Flash answered LibreOffice's Calc chapter's part 2 with
+                // `[]` in 2 tokens (2026-12-08). Asked once more. A video's stretch can be empty.
+                if part.is_some() && attempt == 1 && d.steps.is_empty() && d.facts.is_empty() && d.kind != digest::Kind::NotTutorial {
+                    log::info!("[tutorial] reading on: part {:?} came back empty after {ms} ms; asking again", part);
+                    continue;
+                }
+                // A part read as a help page still brings its facts (`extend_with`).
+                let added = if d.kind == digest::Kind::NotTutorial { 0 } else { followed.digest.extend_with(d) };
+                match part {
+                    Some([k, of]) => log::info!("[tutorial] read on to part {k} of {of}: {added} steps added, {ms} ms (attempt {attempt})"),
+                    None => log::info!("[tutorial] watched on to {to_s} s: {added} steps added, {ms} ms (attempt {attempt})"),
+                }
                 followed.more = next;
-                return Ok(WatchedOn { added, from_s: more.watched_s, to_s, page });
+                return Ok(WatchedOn { added, from_s: more.watched_s, to_s, page, part });
             }
             Err(e) => log::warn!("[tutorial] watching on failed after {ms} ms (attempt {attempt}): {e:#}"),
         }
@@ -1035,6 +1126,63 @@ named.\n\n",
 }
 
 impl TutorialDoc {
+    /// The page cut into parts of at most about `max` characters of text, as ranges of its blocks
+    /// (plan 3.2, staged digestion): a part ends before a heading when one falls in its second
+    /// half, else before the block that would overflow it. One part when the whole fits. A block
+    /// longer than `max` is a part of its own, cut when it is sent.
+    pub fn parts(&self, max: usize) -> Vec<std::ops::Range<usize>> {
+        let lens: Vec<usize> = self
+            .blocks
+            .iter()
+            .map(|b| {
+                let one = TutorialDoc { source: self.source.clone(), blocks: vec![b.clone()] };
+                one.to_text().chars().count() + if matches!(b, Block::Heading { .. }) { 2 } else { 1 }
+            })
+            .collect();
+        let mut parts = Vec::new();
+        let mut start = 0;
+        while start < lens.len() {
+            let (mut end, mut size) = (start, 0);
+            while end < lens.len() && (end == start || size + lens[end] <= max) {
+                size += lens[end];
+                end += 1;
+            }
+            if end < lens.len() {
+                let mut at = 0;
+                let mut cut = None;
+                for (i, len) in lens.iter().enumerate().take(end).skip(start) {
+                    if i > start && at >= max / 2 && matches!(self.blocks[i], Block::Heading { .. }) {
+                        cut = Some(i);
+                    }
+                    at += len;
+                }
+                end = cut.unwrap_or(end);
+            }
+            parts.push(start..end);
+            start = end;
+        }
+        parts
+    }
+
+    /// The blocks in `r`, as a document of their own.
+    pub fn part(&self, r: std::ops::Range<usize>) -> TutorialDoc {
+        TutorialDoc { source: self.source.clone(), blocks: self.blocks[r].to_vec() }
+    }
+
+    /// The page's headings, indented by level: what a long page's later parts are about.
+    pub fn outline(&self) -> Vec<String> {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading { level, text } => {
+                    Some(format!("{}- {}", "  ".repeat(usize::from(level.saturating_sub(1)).min(5)), text.chars().take(200).collect::<String>()))
+                }
+                _ => None,
+            })
+            .take(100)
+            .collect()
+    }
+
     pub fn images(&self) -> impl Iterator<Item = &ImageRef> {
         self.blocks.iter().filter_map(|b| match b {
             Block::Image(i) => Some(i),
@@ -1112,6 +1260,24 @@ impl TutorialDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_page_is_cut_before_a_heading_in_each_parts_second_half() {
+        let para = |n: usize| Block::Para { text: "x".repeat(n) };
+        let head = |t: &str| Block::Heading { level: 2, text: t.into() };
+        let doc = |blocks: Vec<Block>| TutorialDoc { source: Source { url: "https://a.example/".into(), title: None, lang: None }, blocks };
+        // Fits: one part.
+        assert_eq!(doc(vec![head("A"), para(50), para(40)]).parts(100), vec![0..3]);
+        // A heading past half way ends the part before it, though more would fit.
+        let d = doc(vec![head("A"), para(30), para(30), head("B"), para(20), para(30), head("C"), para(10)]);
+        assert_eq!(d.parts(100), vec![0..3, 3..8]);
+        // A heading too early does not: the part runs to the block that would overflow it.
+        let d = doc(vec![head("A"), para(10), head("B"), para(60), para(60)]);
+        assert_eq!(d.parts(100), vec![0..4, 4..5]);
+        // A block longer than a part is a part of its own.
+        assert_eq!(doc(vec![para(30), para(500), para(30)]).parts(100), vec![0..1, 1..2, 2..3]);
+        assert_eq!(d.outline(), vec!["  - A", "  - B"]);
+    }
 
     #[test]
     fn smart_digests_on_regular_and_the_others_on_their_own() {

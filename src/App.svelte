@@ -101,6 +101,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     this_os: string;
     /** Seconds of video taken in so far when there is more to watch (the "Keep watching" row). */
     more_after_s: number | null;
+    /** A long page read in parts: [parts read, parts in all] when there is more (the "Keep reading" row). */
+    more_parts: [number, number] | null;
   };
   type AppPhase = "idle" | "thinking" | "guiding" | "needs_input" | "error";
   // "completed" is the user's own action -- the machine-built `[User completed: "..."]`
@@ -3626,13 +3628,20 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 
   // "Keep watching" (the founder, 2026-12-08): a tutorial's videos are taken in 15 minutes at a
   // time, together; the next stretch's steps join the list the card shows and later turns carry.
+  // "Keep reading" is the same for a long page's next part (plan 3.2).
   async function watchOn() {
     if (watchingOn || !tutorialCard) return;
+    const reading = tutorialCard.more_parts != null;
     watchingOn = true;
     videoPercent = null;
     try {
-      const r = await invoke<{ card: TutorialCard; added: number; from_s: number; to_s: number }>("watch_on_tutorial");
+      const r = await invoke<{ card: TutorialCard; added: number; from_s: number; to_s: number; part: [number, number] | null }>("watch_on_tutorial");
       tutorialCard = r.card;
+      if (r.part) {
+        const [k, of] = r.part;
+        addToHistory("system", "📖 " + (r.added > 0 ? t("tut.readAdded", { k, of, n: r.added }) : t("tut.readNoSteps", { k, of })));
+        return;
+      }
       const min = Math.round(r.to_s / 60);
       addToHistory("system", "📖 " + (r.added > 0 ? t("tut.moreAdded", { min, n: r.added }) : t("tut.moreNoSteps", { min })));
     } catch (e) {
@@ -3642,9 +3651,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
         return;
       }
       if (code !== "tutorial_more_stale") {
-        addToHistory("system", "📖 " + t(WATCH_ON_ERRORS[code] ?? "tut.moreFailed"));
+        const failed: MessageKey = reading ? "tut.readFailed" : "tut.moreFailed";
+        const known = reading && code === "tutorial_more_none" ? "tut.readNone" : WATCH_ON_ERRORS[code];
+        addToHistory("system", "📖 " + t(known ?? failed));
       }
-      if (code === "tutorial_more_none" && tutorialCard) tutorialCard = { ...tutorialCard, more_after_s: null };
+      if (code === "tutorial_more_none" && tutorialCard) tutorialCard = { ...tutorialCard, more_after_s: null, more_parts: null };
     } finally {
       watchingOn = false;
       videoPercent = null;
@@ -5033,7 +5044,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
           </button>
           <button class="tut-drop" onclick={dropTutorial} title={t("tut.dropTitle")}>{t("tut.drop")}</button>
         </div>
-        {#if tutorialCard.more_after_s != null}
+        {#if tutorialCard.more_parts != null}
+          <!-- A long page's later parts, read on request like a video's rest (plan 3.2). -->
+          <div class="tut-more">
+            <span class="tut-more-text">{t("tut.readParts", { k: tutorialCard.more_parts[0], of: tutorialCard.more_parts[1] })}</span>
+            <button class="tut-drop" onclick={watchOn} disabled={watchingOn} title={t("tut.readTitle")}>
+              {watchingOn ? t("tut.readBusy") : t("tut.readButton")}
+            </button>
+          </div>
+        {:else if tutorialCard.more_after_s != null}
           <!-- Always visible, not under the chevron (rule 18): the rest of the video is the
                user's to ask for. -->
           <div class="tut-more">

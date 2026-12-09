@@ -74,7 +74,7 @@ impl OllamaClient {
         if !status.is_success() {
             bail!("Ollama API error ({}): {}", status, response.text().await?);
         }
-        one_call::ollama_answer(&response.json::<Value>().await?)
+        one_call::ollama_answer(&response.json::<Value>().await?, tool)
     }
 }
 

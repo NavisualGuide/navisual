@@ -116,15 +116,16 @@ impl DeepSeekClient {
         let watching = messages
             .iter()
             .any(|m| m["content"].as_array().is_some_and(|a| a.iter().any(|p| p["type"] == "video_url")));
-        if watching {
-            request = request.timeout(Duration::from_secs(300));
-        }
+        // Any other one call (a digest, a transcript) gets 180 s, not the guidance's 90: Qwen 3.8
+        // Flash took 66-82 s on a 40,000-character page and timed out on the next (2026-12-08),
+        // and a retry after 90 s costs the user more than the wait.
+        request = request.timeout(Duration::from_secs(if watching { 300 } else { 180 }));
         let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
             bail!("{} API error ({}): {}", self.name, status, response.text().await?);
         }
-        one_call::chat_answer(&response.json::<Value>().await?, &self.name)
+        one_call::chat_answer(&response.json::<Value>().await?, &self.name, tool)
     }
 }
 

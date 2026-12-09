@@ -43,6 +43,9 @@ pub struct Card {
     /// Seconds of video taken in so far, when there is more to watch and the card can offer it
     /// ([`More`]); None otherwise.
     pub more_after_s: Option<u64>,
+    /// A long page read in parts: [parts read, parts in all], when there is more to read and the
+    /// card can offer it; None otherwise.
+    pub more_parts: Option<[usize; 2]>,
 }
 
 /// This computer's Windows as a person names it ("Windows 11"), read once; empty when unreadable.
@@ -133,16 +136,17 @@ pub struct Followed {
     /// their number in the page: the ones a step shows (plan 3.3).
     #[serde(default)]
     pub pictures: Vec<u32>,
-    /// What is left of the tutorial's videos past the budget (`watch::WATCH_BUDGET_S`), for the
-    /// card's "watch on"; None when everything was taken in or nothing was a video.
+    /// What is left of the tutorial past one request -- its videos past the budget
+    /// (`watch::WATCH_BUDGET_S`), or a long page's later parts -- for the card's "watch on" or
+    /// "keep reading"; None when everything was taken in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more: Option<More>,
 }
 
-/// The rest of a tutorial's videos, past what one request takes in.
+/// The rest of a tutorial, past what one request takes in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct More {
-    /// Seconds taken in so far, every part counted.
+    /// Seconds of video taken in so far, every part counted; 0 for a page's text.
     pub watched_s: u64,
     pub from: MoreFrom,
 }
@@ -163,6 +167,30 @@ pub enum MoreFrom {
         next_ms: u64,
         next_picture: usize,
     },
+    /// A long page's later parts (`TutorialDoc::parts`): part `next` (from 0) of `parts` is read
+    /// next. The page and its pictures stay in memory only, so a reopened session cannot read on.
+    Text {
+        #[serde(skip)]
+        page: Option<KeptPage>,
+        next: usize,
+        parts: usize,
+    },
+}
+
+/// A page kept for reading its later parts. Two are equal when they are the same page in memory.
+#[derive(Clone)]
+pub struct KeptPage(pub std::sync::Arc<super::ReadPage>);
+
+impl PartialEq for KeptPage {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for KeptPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeptPage({})", super::for_log(&self.0.doc.source.url))
+    }
 }
 
 impl More {
@@ -171,6 +199,7 @@ impl More {
         match &self.from {
             MoreFrom::Watch { .. } => true,
             MoreFrom::File { path, .. } => path.is_some(),
+            MoreFrom::Text { page, .. } => page.is_some(),
         }
     }
 }
@@ -217,7 +246,15 @@ impl Followed {
             mismatch: platform_mismatch(&d.platform, this_os()),
             // Unreadable: the system is still known to be Windows.
             this_os: if this_os().is_empty() { "Windows".into() } else { this_os().to_string() },
-            more_after_s: self.more.as_ref().filter(|m| m.available()).map(|m| m.watched_s),
+            more_after_s: self
+                .more
+                .as_ref()
+                .filter(|m| m.available() && !matches!(m.from, MoreFrom::Text { .. }))
+                .map(|m| m.watched_s),
+            more_parts: self.more.as_ref().filter(|m| m.available()).and_then(|m| match m.from {
+                MoreFrom::Text { next, parts, .. } => Some([next, parts]),
+                _ => None,
+            }),
         }
     }
 
@@ -452,5 +489,27 @@ mod tests {
         assert_eq!(system_line("Windows 10", "Windows 11", true), "", "a Windows version needs no line");
         assert_eq!(system_line("", "Windows 11", true), "");
         assert_eq!(system_line("macOS", "", true).matches("Windows").count(), 3, "unreadable: plain Windows");
+    }
+
+    #[test]
+    fn a_long_pages_rest_is_offered_while_the_page_is_in_memory() {
+        let page = crate::tutorial::ReadPage {
+            doc: crate::tutorial::TutorialDoc {
+                source: crate::tutorial::Source { url: "https://a.example/long".into(), title: None, lang: None },
+                blocks: Vec::new(),
+            },
+            #[cfg(windows)]
+            pictures: Default::default(),
+            more: None,
+            inline: None,
+        };
+        let mut f = followed(3, true);
+        f.more = Some(More { watched_s: 0, from: MoreFrom::Text { page: Some(KeptPage(std::sync::Arc::new(page))), next: 1, parts: 3 } });
+        let card = f.card();
+        assert_eq!((card.more_parts, card.more_after_s), (Some([1, 3]), None));
+        // Saved and reopened: the page is not kept, so nothing is offered.
+        let back: Followed = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert!(matches!(back.more.as_ref().unwrap().from, MoreFrom::Text { page: None, next: 1, parts: 3 }));
+        assert_eq!(back.card().more_parts, None);
     }
 }

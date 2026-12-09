@@ -7813,6 +7813,8 @@ async fn tutorial_for_turn(
                 page.doc.source.title,
                 if mid_task { ", sent mid-task" } else { "" }
             );
+            // Shared: a long page is kept for reading its later parts (`MoreFrom::Text`).
+            let page = std::sync::Arc::new(page);
             let (mut block, followed, outcome) = tutorial::first_turn_block(router, &page).await;
             tutorial_stage_done(app, outcome.code());
             if matches!(outcome, tutorial::Outcome::NotTutorial | tutorial::Outcome::YoutubeNeedsGemini) {
@@ -8215,6 +8217,8 @@ struct WatchedOnReply {
     /// The stretch taken in, in seconds of video counted together.
     from_s: u64,
     to_s: u64,
+    /// A long page's part just read and its parts in all; None for a video.
+    part: Option<[usize; 2]>,
 }
 
 /// The card's "watch on" (`tutorial::watch_on`; the founder, 2026-12-08): the next stretch of the
@@ -8253,7 +8257,7 @@ async fn watch_on_tutorial(app: AppHandle, state: State<'_, AppState>) -> Result
     let card = followed.card();
     session.tutorial = Some(followed);
     router.session_manager.save_session(None);
-    Ok(WatchedOnReply { card, added: done.added, from_s: done.from_s, to_s: done.to_s })
+    Ok(WatchedOnReply { card, added: done.added, from_s: done.from_s, to_s: done.to_s, part: done.part })
 }
 
 /// The part of a tutorial with alternative parts the user chose on the card (plan 3.6), or

@@ -297,14 +297,21 @@ pub fn chat_json_body(
     body
 }
 
-pub fn chat_answer(body: &Value, provider: &str) -> Result<(Value, u64, u64)> {
+pub fn chat_answer(body: &Value, provider: &str, tool: &Value) -> Result<(Value, u64, u64)> {
     let message = &body["choices"][0]["message"];
     let args = message["tool_calls"][0]["function"]["arguments"]
         .as_str()
         .and_then(first_json_object)
         .or_else(|| message["content"].as_str().and_then(first_json_object))
         // DeepSeek's reasoning models have put the whole answer in their reasoning before.
-        .or_else(|| message["reasoning_content"].as_str().and_then(first_json_object));
+        .or_else(|| message["reasoning_content"].as_str().and_then(first_json_object))
+        .or_else(|| message["content"].as_str().and_then(|c| array_as_object(c, tool)));
+    // Live evals only: what an unreadable answer said (NAVISUAL_DUMP_UNREADABLE, a folder).
+    #[cfg(test)]
+    if let (None, Ok(dir)) = (&args, std::env::var("NAVISUAL_DUMP_UNREADABLE")) {
+        let path = std::path::Path::new(&dir).join(format!("unreadable-{}.json", body.to_string().len()));
+        let _ = std::fs::write(path, serde_json::to_string_pretty(body).unwrap_or_default());
+    }
     let u = &body["usage"];
     answered(args, u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0), provider)
 }
@@ -340,12 +347,38 @@ pub fn ollama_body(model: &str, messages: &[Value], tool: &Value, images: bool, 
     })
 }
 
-pub fn ollama_answer(body: &Value) -> Result<(Value, u64, u64)> {
-    let args = body["message"]["content"].as_str().and_then(first_json_object);
+pub fn ollama_answer(body: &Value, tool: &Value) -> Result<(Value, u64, u64)> {
+    let content = body["message"]["content"].as_str();
+    let args = content.and_then(first_json_object).or_else(|| content.and_then(|c| array_as_object(c, tool)));
     answered(args, body["prompt_eval_count"].as_u64().unwrap_or(0), body["eval_count"].as_u64().unwrap_or(0), "Ollama")
 }
 
 // ── Shared ───────────────────────────────────────────────────────────────────
+
+/// A bare JSON array where the tool asked for an object, read as the one array the tool requires
+/// (the digest's `steps`, a transcript's `segments`): Qwen 3.8 Flash answered a long page's digest
+/// with its step list alone, and qwen4-max a video's (2026-12-08). None when the tool requires no
+/// array or more than one, or the answer is not an array.
+fn array_as_object(s: &str, tool: &Value) -> Option<Value> {
+    let t = s.trim();
+    let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
+    let t = t.strip_suffix("```").unwrap_or(t).trim();
+    let list: Value = serde_json::from_str(t).ok().filter(Value::is_array)?;
+    let params = &tool["function"]["parameters"];
+    let arrays: Vec<&str> = params["required"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|r| params["properties"][*r]["type"] == "array")
+        .collect();
+    let [only] = arrays[..] else { return None };
+    log::info!("[one_call] a bare array answered; read as {only:?}");
+    #[cfg(test)]
+    if let Ok(dir) = std::env::var("NAVISUAL_DUMP_UNREADABLE") {
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("array-{}.json", t.len())), t);
+    }
+    Some(json!({ only: list }))
+}
 
 fn answered(args: Option<Value>, input: u64, output: u64, who: &str) -> Result<(Value, u64, u64)> {
     match args {
@@ -464,10 +497,18 @@ mod tests {
         let g = json!({"candidates": [{"content": {"parts": [{"text": "thinking", "thought": true}, {"text": "```json\n{\"kind\": \"tutorial\"}\n```"}]}}]});
         assert_eq!(gemini_answer(&g).unwrap().0, json!({"kind": "tutorial"}));
         let c = json!({"choices": [{"message": {"content": "Here: {\"kind\": \"reference\", \"t\": \"a } b\"} done"}}]});
-        assert_eq!(chat_answer(&c, "Qwen").unwrap().0, json!({"kind": "reference", "t": "a } b"}));
+        assert_eq!(chat_answer(&c, "Qwen", &tool()).unwrap().0, json!({"kind": "reference", "t": "a } b"}));
         let r = json!({"choices": [{"message": {"content": "", "reasoning_content": "{\"kind\": \"tutorial\"}"}}]});
-        assert_eq!(chat_answer(&r, "DeepSeek").unwrap().0["kind"], "tutorial");
-        assert!(chat_answer(&json!({"choices": [{"message": {"content": "no json"}}]}), "Qwen").is_err());
+        assert_eq!(chat_answer(&r, "DeepSeek", &tool()).unwrap().0["kind"], "tutorial");
+        assert!(chat_answer(&json!({"choices": [{"message": {"content": "no json"}}]}), "Qwen", &tool()).is_err());
+        // A bare array is the one array the tool requires; with none required it stays unreadable.
+        let steps = json!({"type": "function", "function": {"name": "t", "parameters": {
+            "type": "object", "required": ["kind", "steps"],
+            "properties": {"kind": {"type": "string"}, "steps": {"type": "array"}}}}});
+        let bare = json!({"choices": [{"message": {"content": "```json\n[{\"action\": \"Open\"}]\n```"}}]});
+        assert_eq!(chat_answer(&bare, "Qwen", &steps).unwrap().0, json!({"steps": [{"action": "Open"}]}));
+        assert_eq!(chat_answer(&json!({"choices": [{"message": {"content": "[]"}}]}), "Qwen", &steps).unwrap().0, json!({"steps": []}));
+        assert!(chat_answer(&bare, "Qwen", &tool()).is_err());
     }
 
     #[test]
@@ -495,6 +536,6 @@ mod tests {
         assert!(o["messages"][1]["content"].as_str().unwrap().contains("[Tutorial page]"));
         assert_eq!(o["format"]["required"][0], "kind");
         let answer = json!({"message": {"content": "{\"kind\":\"tutorial\"}"}, "prompt_eval_count": 9, "eval_count": 4});
-        assert_eq!(ollama_answer(&answer).unwrap(), (json!({"kind": "tutorial"}), 9, 4));
+        assert_eq!(ollama_answer(&answer, &tool()).unwrap(), (json!({"kind": "tutorial"}), 9, 4));
     }
 }
