@@ -1154,7 +1154,8 @@ impl TutorialDoc {
     /// The page cut into parts of at most about `max` tokens of text (`digest::est_tokens`), as
     /// ranges of its blocks (plan 3.2, staged digestion): a part ends before a heading when one
     /// falls in its second half, else before the block that would overflow it. One part when the
-    /// whole fits. A block longer than `max` is a part of its own, cut when it is sent.
+    /// whole fits, or overflows by no more than `max / 8`. A block longer than `max` is a part of
+    /// its own, cut when it is sent.
     pub fn parts(&self, max: usize) -> Vec<std::ops::Range<usize>> {
         let lens: Vec<usize> = self
             .blocks
@@ -1171,6 +1172,12 @@ impl TutorialDoc {
             while end < lens.len() && (end == start || size + lens[end] <= max) {
                 size += lens[end];
                 end += 1;
+            }
+            // A tail of an eighth of a part or less goes with this one: a part of its own would be
+            // a press of Keep reading, and a request, for a page's last few lines (live,
+            // 2026-12-09: a Visual Studio tutorial's 13-block tail read back empty twice).
+            if end < lens.len() && lens[end..].iter().sum::<usize>() <= max / 8 {
+                end = lens.len();
             }
             if end < lens.len() {
                 let mut at = 0;
@@ -1303,6 +1310,9 @@ mod tests {
         // A block longer than a part is a part of its own.
         assert_eq!(doc(vec![para(30), para(500), para(30)]).parts(100), vec![0..1, 1..2, 2..3]);
         assert_eq!(d.outline(), vec!["  - A", "  - B"]);
+        // A tail of an eighth of a part or less is not a part of its own.
+        assert_eq!(doc(vec![para(60), para(35), head("Next"), para(5)]).parts(100), vec![0..4]);
+        assert_eq!(doc(vec![para(60), para(35), head("Next"), para(20)]).parts(100), vec![0..2, 2..4]);
     }
 
     #[test]
