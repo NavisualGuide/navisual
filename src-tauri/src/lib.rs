@@ -2611,6 +2611,16 @@ mod prompt_assembly_tests {
     }
 
     #[test]
+    fn a_refused_byok_key_is_a_code_and_the_relays_is_not() {
+        let qwen = "Qwen API error (401 Unauthorized): {\"error\":{\"code\":\"invalid_api_key\"}}";
+        assert_eq!(super::panel_error(qwen, "qwen"), "byok_key_rejected");
+        assert_eq!(super::panel_error("Gemini API error (401 Unauthorized): x", "gemini"), "byok_key_rejected");
+        assert_eq!(super::panel_error(qwen, "managed"), qwen);
+        let busy = "Qwen API error (429 Too Many Requests): x";
+        assert_eq!(super::panel_error(busy, "qwen"), busy);
+    }
+
+    #[test]
     fn continuation_prompt_is_what_guide_built_inline() {
         let task = "[User completed: \"Click Export.\"]";
         let ctx = "\n[Current Window Info]\nTitle: 'Contoso Notes'";
@@ -3306,6 +3316,19 @@ fn with_session_memory(
     }
     parts.retain(|p| !p.is_empty());
     parts.join("\n")
+}
+
+/// What the panel is told of a failed request: a code it translates where one fits, else the
+/// error as it came. A BYOK key the provider refuses (HTTP 401) is `byok_key_rejected`: the raw
+/// answer, in English with the provider's JSON, told a Chinese user nothing about what to do
+/// (2026-12-09, a 96-character paste saved as the Qwen key). The relay's own 401 is not the
+/// user's key, so the managed provider keeps its text.
+fn panel_error(err: &str, provider: &str) -> String {
+    if provider != "managed" && err.contains(" API error (401") {
+        log::warn!("[ai] {provider} refused the API key: {err}");
+        return "byok_key_rejected".into();
+    }
+    err.to_string()
 }
 
 /// The tutorial step an answer says it is on (`tutorial_step`), kept with the tutorial: a long
@@ -5809,7 +5832,7 @@ async fn guide_inner(
     let response = match resp {
         Ok(r) => r,
         Err(e) => {
-            let err_str = e.to_string();
+            let err_str = panel_error(&e.to_string(), &router.config.api_provider);
             if err_str == "free_trial_exhausted" {
                 let _ = app.emit("trial_exhausted", ());
             } else if err_str == "insufficient_coins" {
@@ -7049,7 +7072,7 @@ async fn send_correction_inner(
     let response = match resp {
         Ok(r) => r,
         Err(e) => {
-            let err_str = e.to_string();
+            let err_str = panel_error(&e.to_string(), &router.config.api_provider);
             if err_str == "free_trial_exhausted" {
                 let _ = app.emit("trial_exhausted", ());
                 // The code goes out untranslated BY DESIGN: the panel maps it to a

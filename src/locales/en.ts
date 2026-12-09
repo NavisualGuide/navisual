@@ -763,6 +763,7 @@ export const en = {
   "tut.videoNotHeardManaged": "🎬 The narration wasn't written down: managed mode doesn't listen to a video's narration yet. Navisual read the video's screens and the text on them. With your own Gemini key, or a Qwen omni model, the narration is written down too.",
   "tut.videoHeardFailed": "🎬 The narration couldn't be written down this time. Navisual read the video's screens and the text on them.",
   "err.videoUnreadable": "Navisual couldn't play this video. Windows plays MP4, WebM, MOV, MKV, AVI and WMV; some need a codec from the Microsoft Store.",
+  "err.byokKeyRejected": "The AI provider rejected your API key. Open Settings, Provider tab, and paste the key again; a key usually begins with sk- and has no spaces.",
   "err.fileLocked": "That PDF opens only with a password. Open it, save or print a copy without one, and attach that.",
   "tut.openPageOffer": "🌐 Follow the page open in {app}",
   "tut.pageReading": "🌐 Reading the page in {app}…",

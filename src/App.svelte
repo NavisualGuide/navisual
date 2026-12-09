@@ -3396,6 +3396,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     file_unreadable: "err.fileUnreadable",
     file_no_text: "err.fileNoText",
     video_unreadable: "err.videoUnreadable",
+    byok_key_rejected: "err.byokKeyRejected",
   };
   // Nothing was open to guide. Not an error to report -- a scope to offer. One helper so
   // the three callers cannot drift (rule 18); each passes what to re-run afterwards.

@@ -844,7 +844,13 @@ platform {:?}, {} ms (attempt {attempt})",
                     return (block, Some(followed), Outcome::Ready);
                 }
             }
-            Err(e) => log::warn!("[tutorial] digest failed after {ms} ms (attempt {attempt}): {e:#}"),
+            Err(e) => {
+                log::warn!("[tutorial] digest failed after {ms} ms (attempt {attempt}): {e:#}");
+                // Asking again with a refused key only fails again.
+                if format!("{e:#}").contains(" API error (401") && router.config.api_provider != "managed" {
+                    return (String::new(), None, Outcome::KeyRejected);
+                }
+            }
         }
     }
     log::warn!("[tutorial] no usable digest; the page text goes instead");
@@ -1067,6 +1073,10 @@ pub enum Outcome {
     YoutubeNeedsGemini,
     /// A video file made to send whole, and the provider changed before it went: not sent.
     VideoModelChanged,
+    /// The provider refused the BYOK key: no note, since the request that follows fails the same
+    /// way and the panel says what to do (`byok_key_rejected`). Said once, not as "not digested,
+    /// the page text went instead" -- a video has no page text (2026-12-09).
+    KeyRejected,
 }
 
 impl Outcome {
@@ -1077,6 +1087,7 @@ impl Outcome {
             Outcome::NotDigested => "tutorial_not_digested",
             Outcome::YoutubeNeedsGemini => "tutorial_youtube_needs_gemini",
             Outcome::VideoModelChanged => "tutorial_video_model_changed",
+            Outcome::KeyRejected => "tutorial_key_rejected",
         }
     }
 }
