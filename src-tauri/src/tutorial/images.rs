@@ -166,7 +166,16 @@ pub(crate) fn prepare(n: usize, bytes: &[u8], ocr_hint: Option<&str>) -> Result<
         .context("encode jpeg")?;
 
     let big = pixels(&decoder, fit(w, h, OCR_SIDE, 2.0))?;
-    let text = ocr_lines(&big, ocr_hint)?.into_iter().map(|l| l.to_string()).collect();
+    let lines = ocr_lines(&big, ocr_hint)?;
+    // The red boxes and arrows the tutorial drew, and what they mark, go first: the digest reads
+    // only the first lines of a busy picture.
+    let marks = super::marks::find(&big);
+    if !marks.is_empty() {
+        let arrows = marks.iter().filter(|m| m.shape == super::marks::Shape::Arrow).count();
+        log::info!("[tutorial] picture {n}: {} red box(es), {arrows} red arrow(s)", marks.len() - arrows);
+    }
+    let mut text = super::marks::describe(&marks, &lines);
+    text.extend(lines.iter().map(|l| l.to_string()));
     Ok(Picture { n, width: w, height: h, jpeg, text })
 }
 

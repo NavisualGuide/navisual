@@ -28,6 +28,8 @@ mod animation;
 #[cfg(windows)]
 pub mod images;
 #[cfg(windows)]
+mod marks;
+#[cfg(windows)]
 pub mod open_page;
 pub mod paste;
 #[cfg(windows)]

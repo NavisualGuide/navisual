@@ -383,6 +383,38 @@ async fn youtube_watch_live() {
 /// is (`first_turn_block`), then watched on (`watch_on`) up to NAVISUAL_WATCH_ON_TIMES times
 /// (default 1) while there is more. NAVISUAL_DIGEST_MODELS=provider:model. Prints each stretch's
 /// steps with their times and tokens; writes the final digest to NAVISUAL_DIGEST_OUT.
+/// Red marks on real pages' pictures (`marks`): each page of NAVISUAL_PAGES (`;`-separated) read
+/// as the app reads it; prints every picture's mark lines, and with NAVISUAL_MARKS_DUMP saves the
+/// pictures sent (`<page>-<n>.jpg`) to check them by eye.
+#[tokio::test]
+#[ignore]
+async fn marks_live() {
+    let dump = std::env::var("NAVISUAL_MARKS_DUMP").ok().map(PathBuf::from);
+    for (k, url) in env("NAVISUAL_PAGES").split(';').enumerate() {
+        let t0 = Instant::now();
+        let page = match read_page(url, None).await {
+            Ok(p) => p,
+            Err(e) => {
+                println!("[marks] {url}: not read ({e})");
+                continue;
+            }
+        };
+        let marked = page.pictures.read.iter().filter(|p| p.text.iter().any(|l| l.starts_with("Marked by"))).count();
+        println!("[marks] page {k} {url}: {} pictures, {marked} with marks, {} ms", page.pictures.read.len(), t0.elapsed().as_millis());
+        for p in &page.pictures.read {
+            let lines: Vec<&String> = p.text.iter().filter(|l| l.starts_with("Marked by")).collect();
+            println!("  picture {} ({}x{}): {} mark(s)", p.n, p.width, p.height, lines.len());
+            for l in lines {
+                println!("    {l}");
+            }
+            if let Some(d) = &dump {
+                std::fs::create_dir_all(d).ok();
+                std::fs::write(d.join(format!("{k}-{}.jpg", p.n)), &p.jpeg).ok();
+            }
+        }
+    }
+}
+
 /// The app's own log lines, printed, so a live eval shows what the app would log.
 struct PrintLog;
 
