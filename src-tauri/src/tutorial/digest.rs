@@ -18,10 +18,64 @@ use super::TutorialDoc;
 pub const TOOL_NAME: &str = "tutorial_digest";
 /// Room for a 60-step answer with its verbatim names.
 pub const MAX_TOKENS: u32 = 8000;
-/// A longer page is read in parts of this size (`TutorialDoc::parts`, plan 3.2: the first part
-/// with an outline of the whole, the next on the card's "keep reading"); text past it in one
-/// request -- a single block this long, or a page whose videos also go on -- is cut and the cut said.
-pub const MAX_TEXT: usize = 40_000;
+/// A longer page is read in parts of this many tokens ([`est_tokens`]; `TutorialDoc::parts`, plan
+/// 3.2: the first part with an outline of the whole, the next on the card's "keep reading"); text
+/// past it in one request -- a single block this long, or a page whose videos also go on -- is cut
+/// and the cut said. Was 40,000 characters, which is ~9,000 tokens of English but ~40,000 of
+/// Chinese; tokens make a part cost about the same in any language (the founder, 2026-12-09).
+/// About 39,000 characters of English, 9,000 of Chinese.
+pub const MAX_PART_TOKENS: usize = 9_000;
+
+/// Characters by kind, for [`est_tokens`]: ASCII, CJK (Han, kana, Hangul, their punctuation and
+/// full-width forms) and the rest. For the tests and `eval::token_rate_live`.
+#[cfg(test)]
+pub fn char_kinds(text: &str) -> (usize, usize, usize) {
+    let (mut ascii, mut cjk, mut other) = (0, 0, 0);
+    for c in text.chars() {
+        match kind(c) {
+            0 => ascii += 1,
+            1 => cjk += 1,
+            _ => other += 1,
+        }
+    }
+    (ascii, cjk, other)
+}
+
+/// 0 for ASCII, 1 for CJK, 2 for the rest.
+fn kind(c: char) -> u8 {
+    match c as u32 {
+        0..=0x7F => 0,
+        0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF
+        | 0x20000..=0x2FFFF => 1,
+        _ => 2,
+    }
+}
+
+/// Estimated tokens of one character, by its kind.
+fn weight(c: char) -> f64 {
+    [0.23, 1.0, 0.5][usize::from(kind(c))]
+}
+
+/// Tokens a text comes to, estimated from its characters (the founder, 2026-12-09: every
+/// language's page is cut into parts by tokens, so a part costs about the same in any language).
+/// Rounded up from the vendors' own counts (`eval::token_rate_live`, 2026-12-09, Gemini 3.8 Flash
+/// and gpt-6-luna on two LibreOffice chapters, two Baidu Jingyan and two runoob pages): ASCII
+/// 0.20-0.22 a character, CJK 0.85-1.03.
+pub fn est_tokens(text: &str) -> usize {
+    text.chars().map(weight).sum::<f64>().ceil() as usize
+}
+
+/// The longest start of `text` within `max` estimated tokens, or None when all of it fits.
+pub fn cut_to_tokens(text: &str, max: usize) -> Option<&str> {
+    let mut used = 0.0;
+    for (i, c) in text.char_indices() {
+        used += weight(c);
+        if used > max as f64 {
+            return Some(&text[..i]);
+        }
+    }
+    None
+}
 /// Pictures attached as images; the rest go as their machine-read text only.
 pub const MAX_ATTACHED: usize = 16;
 /// Machine-read lines per picture.
@@ -189,10 +243,9 @@ pub fn continued(mut messages: Vec<Value>, so_far: &str, last_step: u32) -> Vec<
 pub fn messages(doc: &TutorialDoc, pictures: &[PictureIn]) -> Vec<Value> {
     use base64::Engine as _;
     let text = doc.to_text();
-    let (text, cut) = if text.chars().count() > MAX_TEXT {
-        (text.chars().take(MAX_TEXT).collect::<String>(), "\n[The page is longer; the rest was cut off here.]")
-    } else {
-        (text, "")
+    let (text, cut) = match cut_to_tokens(&text, MAX_PART_TOKENS) {
+        Some(start) => (start.to_string(), "\n[The page is longer; the rest was cut off here.]"),
+        None => (text, ""),
     };
     let title = doc.source.title.as_deref().map(|t| format!("Title: {t}\n")).unwrap_or_default();
     let mut content = vec![json!({"type": "text", "text": format!(
@@ -516,7 +569,8 @@ fit the request. A picture of the page on screen is never a target.\n{}[End of r
         let mut out = format!(
             "[Tutorial] The user named a tutorial ({}): \"{}\"{about}. It was read and turned into the \
 steps below on the user's machine; do not ask them to open it. Guide through these steps in order, \
-using the names exactly as written. The screen decides: the tutorial may describe another version or \
+using the names exactly as written, and give the number of the step you are on as tutorial_step. The \
+screen decides: the tutorial may describe another version or \
 another computer, so when it and the screen disagree, say so in one short clause and guide by the \
 screen. Before a step marked RISK, say what it does and let the user decide. A picture of the tutorial \
 on screen is never a target.\n",
@@ -542,12 +596,13 @@ on screen is never a target.\n",
     /// stated in place of the note asking the model to pick. A part that does not exist is no
     /// choice.
     pub fn list_text_for(&self, chosen: Option<u32>) -> String {
-        self.list_text_from(chosen, 1)
+        self.list_text_range(chosen, 1, u32::MAX)
     }
 
-    /// [`Digest::list_text_for`] from step `from` on, the ones before it said to be left out: a
-    /// long page's turns carry the part read last (`route::Followed::part_from`), not every part.
-    pub fn list_text_from(&self, chosen: Option<u32>, from: u32) -> String {
+    /// [`Digest::list_text_for`] for steps `from` to `to`, the ones either side said to be left
+    /// out: a long page's turns carry the part the user is on (`route::Followed::list_range`),
+    /// not every part.
+    pub fn list_text_range(&self, chosen: Option<u32>, from: u32, to: u32) -> String {
         let chosen = chosen
             .filter(|_| self.kind == Kind::Sections)
             .and_then(|c| self.sections.iter().find(|x| x.n == c));
@@ -559,10 +614,15 @@ on screen is never a target.\n",
             out.push_str(&format!("- {f}\n"));
         }
         if from > 1 && self.steps.iter().any(|s| s.n < from) {
-            out.push_str(&format!("(Steps 1 to {} came from the parts of the page read before; they are left out here.)\n", from - 1));
+            out.push_str(&format!(
+                "(Steps 1 to {} are left out here: they come earlier in the tutorial. To go back to one, give \
+its number as tutorial_step, and the next turn carries it.)\n",
+                from - 1
+            ));
         }
         let mut section = None;
-        for s in self.steps.iter().filter(|s| s.n >= from && chosen.is_none_or(|c| s.section.is_none_or(|n| n == c.n))) {
+        let shown = |s: &&Step| s.n >= from && s.n <= to && chosen.is_none_or(|c| s.section.is_none_or(|n| n == c.n));
+        for s in self.steps.iter().filter(shown) {
             if s.section != section {
                 if let Some(t) = s.section.and_then(|n| self.sections.iter().find(|x| x.n == n)) {
                     out.push_str(&format!("## Part {}: {}\n", t.n, t.title));
@@ -571,6 +631,13 @@ on screen is never a target.\n",
             }
             out.push_str(&self.step_line(s));
             out.push('\n');
+        }
+        if let Some(last) = self.steps.iter().map(|s| s.n).max().filter(|&last| to < last) {
+            out.push_str(&format!(
+                "(Steps {} to {last} are left out here: they come later in the tutorial, and a later turn \
+carries them once the user gets there. The last step listed is not the end of the tutorial.)\n",
+                to + 1
+            ));
         }
         if let Some(c) = chosen {
             out.push_str(&format!(
@@ -695,6 +762,21 @@ mod tests {
         assert_eq!(parts[2]["text"], "Image 1:");
         assert!(parts[3]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
         assert_eq!(parts.len(), 4, "a picture with no text and no image adds nothing");
+    }
+
+    #[test]
+    fn a_part_is_counted_in_tokens_in_any_language() {
+        // The Calc chapter's English: 106,492 ASCII characters, 23,891 tokens to Gemini.
+        let english = "a".repeat(106_492);
+        assert!((23_891..=26_000).contains(&est_tokens(&english)), "{}", est_tokens(&english));
+        // Chinese is about a token a character: a part holds ~9,000 of them, not 40,000.
+        assert_eq!(est_tokens(&"字".repeat(9_000)), 9_000);
+        assert_eq!(char_kinds("Ab 字。é"), (3, 2, 1));
+        // A cut keeps whole characters and stops within the budget.
+        let mixed = "字a".repeat(10);
+        let start = cut_to_tokens(&mixed, 5).unwrap();
+        assert_eq!(start, "字a字a字a字a");
+        assert!(est_tokens(start) <= 5 && cut_to_tokens("字字", 5).is_none());
     }
 
     #[test]

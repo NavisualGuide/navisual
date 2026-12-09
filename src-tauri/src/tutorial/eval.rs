@@ -676,7 +676,7 @@ async fn more_line_live() {
     let (_, followed, outcome) = super::first_turn_block(&mut router_for(&models[0]), &page).await;
     let followed = followed.unwrap_or_else(|| panic!("not digested: {outcome:?}"));
     let last = followed.digest.steps.last().expect("steps").clone();
-    let pieces = page.doc.parts(digest::MAX_TEXT);
+    let pieces = page.doc.parts(digest::MAX_PART_TOKENS);
     // The last step's own picture when it has one: the screen as it should look there.
     let shot = page.picture_jpeg(last.image.unwrap_or(0)).map(<[u8]>::to_vec).unwrap_or_else(|| {
         page.picture_inputs_in(pieces[0].clone()).into_iter().rev().find_map(|p| p.jpeg).expect("a picture").to_vec()
@@ -703,6 +703,149 @@ async fn more_line_live() {
                         println!("[more-line] {model} {arm} r{round}: {}", said.join(" / "));
                     }
                     Err(e) => println!("[more-line] {model} {arm} r{round}: FAILED {e:#}"),
+                }
+            }
+        }
+    }
+}
+
+/// Tokens per character, by kind of character, as the vendors count them (2026-12-09: the founder
+/// asked that every language's page be cut into parts by tokens, not characters). NAVISUAL_PAGES:
+/// comma-separated pages, read the app's way; each page's text (`to_text`, what a part is cut
+/// from) is counted by Gemini's countTokens and OpenAI's input_tokens, both free, and printed
+/// beside its ASCII, CJK and other characters.
+#[tokio::test]
+#[ignore]
+async fn token_rate_live() {
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let config = Config::load(Some(&env_path));
+    let client = reqwest::Client::new();
+    for url in env("NAVISUAL_PAGES").split(',').map(str::trim) {
+        let page = read_page(url, None).await.expect("read page");
+        let text = page.doc.to_text();
+        let (ascii, cjk, other) = digest::char_kinds(&text);
+        println!("[tokens] {url}: {} chars = {ascii} ascii + {cjk} cjk + {other} other; estimate {}", text.chars().count(), digest::est_tokens(&text));
+        if let Some(key) = config.gemini_api_key.as_deref() {
+            let r: serde_json::Value = client
+                .post("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:countTokens")
+                .header("x-goog-api-key", key)
+                .json(&json!({"contents": [{"parts": [{"text": text}]}]}))
+                .send()
+                .await
+                .expect("gemini")
+                .json()
+                .await
+                .expect("gemini json");
+            println!("[tokens]   gemini: {}", r["totalTokens"]);
+        }
+        if let Some(key) = config.openai_api_key.as_deref() {
+            let r: serde_json::Value = client
+                .post("https://api.openai.com/v1/responses/input_tokens")
+                .bearer_auth(key)
+                .json(&json!({"model": "gpt-6-luna", "input": text}))
+                .send()
+                .await
+                .expect("openai")
+                .json()
+                .await
+                .expect("openai json");
+            println!("[tokens]   openai: {}", r.get("input_tokens").unwrap_or(&r));
+        }
+    }
+}
+
+/// Whether the models say which tutorial step they are on (`tutorial_step`, 2026-12-09), and
+/// whether asking changes turn 1 (rule 21). NAVISUAL_PAGES: one long page, digested and read on to
+/// part 2 by the first of NAVISUAL_DIGEST_MODELS, so the list a turn carries is the founder's case
+/// of 2026-12-08: part 2 read, the user still in part 1. Then each model is asked:
+/// - turn 1, with the request's clause naming tutorial_step and without it (`arm`);
+/// - "I've done step K", for each K in NAVISUAL_STEPS (default 5,20,40,64), with the list as a
+///   turn carries it when the model has not said where the user is.
+///
+/// NAVISUAL_ROUNDS times each (default 3). Prints the step reported and the first instruction.
+#[tokio::test]
+#[ignore]
+async fn tutorial_step_live() {
+    use base64::Engine as _;
+    let models: Vec<String> = env("NAVISUAL_DIGEST_MODELS").split(',').map(|s| s.trim().to_string()).collect();
+    let rounds: usize = std::env::var("NAVISUAL_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let ks: Vec<u32> = std::env::var("NAVISUAL_STEPS")
+        .unwrap_or_else(|_| "5,20,40,64".into())
+        .split(',')
+        .filter_map(|k| k.trim().parse().ok())
+        .collect();
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let router_for = |model: &str| {
+        let (provider, name) = model.split_once(':').expect("provider:model");
+        let mut config = Config::load(Some(&env_path));
+        config.api_provider = provider.to_string();
+        match provider {
+            "gemini" => config.gemini_model = name.into(),
+            "qwen" => config.qwen_model = name.into(),
+            "openai" => config.openai_model = name.into(),
+            other => panic!("unknown provider {other:?}"),
+        }
+        let dir = std::env::temp_dir().join(format!("navisual-step-{}", std::process::id()));
+        AiRouter::new(config, CostTracker::new(None), SessionManager::new(dir), None)
+    };
+    let url = env("NAVISUAL_PAGES");
+    let page = std::sync::Arc::new(read_page(&url, None).await.expect("read page"));
+    let (block, followed, outcome) = super::first_turn_block(&mut router_for(&models[0]), &page).await;
+    let mut followed = followed.unwrap_or_else(|| panic!("not digested: {outcome:?}"));
+    let part1 = followed.digest.steps.len();
+    let reader = tokio::sync::Mutex::new(router_for(&models[0]));
+    let done = super::watch_on(&reader, &mut followed, super::no_progress()).await.expect("read on");
+    println!("[step] part 1: {part1} steps; part 2 added {}; turns carry {:?}", done.added, followed.list_range());
+    let shot_for = |n: u32| {
+        let pic = followed.digest.steps.iter().filter(|s| s.n >= n).find_map(|s| s.image).unwrap_or(1);
+        let jpeg = page.picture_jpeg(pic).map(<[u8]>::to_vec).expect("a picture");
+        (pic, base64::engine::general_purpose::STANDARD.encode(jpeg))
+    };
+    let task = std::env::var("NAVISUAL_TASK").unwrap_or_else(|_| format!("Follow this guide to learn Calc: {url}"));
+    let window = "[Current Window Info] Window title: \"Untitled 1 - LibreOffice Calc\"";
+    let clause = ", and give the number of the step you are on as tutorial_step";
+    assert!(block.contains(clause), "the request names the field");
+    for model in &models {
+        let mut router = router_for(model);
+        let (pic, shot) = shot_for(1);
+        for (arm, b) in [("asked", block.clone()), ("not-asked", block.replace(clause, ""))] {
+            for round in 1..=rounds {
+                let context = format!("{window}\n\n{b}");
+                let prompt = crate::compose_turn1_prompt(&task, &context, None, "auto");
+                match router.send_guidance_request(&prompt, Some(&shot), None, |_, _| {}).await {
+                    Ok(r) => println!(
+                        "[step] {model} turn1 {arm} r{round} (picture {pic}): step {:?} | {}",
+                        r.tutorial_step,
+                        r.steps.first().map(|s| s.instruction.as_str()).unwrap_or("")
+                    ),
+                    Err(e) => println!("[step] {model} turn1 {arm} r{round}: FAILED {e:#}"),
+                }
+            }
+        }
+        // NAVISUAL_AT=1: the turn before said the user was at step K, as a real session's turns
+        // do; K is then part 1's last step less 2, its last, and 10 into part 2.
+        let at = std::env::var("NAVISUAL_AT").is_ok();
+        let p1 = part1 as u32;
+        let ks = if at { vec![p1 - 2, p1, p1 + 10] } else { ks.clone() };
+        for &k in &ks {
+            let Some(step) = followed.digest.steps.iter().find(|s| s.n == k).cloned() else { continue };
+            let (pic, shot) = shot_for(k + 1);
+            let reply = format!("I've done step {k} ({}). What's next?", step.action);
+            let mut f = followed.clone();
+            if at {
+                f.set_at_step(k);
+            }
+            println!("[step] {model} done {k}: the list carries {:?}", f.list_range());
+            for round in 1..=rounds {
+                let context = format!("{window}\n\n{}", f.turn_block());
+                let prompt = crate::compose_continuation_prompt(&reply, "", &context, &task, None, "auto");
+                match router.send_guidance_request(&prompt, Some(&shot), None, |_, _| {}).await {
+                    Ok(r) => println!(
+                        "[step] {model} done {k} r{round} (picture {pic}): step {:?} | {}",
+                        r.tutorial_step,
+                        r.steps.first().map(|s| s.instruction.as_str()).unwrap_or("")
+                    ),
+                    Err(e) => println!("[step] {model} done {k} r{round}: FAILED {e:#}"),
                 }
             }
         }

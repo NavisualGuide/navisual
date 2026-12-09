@@ -738,6 +738,7 @@ export const en = {
   "tut.askSkip": "I only mentioned it",
   "tut.pastedChip": "📋 Pasted page: {title}",
   "tut.pastedPictures": "{n} pictures",
+  "tut.videoFirstPart": "the first {n} min is read when you start; the rest with Keep watching on the card",
   "tut.pastedUntitled": "untitled",
   "tut.pastedRemove": "Don't use the pasted page",
   "tut.pastedDefaultTask": "Guide me through this tutorial.",

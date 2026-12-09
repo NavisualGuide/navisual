@@ -714,6 +714,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.askSkip": "只是提到了这个网址",
   "tut.pastedChip": "📋 粘贴的网页：{title}",
   "tut.pastedPictures": "{n} 张图",
+  "tut.videoFirstPart": "开始后先读前 {n} 分钟，其余在卡片上按“继续看”",
   "tut.pastedUntitled": "无标题",
   "tut.pastedRemove": "不用这个粘贴的网页",
   "tut.pastedDefaultTask": "按这个教程带我做。",

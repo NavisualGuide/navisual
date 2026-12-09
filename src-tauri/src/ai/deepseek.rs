@@ -47,7 +47,8 @@ Optional top-level fields:
 - keep: Facts the user may still need after they leave the screen, each copied exactly as it was shown, and only what was shown in full: never a value you completed yourself. Kept notes are never rewritten and come back on every later turn: add a fact once, and never repeat one already kept. Omit when there is nothing new.
 - app_note: only when the prompt asks for a learned note, that one line; otherwise omit
 - plan_outline: A short route overview toward the goal, like a map app's route overview rather than turn-by-turn directions (that is steps/instruction): 2-8 short plain-language milestones. The user watches it as their progress. [Planned route] in the message shows the list you set earlier. Send a new list only when the route itself changes (a step failed, the screen is not what the plan expected, the user changed the goal), with the milestones already done kept at its front, in order. Omit it to leave the list as it is, which is the normal case once it is set; omit it entirely on a simple one-step task.
-- plan_completed_count: How many of the plan's milestones are done, counting from the first: 0 means still on the first one, 1 means the first is done and you are on the second. When a milestone finishes, send this and leave plan_outline out. When you do send a new plan_outline, count against the new list. Omit it to leave the count as it is."#;
+- plan_completed_count: How many of the plan's milestones are done, counting from the first: 0 means still on the first one, 1 means the first is done and you are on the second. When a milestone finishes, send this and leave plan_outline out. When you do send a new plan_outline, count against the new list. Omit it to leave the count as it is.
+- tutorial_step: Only when the message has a [Tutorial] list: the number of the tutorial step your first instruction carries out, as numbered in that list. Omit it otherwise."#;
 
 pub struct DeepSeekClient {
     client: Client,
@@ -1019,6 +1020,7 @@ fn wrap_as_single_step(text: &str) -> NavigateStepResponse {
             keep: Vec::new(),
             app_note: String::new(),
         plan_completed_count: None,
+        tutorial_step: None,
         steps: vec![GuidanceStep {
             instruction: text.to_string(),
             target_text: None,

@@ -356,6 +356,13 @@ pub struct NavigateStepResponse {
     /// (or a model simply overcounting) must never index past the end of the list.
     #[serde(default, deserialize_with = "lax_option")]
     pub plan_completed_count: Option<usize>,
+    /// While a tutorial's list is in the prompt: the number of the list step the first
+    /// instruction carries out (`prompts::TUTORIAL_STEP_FIELD`). A long page read in parts
+    /// carries the list around it (`tutorial::route::Followed::list_range`), so pressing "keep
+    /// reading" early no longer moves the list away from the user (2026-12-08). None when
+    /// omitted or malformed; checked against the list's length before it is used.
+    #[serde(default, deserialize_with = "lax_option")]
+    pub tutorial_step: Option<u32>,
     #[serde(default)]
     pub state_summary: String,
     #[serde(default)]

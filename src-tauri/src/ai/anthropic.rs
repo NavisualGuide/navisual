@@ -135,6 +135,7 @@ impl AnthropicClient {
                         "description": crate::ai::prompts::PLAN_OUTLINE_FIELD
                     },
                     "plan_completed_count": {"type": "integer", "description": crate::ai::prompts::PLAN_COUNT_FIELD},
+                    "tutorial_step": {"type": "integer", "description": crate::ai::prompts::TUTORIAL_STEP_FIELD},
                     "keep": {"type": "array", "items": {"type": "string"}, "description": crate::ai::prompts::KEEP_FIELD},
                     "app_note": {"type": "string", "description": crate::ai::prompts::APP_NOTE_FIELD},
                     "state_summary": {"type": "string", "description": crate::ai::prompts::STATE_SUMMARY_FIELD},

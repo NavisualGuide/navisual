@@ -141,13 +141,21 @@ pub struct Followed {
     /// "keep reading"; None when everything was taken in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more: Option<More>,
-    /// A long page read in parts: the first step of the part read last. Turns carry the steps
-    /// from a few before it, not every part's (the founder, 2026-12-08: the list goes by part).
+    /// A long page read in parts: the first step of each part after the first, in reading order.
+    /// Turns carry the part the user is on, not every part (the founder, 2026-12-08: the list
+    /// goes by part).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_starts: Vec<u32>,
+    /// The list step the model last said the user is on (`tutorial_step` in its answer); None
+    /// until it says. Which part a turn carries follows it, never the part read last: on
+    /// 2026-12-08 the founder pressed "keep reading" twice while on step ~20, the list moved to
+    /// steps 105-146, and the model guided on from memory past the steps it could no longer see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub part_from: Option<u32>,
+    pub at_step: Option<u32>,
 }
 
-/// Steps of the part before that a turn carries with the part read last: where it picks up.
+/// Steps of the neighbouring parts a turn carries with the user's part: where it picks up from,
+/// and where it goes on to.
 const PART_OVERLAP: u32 = 3;
 
 /// The rest of a tutorial, past what one request takes in.
@@ -217,12 +225,47 @@ fn yes() -> bool {
 
 impl Followed {
     pub fn new(url: &str, digest: Digest, each_turn: bool) -> Self {
-        Self { url: super::for_log(url), digest, each_turn, chosen: None, pictures: Vec::new(), more: None, part_from: None }
+        Self {
+            url: super::for_log(url),
+            digest,
+            each_turn,
+            chosen: None,
+            pictures: Vec::new(),
+            more: None,
+            part_starts: Vec::new(),
+            at_step: None,
+        }
     }
 
-    /// The step a turn's list starts at: a few before the part read last, or the first.
-    pub fn list_from(&self) -> u32 {
-        self.part_from.map(|f| f.saturating_sub(PART_OVERLAP).max(1)).unwrap_or(1)
+    /// The last step number in the list; 0 when it has none.
+    fn last_step(&self) -> u32 {
+        self.digest.steps.iter().map(|s| s.n).max().unwrap_or(0)
+    }
+
+    /// The steps a turn's list carries, first and last: the part the user is on (`at_step`, the
+    /// first part until the model says), with `PART_OVERLAP` steps of the parts either side. The
+    /// whole list for a tutorial read in one go.
+    pub fn list_range(&self) -> (u32, u32) {
+        let last = self.last_step();
+        if self.part_starts.is_empty() {
+            return (1, last);
+        }
+        let at = self.at_step.unwrap_or(1);
+        let starts: Vec<u32> = std::iter::once(1).chain(self.part_starts.iter().copied()).collect();
+        let p = starts.iter().rposition(|&s| s <= at).unwrap_or(0);
+        let end = starts.get(p + 1).map_or(last, |&next| next - 1);
+        (starts[p].saturating_sub(PART_OVERLAP).max(1), (end + PART_OVERLAP).min(last))
+    }
+
+    /// Record the step the model says the user is on; a number outside the list is ignored.
+    /// Returns whether the stretch of the list a turn carries moved, for the log.
+    pub fn set_at_step(&mut self, n: u32) -> bool {
+        if n == 0 || n > self.last_step() || self.at_step == Some(n) {
+            return false;
+        }
+        let before = self.list_range();
+        self.at_step = Some(n);
+        self.list_range() != before
     }
 
     /// What a prompt says when the tutorial goes on past what was read (the founder, 2026-12-08):
@@ -230,6 +273,10 @@ impl Followed {
     /// the rest; empty otherwise.
     pub fn more_line(&self) -> String {
         let Some(m) = self.more.as_ref().filter(|m| m.available()) else { return String::new() };
+        // The list stops short of what was read: the rest comes with a later turn, not a button.
+        if self.list_range().1 < self.last_step() {
+            return String::new();
+        }
         let (what, button, zh) = match &m.from {
             MoreFrom::Text { next, parts, .. } => (
                 format!("the page is long and is read in {parts} parts, and {next} of them {} been read so far", if *next == 1 { "has" } else { "have" }),
@@ -343,13 +390,17 @@ these facts where they fit; the screen decides the route.\n{}{}[End of reference
         }
         format!(
             "[Tutorial] Still following the tutorial \"{}\" ({}), as in the first request. Work out \
-from the screen and the conversation which step the user is on, and guide from there in order, using \
+from the screen and the conversation which step the user is on, give its number as tutorial_step, and \
+guide from there in order, using \
 the names exactly as written; when the tutorial and the screen disagree, say so in one short clause and \
 guide by the screen. Before a step marked RISK, say what it does and let the user decide.\n{}{}{}[End of tutorial]",
             d.title,
             self.url,
             self.system_line(false),
-            d.list_text_from(self.chosen, self.list_from()),
+            {
+                let (from, to) = self.list_range();
+                d.list_text_range(self.chosen, from, to)
+            },
             self.more_line()
         )
     }
@@ -545,16 +596,56 @@ mod tests {
         // The model is told the rest is unread, and where the button is.
         let b = f.turn_block();
         assert!(b.contains("read in 3 parts, and 1 of them has been read so far") && b.contains("\"Keep reading\""), "{b}");
-        // A later part read: turns carry it from three steps before, the earlier ones said left out.
-        f.digest.steps = (1..=10).map(|i| Step { n: i, action: format!("Do {i}"), ..Default::default() }).collect();
-        f.part_from = Some(8);
+        // Parts 2 and 3 read (steps 11-20, 21-30) while the model has not said where the user is:
+        // turns stay on part 1 and three steps past it, the rest said to come later, no button.
+        f.digest.steps = (1..=30).map(|i| Step { n: i, action: format!("Do {i}"), ..Default::default() }).collect();
+        f.part_starts = vec![11, 21];
+        f.more = None;
+        assert_eq!(f.list_range(), (1, 13));
         let b = f.turn_block();
-        assert!(b.contains("(Steps 1 to 4 came from the parts of the page read before; they are left out here.)\n5. Do 5\n"), "{b}");
-        assert!(!b.contains("4. Do 4\n") && b.contains("10. Do 10\n"), "{b}");
-        // Saved and reopened: the page is not kept, so nothing is offered, and nothing said.
+        assert!(b.contains("1. Do 1\n") && b.contains("13. Do 13\n") && !b.contains("14. Do 14\n"), "{b}");
+        assert!(b.contains("(Steps 14 to 30 are left out here: they come later in the tutorial"), "{b}");
+        // The model says the user is at step 12: part 2 with three steps either side.
+        assert!(f.set_at_step(12));
+        assert_eq!(f.list_range(), (8, 23));
+        let b = f.turn_block();
+        assert!(b.contains("(Steps 1 to 7 are left out here: they come earlier in the tutorial. To go back"), "{b}");
+        assert!(b.contains("8. Do 8\n") && b.contains("23. Do 23\n") && !b.contains("7. Do 7\n"), "{b}");
+        // Within the part it does not move; a number past the list is ignored.
+        assert!(!f.set_at_step(15));
+        assert!(!f.set_at_step(31) && f.at_step == Some(15));
+        // In the last part read, with more of the page unread: the button is named again.
+        assert!(f.set_at_step(25));
+        assert_eq!(f.list_range(), (18, 30));
+        f.more = Some(More { watched_s: 0, from: MoreFrom::Text { page: None, next: 3, parts: 4 } });
+        assert!(!f.turn_block().contains("Keep reading"), "a saved session cannot read on");
+        // Saved and reopened: where the user is and where the parts start stay.
         let back: Followed = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
-        assert!(matches!(back.more.as_ref().unwrap().from, MoreFrom::Text { page: None, next: 1, parts: 3 }));
-        assert_eq!((back.card().more_parts, back.part_from), (None, Some(8)));
+        assert!(matches!(back.more.as_ref().unwrap().from, MoreFrom::Text { page: None, next: 3, parts: 4 }));
+        assert_eq!((back.card().more_parts, back.part_starts.as_slice(), back.at_step), (None, &[11, 21][..], Some(25)));
         assert!(!back.turn_block().contains("not the whole tutorial"));
+    }
+
+    #[test]
+    fn the_more_line_waits_until_the_list_reaches_what_was_read() {
+        let page = crate::tutorial::ReadPage {
+            doc: crate::tutorial::TutorialDoc {
+                source: crate::tutorial::Source { url: "https://a.example/long".into(), title: None, lang: None },
+                blocks: Vec::new(),
+            },
+            #[cfg(windows)]
+            pictures: Default::default(),
+            more: None,
+            inline: None,
+        };
+        let mut f = followed(20, true);
+        f.part_starts = vec![11];
+        f.more = Some(More { watched_s: 0, from: MoreFrom::Text { page: Some(KeptPage(std::sync::Arc::new(page))), next: 2, parts: 3 } });
+        // On part 1: the list stops at 13, and later steps come with a later turn.
+        assert!(!f.turn_block().contains("Keep reading"));
+        // On part 2, the last read: the unread rest is the button's.
+        f.set_at_step(11);
+        let b = f.turn_block();
+        assert!(b.contains("read in 3 parts, and 2 of them have been read so far") && b.contains("\"Keep reading\""), "{b}");
     }
 }

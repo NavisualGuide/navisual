@@ -715,6 +715,7 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "tut.askSkip": "只是提到了這個網址",
   "tut.pastedChip": "📋 貼上的網頁：{title}",
   "tut.pastedPictures": "{n} 張圖",
+  "tut.videoFirstPart": "開始後先讀前 {n} 分鐘，其餘在卡片上按「繼續看」",
   "tut.pastedUntitled": "無標題",
   "tut.pastedRemove": "不用這個貼上的網頁",
   "tut.pastedDefaultTask": "按這個教學帶我做。",

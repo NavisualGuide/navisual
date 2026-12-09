@@ -258,6 +258,10 @@ pub const GOAL_FIELD: &str = "The user's overall objective as a short title in y
 /// a user watched was redrawn from memory nine times in one 23-call session.
 pub const PLAN_OUTLINE_FIELD: &str = "A short route overview toward the goal, like a map app's route overview rather than turn-by-turn directions (that is steps/instruction): 2-8 short plain-language milestones. The user watches it as their progress. [Planned route] in the message shows the list you set earlier. Send a new list only when the route itself changes (a step failed, the screen is not what the plan expected, the user changed the goal), with the milestones already done kept at its front, in order. Omit it to leave the list as it is, which is the normal case once it is set; omit it entirely on a simple one-step task.";
 pub const PLAN_COUNT_FIELD: &str = "How many of the plan's milestones are done, counting from the first: 0 means still on the first one, 1 means the first is done and you are on the second. When a milestone finishes, send this and leave plan_outline out. When you do send a new plan_outline, count against the new list. Omit it to leave the count as it is.";
+/// Which step of a tutorial's list the answer is on. A long page read in parts carries only the
+/// list around this step (`tutorial::route::Followed::list_range`), so it must name a list number,
+/// never a milestone of the plan.
+pub const TUTORIAL_STEP_FIELD: &str = "Only when the message has a [Tutorial] list: the number of the tutorial step your first instruction carries out, as numbered in that list. Omit it otherwise.";
 pub const KEEP_FIELD: &str = "Facts the user may still need after they leave the screen, each copied exactly as it was shown, and only what was shown in full: never a value you completed yourself. Kept notes are never rewritten and come back on every later turn: add a fact once, and never repeat one already kept. Omit when there is nothing new.";
 
 /// The system prompt, carrying rule 19 when H1 is on.
@@ -978,6 +982,9 @@ mod tests {
         }
         assert!(ds.contains(&format!("- plan_outline: {}", super::PLAN_OUTLINE_FIELD)));
         assert!(ds.contains(&format!("- plan_completed_count: {}", super::PLAN_COUNT_FIELD)));
+        for format in [ds, crate::ai::ollama::JSON_FORMAT_INSTRUCTION] {
+            assert!(format.contains(&format!("- tutorial_step: {}", super::TUTORIAL_STEP_FIELD)));
+        }
         assert!(super::SYSTEM_PROMPT.contains("[Planned route]"), "rule 18 names the block");
         assert!(!super::SYSTEM_PROMPT.contains("REVISE the\n    whole list"));
     }

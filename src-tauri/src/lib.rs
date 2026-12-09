@@ -3308,6 +3308,19 @@ fn with_session_memory(
     parts.join("\n")
 }
 
+/// The tutorial step an answer says it is on (`tutorial_step`), kept with the tutorial: a long
+/// page read in parts carries the list around it (`Followed::list_range`).
+fn note_tutorial_step(session: &mut crate::ai::session::Session, step: Option<u32>) {
+    let (Some(n), Some(f)) = (step, session.tutorial.as_mut()) else { return };
+    let before = f.at_step;
+    if f.set_at_step(n) {
+        let (from, to) = f.list_range();
+        log::info!("[tutorial] the user is at step {n} (was {before:?}): later turns carry steps {from}-{to}");
+    } else if before != f.at_step {
+        log::debug!("[tutorial] the user is at step {n}");
+    }
+}
+
 /// What an answer writes into the session: the model-owned goal and plan, the state summary,
 /// the user's turn (with the window it was on) and the assistant's steps. Extracted from `guide` so a replayed multi-turn
 /// session (S3) remembers exactly what the app remembers -- the window, the pinning and the
@@ -5903,6 +5916,7 @@ async fn guide_inner(
             new_hwnd_opt.map(capture::get_window_title),
             &response.keep,
         );
+        note_tutorial_step(session, response.tutorial_step);
         if remember_screens {
             session.remember_screen(screenshot_b64.clone());
         }
@@ -7104,6 +7118,7 @@ async fn send_correction_inner(
         if let Some(count) = response_plan_completed_count {
             session.set_plan_completed_count(count);
         }
+        note_tutorial_step(session, response.tutorial_step);
         session.update_state(state_summary.clone());
         // Stored as `correction`, not `user`. It maps to the same `Role::User` with the same
         // content for the model (see `get_conversation_for_api_exchanges`), so nothing about
@@ -7889,6 +7904,10 @@ struct PastedPage {
     /// A video whose narration was not written down: `video_not_heard` (the model in use is
     /// not sent sound) or `video_heard_failed`. The panel says so; `None` otherwise.
     video_note: Option<&'static str>,
+    /// A video longer than one stretch: the minutes taken in when the request goes, the rest on
+    /// the card's "keep watching". The chip says so, since the percent shown while attaching is
+    /// only the preparing (the founder read 100% as the whole video, 2026-12-09).
+    video_first_min: Option<u64>,
 }
 
 /// A copied page larger than this is not read: a page download stops at 3 MB too (plan 5).
@@ -7945,6 +7964,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             pictures: doc.images().count(),
             browser: false,
             video_note: None,
+            video_first_min: None,
         };
         log::info!(
             "[tutorial] paste: {} chars, {} pictures, {} hidden passages dropped, from {} (title {:?})",
@@ -8041,6 +8061,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
             pictures: doc.images().count(),
             browser: true,
             video_note: None,
+            video_first_min: None,
         };
         log::info!(
             "[tutorial] open page {}: {how}; {} chars, {} pictures, {} elements read in {} ms, {} ms in all",
@@ -8110,6 +8131,7 @@ async fn attach_tutorial_file(app: AppHandle, state: State<'_, AppState>, path: 
         pictures: f.doc.images().count(),
         browser: false,
         video_note: None,
+        video_first_min: None,
     };
     log::info!(
         "[tutorial] file {name:?}: {} chars, {} blocks, {} pictures ({} unpacked), {} hidden passages dropped, {} ms (title {:?})",
@@ -8156,6 +8178,7 @@ async fn attach_tutorial_video(
         pictures: attached.doc.images().count(),
         browser: false,
         video_note,
+        video_first_min: attached.more.as_ref().map(|m| m.watched_s.div_ceil(60)),
     };
     log::info!(
         "[tutorial] video {name:?}: attached, {} chars, {} screens, {} ms in all",
@@ -8252,8 +8275,12 @@ async fn watch_on_tutorial(app: AppHandle, state: State<'_, AppState>) -> Result
         followed.pictures.extend(kept);
     }
     let session = router.session_manager.current_session.as_mut().expect("checked");
-    // A part chosen on the card meanwhile stays chosen.
-    followed.chosen = session.tutorial.as_ref().and_then(|t| t.chosen);
+    // A part chosen on the card meanwhile stays chosen, and the step a turn reported meanwhile
+    // stays the user's.
+    if let Some(now) = session.tutorial.as_ref() {
+        followed.chosen = now.chosen;
+        followed.at_step = now.at_step;
+    }
     let card = followed.card();
     session.tutorial = Some(followed);
     router.session_manager.save_session(None);

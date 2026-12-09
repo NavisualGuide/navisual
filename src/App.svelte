@@ -375,7 +375,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   // no request is spent and the first step never comes before the tutorial.
   // A page pasted into the task box (plan 4.2) or a file attached with 📎 or dropped on the
   // panel (plan 4.3), held by the backend until the message goes. `file` is set for a file.
-  let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number; browser: boolean; video_note: string | null } | null>(null);
+  let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number; browser: boolean; video_note: string | null; video_first_min: number | null } | null>(null);
   /// The site of the page open in the target window when it is a browser (plan 3.4): the panel
   /// offers to follow it. Checked when the target changes and when the panel takes focus.
   let browserOffer = $state<string | null>(null);
@@ -5655,6 +5655,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
               {t("tut.pastedChip", { title: pastedPage.title || pastedPage.host || t("tut.pastedUntitled") })}
             {/if}
             {#if pastedPage.pictures > 0}<span class="pasted-chip-meta"> · {t("tut.pastedPictures", { n: pastedPage.pictures })}</span>{/if}
+            {#if pastedPage.video_first_min != null}<span class="pasted-chip-meta"> · {t("tut.videoFirstPart", { n: pastedPage.video_first_min })}</span>{/if}
           </span>
           <button class="stale-dismiss" onclick={dropPastedPage} title={t("tut.pastedRemove")} aria-label={t("tut.pastedRemove")}>✕</button>
         </div>

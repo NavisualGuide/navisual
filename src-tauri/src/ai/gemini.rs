@@ -377,6 +377,7 @@ impl GeminiClient {
                         "description": crate::ai::prompts::PLAN_OUTLINE_FIELD
                     },
                     "plan_completed_count": {"type": "integer", "description": crate::ai::prompts::PLAN_COUNT_FIELD},
+                    "tutorial_step": {"type": "integer", "description": crate::ai::prompts::TUTORIAL_STEP_FIELD},
                     "keep": {"type": "array", "items": {"type": "string"}, "description": crate::ai::prompts::KEEP_FIELD},
                     "app_note": {"type": "string", "description": crate::ai::prompts::APP_NOTE_FIELD},
                     "state_summary": {"type": "string", "description": crate::ai::prompts::STATE_SUMMARY_FIELD},
@@ -769,6 +770,7 @@ impl GeminiClient {
             keep: Vec::new(),
             app_note: String::new(),
                     plan_completed_count: None,
+                    tutorial_step: None,
                     steps: vec![crate::ai::types::GuidanceStep {
                         instruction: clean_instruction,
                         target_text: None,
