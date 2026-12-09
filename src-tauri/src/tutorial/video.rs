@@ -91,8 +91,13 @@ pub(super) fn open_reader(path: &std::path::Path) -> Result<IMFSourceReader> {
     };
     if gpu_wanted() {
         match gpu_manager() {
-            Ok(m) => match open(Some(&m)) {
-                Ok(r) => return Ok(r),
+            Ok((m, card)) => match open(Some(&m)) {
+                Ok(r) => {
+                    // Which card, so a slow read on another machine can be told apart (AMD,
+                    // Intel's integrated graphics and NVIDIA decode different formats).
+                    log::info!("[tutorial] video on the graphics card: {card}");
+                    return Ok(r);
+                }
                 Err(e) => log::info!("[tutorial] video on the graphics card failed ({e:#}); on the processor"),
             },
             Err(e) => log::info!("[tutorial] no graphics card for video ({e:#}); on the processor"),
@@ -106,7 +111,8 @@ fn gpu_wanted() -> bool {
     !(cfg!(test) && std::env::var_os("NAVISUAL_VIDEO_CPU").is_some())
 }
 
-fn gpu_manager() -> Result<IMFDXGIDeviceManager> {
+/// The device manager, and the name of the card it runs on.
+fn gpu_manager() -> Result<(IMFDXGIDeviceManager, String)> {
     use windows::core::Interface as _;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::*;
@@ -125,13 +131,19 @@ fn gpu_manager() -> Result<IMFDXGIDeviceManager> {
         )
         .context("D3D11 device")?;
         let device = device.ok_or_else(|| anyhow!("no device"))?;
+        let card = device
+            .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+            .and_then(|d| d.GetAdapter())
+            .and_then(|a| a.GetDesc())
+            .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string())
+            .unwrap_or_else(|_| "unknown".into());
         // Media Foundation uses the device from its own threads.
         let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
         let (mut token, mut manager) = (0u32, None);
         MFCreateDXGIDeviceManager(&mut token, &mut manager).context("device manager")?;
         let manager = manager.ok_or_else(|| anyhow!("no device manager"))?;
         manager.ResetDevice(&device, token).context("hand over the device")?;
-        Ok(manager)
+        Ok((manager, card))
     }
 }
 
@@ -543,6 +555,10 @@ mod tests {
     #[test]
     #[ignore]
     fn video_live() {
+        match super::gpu_manager() {
+            Ok((_, card)) => println!("graphics card: {card}"),
+            Err(e) => println!("no graphics card: {e:#}"),
+        }
         for path in std::env::var("NAVISUAL_VIDEO").expect("NAVISUAL_VIDEO").split(';') {
             let t0 = std::time::Instant::now();
             let from = std::env::var("NAVISUAL_VIDEO_FROM_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
