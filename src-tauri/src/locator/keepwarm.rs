@@ -11,6 +11,16 @@
 //! (so the COM objects aren't dropped) and re-targets it when the focused app changes. MTA means
 //! OUTOFCONTEXT events arrive on UIA worker threads — no message pump is needed; this thread just
 //! blocks waiting for re-target commands.
+//!
+//! **No subscription while a window of ours raises UIA events.** A Windows dialog Navisual opens
+//! (the 📎 file picker, the export folder picker) runs in this process and is a UIA provider: on
+//! creation it raises a burst of StructureChanged events. On 2026-12-09 the idle release below
+//! removed the handler at the moment the founder pressed 📎; the removal waited for the
+//! in-flight events and the dialog's thread waited on the removal (both stacks read from the
+//! live process: `RemoveStructureChangedEventHandler` against `UiaRaiseStructureChangedEvent`
+//! under `DialogBoxIndirectParamW`). The dialog never painted and the panel, its owner, stayed
+//! disabled. So [`hold`] drops the subscription *before* such a dialog opens and keeps it off
+//! until the dialog is gone; the next guidance request subscribes again.
 
 #[cfg(windows)]
 mod imp {
@@ -27,6 +37,37 @@ mod imp {
 
     enum Cmd {
         Warm(usize),
+        /// Drop the subscription now and say when it is gone ([`hold`]).
+        Release(Sender<()>),
+    }
+
+    /// Holds in force ([`hold`]): while above 0 nothing is subscribed.
+    static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// No subscription while this lives: taken around a Windows dialog of our own.
+    pub struct Hold(());
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            HELD.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Drop the subscription and keep it off until the returned guard is dropped. Waits for the
+    /// removal (at most 3 s: a removal that hangs must not keep the dialog from opening).
+    pub fn hold() -> Hold {
+        HELD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(tx) = TX.get() {
+            let (ack, done) = channel::<()>();
+            if tx.lock().send(Cmd::Release(ack)).is_ok() && done.recv_timeout(Duration::from_secs(3)).is_err() {
+                log::warn!("keepwarm: release before a dialog of ours did not finish in 3 s");
+            }
+        }
+        Hold(())
+    }
+
+    fn held() -> bool {
+        HELD.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
@@ -83,6 +124,17 @@ mod imp {
 
                 loop {
                     match rx.recv_timeout(IDLE_RELEASE) {
+                        Ok(Cmd::Release(ack)) => {
+                            if let Some((hwnd, el, h)) = current.take() {
+                                let _ = automation.remove_structure_changed_event_handler(&el, &h);
+                                WARMED.store(0, std::sync::atomic::Ordering::Relaxed);
+                                log::info!("keepwarm: released {hwnd:#x} (a dialog of ours opens)");
+                            }
+                            let _ = ack.send(());
+                        }
+                        Ok(Cmd::Warm(_)) if held() => {
+                            log::info!("keepwarm: not subscribing while a dialog of ours is open");
+                        }
                         Ok(Cmd::Warm(hwnd)) => {
                             if current.as_ref().map(|(h, _, _)| *h) == Some(hwnd) {
                                 continue; // already subscribed to this window
@@ -138,6 +190,12 @@ pub fn warm(hwnd: usize) {
 
 #[cfg(not(windows))]
 pub fn warm(_hwnd: usize) {}
+
+/// See [`imp::hold`]: no subscription while a Windows dialog of ours is open.
+#[cfg(windows)]
+pub fn hold() -> imp::Hold {
+    imp::hold()
+}
 
 #[cfg(windows)]
 pub fn warmed_hwnd() -> Option<usize> {

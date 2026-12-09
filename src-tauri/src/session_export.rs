@@ -1494,6 +1494,8 @@ pub fn pick_folder(start_in: Option<PathBuf>) -> Option<PathBuf> {
     // Its own STA thread. A modal shell dialog wants an STA, and the app's pooled
     // threads are MTA for UIA — initialising the wrong model on one of those would
     // poison it for every later locate (the class of bug fixed in 58b9f8f).
+    // No UIA subscription of ours while the dialog is up (`keepwarm` explains the deadlock).
+    let _hold = crate::locator::keepwarm::hold();
     let handle = std::thread::spawn(move || -> Option<PathBuf> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -1570,6 +1572,8 @@ pub fn pick_file_of(
     let pattern = extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
     let label = format!("{label} ({})", extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", "));
     let owner = crate::capture::own_panel_hwnd();
+    // No UIA subscription of ours while the dialog is up (`keepwarm` explains the deadlock).
+    let _hold = crate::locator::keepwarm::hold();
     // Same STA thread as the folder picker, for the same reason (see above).
     let handle = std::thread::spawn(move || -> Vec<PathBuf> {
         let mut out = Vec::new();
