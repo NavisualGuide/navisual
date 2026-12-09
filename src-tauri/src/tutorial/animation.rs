@@ -1,4 +1,5 @@
 //! A tutorial's animations (plan 4.5): the frames where something happens, as one picture.
+//! GIF, animated PNG (APNG) and animated WebP, each unpacked by the `image` crate (`unpack`).
 //!
 //! AI providers read a GIF's first frame at most, and a click demo's first frame is the screen
 //! before anything was clicked. So the animation is unpacked here (every frame composited onto
@@ -53,21 +54,46 @@ pub(super) struct Kept<F = RgbaImage> {
     score: usize,
 }
 
-/// `None` when `bytes` is not an animation worth unpacking: not a GIF, one frame, a frame too
-/// large, or nothing but the pointer moving. The caller then reads it as a still picture.
-pub(super) fn read(n: usize, bytes: &[u8], ocr_hint: Option<&str>) -> Result<Option<Picture>> {
-    if !bytes.starts_with(b"GIF8") {
-        return Ok(None);
+/// The animation in `bytes`, by its first bytes: a GIF, a PNG with an animation chunk (APNG), or
+/// a WebP with one. Each decoder hands over every frame composited onto the canvas, as a browser
+/// shows it. `None` for anything else, a still PNG or WebP included, and for a file that does
+/// not decode.
+fn unpack(bytes: &[u8]) -> Option<((u32, u32), image::Frames<'_>)> {
+    let cursor = || std::io::Cursor::new(bytes);
+    if bytes.starts_with(b"GIF8") {
+        let d = image::codecs::gif::GifDecoder::new(cursor()).ok()?;
+        return Some((d.dimensions(), d.into_frames()));
     }
-    let Ok(decoder) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) else {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        let d = image::codecs::png::PngDecoder::new(cursor()).ok()?;
+        if !d.is_apng().ok()? {
+            return None;
+        }
+        let size = d.dimensions();
+        return Some((size, d.apng().ok()?.into_frames()));
+    }
+    if bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        let d = image::codecs::webp::WebPDecoder::new(cursor()).ok()?;
+        if !d.has_animation() {
+            return None;
+        }
+        return Some((d.dimensions(), d.into_frames()));
+    }
+    None
+}
+
+/// `None` when `bytes` is not an animation worth unpacking: not an animation (`unpack`), one
+/// frame, a frame too large, or nothing but the pointer moving. The caller then reads it as a
+/// still picture.
+pub(super) fn read(n: usize, bytes: &[u8], ocr_hint: Option<&str>) -> Result<Option<Picture>> {
+    let Some(((w, h), frames)) = unpack(bytes) else {
         return Ok(None);
     };
-    let (w, h) = decoder.dimensions();
     if (w as u64) * (h as u64) > MAX_CANVAS || w < images::MIN_W || h < images::MIN_H {
         return Ok(None);
     }
     let mut at = 0u64;
-    let frames = decoder.into_frames().take(MAX_FRAMES).map_while(|f| f.ok()).map(move |f| {
+    let frames = frames.take(MAX_FRAMES).map_while(|f| f.ok()).map(move |f| {
         let (num, den) = f.delay().numer_denom_ms();
         let ms = num / den.max(1);
         at += ms as u64;
@@ -411,7 +437,38 @@ mod tests {
         assert!(!scores.contains(&0) && !scores.contains(&4), "{scores:?}");
     }
 
-    /// Live: unpack a GIF and print what the digest would get.
+    /// The same demo as an APNG and an animated WebP (`testdata/`, written by Pillow): the
+    /// first frame and the menu, not the pointer. A still PNG or WebP is not an animation.
+    #[test]
+    fn unpacks_apng_and_animated_webp() {
+        for (name, bytes) in [("png", &include_bytes!("testdata/anim.png")[..]), ("webp", &include_bytes!("testdata/anim.webp")[..])] {
+            let ((w, h), frames) = unpack(bytes).unwrap_or_else(|| panic!("{name}: not unpacked"));
+            assert_eq!((w, h), (400, 250), "{name}");
+            let mut at = 0u64;
+            let frames: Vec<(RgbaImage, u32, u64)> = frames
+                .map(|f| f.expect("frame"))
+                .map(|f| {
+                    let (num, den) = f.delay().numer_denom_ms();
+                    let ms = num / den.max(1);
+                    at += ms as u64;
+                    (f.into_buffer(), ms, at - ms as u64)
+                })
+                .collect();
+            assert_eq!(frames.len(), 6, "{name}");
+            assert_eq!(frames[1].1, 300, "{name}: delay");
+            // The menu's pixels are there from frame 3, composited over the window.
+            // (Pillow's WebP writer moves a channel by one even when lossless.)
+            let near = |p: [u8; 4], v: u8| p[..3].iter().all(|&c| c.abs_diff(v) <= 2);
+            assert!(near(frames[3].0.get_pixel(35, 25).0, 255), "{name}: {:?}", frames[3].0.get_pixel(35, 25));
+            assert!(near(frames[2].0.get_pixel(35, 25).0, 235), "{name}: {:?}", frames[2].0.get_pixel(35, 25));
+            let (kept, total) = key_frames(frames.into_iter(), SETTLED_MS, MAX_KEPT, |f| f);
+            assert_eq!((kept.len(), total), (2, 6), "{name}");
+        }
+        assert!(unpack(include_bytes!("testdata/still.png")).is_none());
+        assert!(unpack(include_bytes!("testdata/still.webp")).is_none());
+    }
+
+    /// Live: unpack a GIF, APNG or animated WebP and print what the digest would get.
     /// `$env:NAVISUAL_GIF="a.gif;b.gif"; cargo test --release --lib gif_live -- --ignored --nocapture`
     #[test]
     #[ignore]
