@@ -45,6 +45,9 @@ pub enum ReadError {
     /// user's own browser's job (plan 4.1, founder 2026-12-07): Navisual never shows the hidden
     /// reader to have the user pass it there.
     Verification,
+    /// A video page on a video site (`entry::video_site`): not fetched, since no model takes its
+    /// video and its text is only a title and a description.
+    VideoSite,
     /// The page has almost no text without running its scripts.
     TooLittleText,
 }
@@ -64,6 +67,7 @@ impl ReadError {
             ReadError::SignIn => "tutorial_sign_in",
             ReadError::Verification => "tutorial_verification",
             ReadError::TooLittleText => "tutorial_no_text",
+            ReadError::VideoSite => "tutorial_video_site",
         }
     }
 }
@@ -78,6 +82,7 @@ impl std::fmt::Display for ReadError {
             ReadError::SignIn => write!(f, "leads to a sign-in page"),
             ReadError::Verification => write!(f, "waits for a person to pass a verification check"),
             ReadError::TooLittleText => write!(f, "almost no readable text without running the page's scripts"),
+            ReadError::VideoSite => write!(f, "a video site's video page, which no model here can watch"),
         }
     }
 }

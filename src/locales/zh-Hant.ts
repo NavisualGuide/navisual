@@ -752,6 +752,7 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "tut.browserChip": "🌐 瀏覽器裡的網頁：{title}",
   "err.openPageNone": "這個視窗現在沒有顯示網頁。請在瀏覽器裡開啟網頁，再試一次。",
   "err.openPageUnreadable": "Navisual 讀不到這個視窗裡的網頁。請在網頁上全選、複製，貼到這裡。",
+  "err.openPageVideoSite": "這是影音網站上的影片，Navisual 看不了這類網站上的影片。有影片檔的話，可以點 📎 或直接拖進來。",
   "err.fileTooLarge": "這個檔案太大，沒辦法當教學讀。",
   "err.fileUnreadable": "這個檔案讀不了。如果它設了密碼，請另存一份不帶密碼的再附加。",
   "err.fileNoText": "這個檔案裡幾乎沒有可以照著做的文字。",
@@ -781,5 +782,6 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "tut.noteVideoNeedsCoins": "看影片要用金幣，按分鐘算：請登入並購買金幣，或者用你自己的 Gemini 或千問 key（設定裡的「服務商」）。接下來按螢幕帶。",
   "err.videoNeedsCoins": "看影片要用金幣，按分鐘算：請登入並購買金幣，或者用你自己的 Gemini 或千問 key（設定裡的「服務商」）。",
   "tut.noteYoutubeMainland": "在中國大陸，託管模式看不了 YouTube 影片。接下來按螢幕帶。",
+  "tut.noteVideoSite": "這是影音網站上的影片，Navisual 看不了這類網站上的影片，所以沒有讀它。有影片檔的話，可以點 📎 或直接拖進來。接下來按螢幕帶。",
   "tut.noteVideoMainland": "這段影片是按上傳準備的；在中國大陸改為讀影片裡的畫面和講解。請用 📎 重新加入。",
 };

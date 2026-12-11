@@ -168,6 +168,10 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
             video_s: None,
         });
     }
+    if entry::video_site(address) {
+        log::info!("[tutorial] {}: a video site's video page; not read, nothing sent", for_log(address));
+        return Err(web::ReadError::VideoSite);
+    }
     #[allow(unused_mut)]
     let mut taken = std::collections::HashMap::new();
     let doc = match web::read(address).await {

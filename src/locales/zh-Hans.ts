@@ -751,6 +751,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.browserChip": "🌐 浏览器里的网页：{title}",
   "err.openPageNone": "这个窗口现在没有显示网页。请在浏览器里打开网页，再试一次。",
   "err.openPageUnreadable": "Navisual 读不到这个窗口里的网页。请在网页上全选、复制，粘贴到这里。",
+  "err.openPageVideoSite": "这是视频网站上的视频，Navisual 看不了这类网站上的视频。有视频文件的话，可以点 📎 或直接拖进来。",
   "err.fileTooLarge": "这个文件太大，没法当教程读。",
   "err.fileUnreadable": "这个文件读不了。如果它设了密码，请另存一份不带密码的再附加。",
   "err.fileNoText": "这个文件里几乎没有可以照着做的文字。",
@@ -780,5 +781,6 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.noteVideoNeedsCoins": "看视频要用金币，按分钟算：请登录并购买金币，或者用你自己的 Gemini 或千问 key（设置里的「服务商」）。接下来按屏幕带。",
   "err.videoNeedsCoins": "看视频要用金币，按分钟算：请登录并购买金币，或者用你自己的 Gemini 或千问 key（设置里的「服务商」）。",
   "tut.noteYoutubeMainland": "在中国大陆，托管模式看不了 YouTube 视频。接下来按屏幕带。",
+  "tut.noteVideoSite": "这是视频网站上的视频，Navisual 看不了这类网站上的视频，所以没有读它。有视频文件的话，可以点 📎 或直接拖进来。接下来按屏幕带。",
   "tut.noteVideoMainland": "这段视频是按上传准备的；在中国大陆改为读视频里的画面和讲解。请用 📎 重新添加。",
 };

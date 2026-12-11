@@ -49,6 +49,44 @@ pub enum SkipReason {
     Document,
 }
 
+/// A video page on a video site other than YouTube (Bilibili, Douyin, Xigua, Tencent Video,
+/// Youku, iQiyi, Kuaishou, Haokan, AcFun, Mango TV, TikTok, Vimeo), or one of their short links.
+/// No model Navisual uses takes such an address, and its page text is a title and a description
+/// (the founder's Bilibili test of 2026-12-11 was digested as "not a tutorial" and charged a
+/// part), so it is neither read nor sent: the panel says so (founder, 2026-12-11). YouTube is
+/// `watch::youtube_address`. A site's other pages (a column, a search) are left to the reader.
+pub fn video_site(address: &str) -> bool {
+    let Ok(u) = url::Url::parse(address) else { return false };
+    let Some(host) = u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else { return false };
+    let host = host.strip_prefix("www.").or_else(|| host.strip_prefix("m.")).unwrap_or(&host).to_string();
+    let path = u.path().to_ascii_lowercase();
+    let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
+    let on = |site: &str| host == site || host.ends_with(&format!(".{site}"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match () {
+        // Short links: every path is a video (or a redirect to one).
+        _ if ["b23.tv", "v.douyin.com", "v.kuaishou.com", "vm.tiktok.com", "vt.tiktok.com"].contains(&host.as_str()) => {
+            !first.is_empty()
+        }
+        _ if on("bilibili.com") => {
+            // Also under a language prefix: `/zh-Hans/video/BV...` (the founder's test).
+            path.contains("/video/") || path.contains("/bangumi/play/") || path.starts_with("/list/")
+        }
+        _ if on("douyin.com") || on("iesdouyin.com") => path.contains("/video/"),
+        _ if on("ixigua.com") => digits(first) || first == "video",
+        _ if host == "v.qq.com" => path.starts_with("/x/cover/") || path.starts_with("/x/page/"),
+        _ if on("youku.com") => path.starts_with("/v_show/") || path.starts_with("/video/"),
+        _ if on("iqiyi.com") => first.starts_with("v_"),
+        _ if on("kuaishou.com") => path.starts_with("/short-video/"),
+        _ if host == "haokan.baidu.com" => first == "v",
+        _ if on("acfun.cn") => path.starts_with("/v/ac"),
+        _ if on("mgtv.com") => first == "b",
+        _ if on("tiktok.com") => path.contains("/video/"),
+        _ if on("vimeo.com") => digits(first),
+        _ => false,
+    }
+}
+
 /// Every http(s) address in the text, in order, trailing sentence punctuation dropped.
 pub fn find_urls(text: &str) -> Vec<String> {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -70,6 +108,11 @@ pub fn classify(address: &str) -> Entry {
     };
     if is_local_host(&host) {
         return Entry::Skip(SkipReason::LocalNetwork);
+    }
+    // A video page is never fetched (`video_site`): nothing to ask about, and reading it only
+    // says so.
+    if video_site(address) {
+        return Entry::Read;
     }
     let path = u.path().to_ascii_lowercase();
     let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
@@ -118,6 +161,45 @@ fn is_local_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_video_sites_video_pages_are_known_and_its_other_pages_are_not() {
+        for a in [
+            "https://www.bilibili.com/video/BV11VkkzQEaZ/?spm_id_from=333.1391.0.0",
+            "https://www.bilibili.com/zh-Hans/video/BV11VkkzQEaZ/",
+            "https://m.bilibili.com/video/BV11VkkzQEaZ",
+            "https://b23.tv/AbCdEf1",
+            "https://www.douyin.com/video/7300000000000000000",
+            "https://v.douyin.com/iRNBho6u/",
+            "https://www.ixigua.com/7123456789012345678",
+            "https://v.qq.com/x/cover/mzc00200abc/def.html",
+            "https://v.youku.com/v_show/id_XNTk.html",
+            "https://www.iqiyi.com/v_19rr1example.html",
+            "https://www.kuaishou.com/short-video/3xabc",
+            "https://haokan.baidu.com/v?vid=123",
+            "https://www.acfun.cn/v/ac123456",
+            "https://www.mgtv.com/b/123/456.html",
+            "https://www.tiktok.com/@someone/video/7300000000000000000",
+            "https://vimeo.com/76979871",
+        ] {
+            assert!(super::video_site(a), "{a}");
+            assert_eq!(super::classify(a), super::Entry::Read, "{a}");
+        }
+        for a in [
+            "https://www.bilibili.com/",
+            "https://space.bilibili.com/12345",
+            "https://www.bilibili.com/read/cv123456",
+            "https://search.bilibili.com/all?keyword=excel",
+            "https://www.douyin.com/",
+            "https://v.qq.com/",
+            "https://vimeo.com/features",
+            "https://www.youtube.com/watch?v=rZKBgV9a41A",
+            "https://www.zhihu.com/question/19550256",
+            "https://notbilibili.com/video/BV1",
+        ] {
+            assert!(!super::video_site(a), "{a}");
+        }
+    }
+
     use super::*;
 
     #[test]

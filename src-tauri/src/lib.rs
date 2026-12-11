@@ -8061,6 +8061,10 @@ async fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>
                 return Ok(None);
             }
         };
+        if tutorial::entry::video_site(&doc.source.url) {
+            log::info!("[tutorial] paste: a video site's video page; pasted as text");
+            return Ok(None);
+        }
         let video_s = managed_youtube_seconds(&state, &doc.source.url).await;
         let page = PastedPage {
             title: doc.source.title.clone(),
@@ -8129,6 +8133,10 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
         else {
             return Err("open_page_none".into());
         };
+        if tutorial::entry::video_site(&address) {
+            log::info!("[tutorial] open page {}: a video site's video page; not read", tutorial::for_log(&address));
+            return Err("open_page_video_site".into());
+        }
         let a = address.clone();
         let shown = match tokio::task::spawn_blocking(move || tutorial::open_page::read(hwnd, &a)).await {
             Ok(Ok(s)) => s,

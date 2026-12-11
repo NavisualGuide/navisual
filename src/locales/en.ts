@@ -775,6 +775,7 @@ export const en = {
   "tut.browserChip": "🌐 Page from your browser: {title}",
   "err.openPageNone": "That window isn't showing a web page now. Open the page in your browser and try again.",
   "err.openPageUnreadable": "Navisual couldn't read the page in that window. Select all on the page, copy, and paste it here instead.",
+  "err.openPageVideoSite": "That's a video on a video site, and Navisual can't watch videos there. If you have the video file, attach it with 📎 or drop it here.",
   "err.fileTooLarge": "That file is too large to read as a tutorial.",
   "err.fileUnreadable": "That file couldn't be read. If it is password-protected, save a copy without the password and attach that.",
   "err.fileNoText": "That file has almost no text to follow.",
@@ -804,6 +805,7 @@ export const en = {
   "tut.noteVideoNeedsCoins": "Watching a video takes coins, by the minute: sign in and buy coins, or use your own Gemini or Qwen key (Settings, Provider). I'm guiding by the screen.",
   "err.videoNeedsCoins": "Watching a video takes coins, by the minute: sign in and buy coins, or use your own Gemini or Qwen key (Settings, Provider).",
   "tut.noteYoutubeMainland": "From mainland China, managed mode can't watch YouTube videos. I'm guiding by the screen.",
+  "tut.noteVideoSite": "That's a video on a video site, and Navisual can't watch videos there, so it wasn't read. If you have the video file, attach it with 📎 or drop it here. I'm guiding by the screen.",
   "tut.noteVideoMainland": "This video was prepared to upload; from mainland China it is read from its screens and narration instead. Attach it again with 📎.",
 };
 

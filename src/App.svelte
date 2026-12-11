@@ -446,6 +446,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     tutorial_no_text: "tut.noteNoText",
     tutorial_video_model_changed: "tut.noteVideoModelChanged",
     tutorial_youtube_mainland: "tut.noteYoutubeMainland",
+    tutorial_video_site: "tut.noteVideoSite",
     tutorial_video_mainland: "tut.noteVideoMainland",
     tutorial_video_needs_coins: "tut.noteVideoNeedsCoins",
   };
@@ -3403,6 +3404,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     file_locked: "err.fileLocked",
     open_page_none: "err.openPageNone",
     open_page_unreadable: "err.openPageUnreadable",
+    open_page_video_site: "err.openPageVideoSite",
     file_too_large: "err.fileTooLarge",
     file_unreadable: "err.fileUnreadable",
     file_no_text: "err.fileNoText",
