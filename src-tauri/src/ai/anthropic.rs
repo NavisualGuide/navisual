@@ -22,6 +22,18 @@ pub struct AnthropicClient {
 }
 
 impl AnthropicClient {
+    /// A copy for one forced tool call made without the router's lock (`router::ToolCaller`):
+    /// the same connection pool, key and model, side channels of its own.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            last_usage: Default::default(),
+            expected_result: self.expected_result,
+        }
+    }
+
     /// One forced tool call, not streamed (the tutorial digest; `one_call`).
     pub async fn send_tool_call(&self, messages: &[Value], tool: &Value, max_tokens: u32) -> Result<(Value, u64, u64)> {
         let payload = crate::ai::one_call::anthropic_body(&self.model, messages, tool, max_tokens);

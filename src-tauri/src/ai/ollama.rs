@@ -58,6 +58,17 @@ pub struct OllamaClient {
 }
 
 impl OllamaClient {
+    /// A copy for one forced tool call made without the router's lock (`router::ToolCaller`):
+    /// the same connection pool, key and model, side channels of its own.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            expected_result: self.expected_result,
+        }
+    }
+
     /// One forced tool call, not streamed (the tutorial digest; `one_call`): structured output
     /// against the tool's schema, falling back to plain JSON for an Ollama too old to take one,
     /// as the guidance request does.

@@ -57,13 +57,32 @@ pub struct ManagedClient {
     pub session: Option<SupabaseSession>,
     session_path: Option<PathBuf>,
     /// All cached per-account values — see AccountState's doc comment for why this is
-    /// one mutex and must stay that way.
-    account: parking_lot::Mutex<AccountState>,
+    /// one mutex and must stay that way. Shared with `fork`s, so a balance a tutorial part's
+    /// answer carries reaches the router's client.
+    account: std::sync::Arc<parking_lot::Mutex<AccountState>>,
     /// H1 switch, set by the router from `Config::expected_result` (see `prompts::system_prompt`).
     pub(crate) expected_result: bool,
 }
 
 impl ManagedClient {
+    /// A copy for one forced tool call made without the router's lock (`router::ToolCaller`).
+    /// It shares the account state, and carries the session as it is now: call `ensure_token`
+    /// on the router's client first, because a refresh in the copy would rotate the refresh
+    /// token under the router's copy, which would then hold a spent one.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            supabase_url: self.supabase_url.clone(),
+            anon_key: self.anon_key.clone(),
+            model: self.model.clone(),
+            tier: self.tier.clone(),
+            session: self.session.clone(),
+            session_path: None,
+            account: self.account.clone(),
+            expected_result: self.expected_result,
+        }
+    }
+
     pub fn new(
         supabase_url: String,
         anon_key: String,
@@ -86,7 +105,7 @@ impl ManagedClient {
             tier,
             session,
             session_path,
-            account: parking_lot::Mutex::new(AccountState::default()),
+            account: Default::default(),
             expected_result: false,
         })
     }

@@ -681,32 +681,93 @@ impl AiRouter {
         max_tokens: u32,
         tier: Option<&str>,
     ) -> Result<(serde_json::Value, u64, u64)> {
-        let (args, in_tokens, out_tokens) = match &mut self.client {
+        let caller = self.tool_caller().await?;
+        let sent = caller.send(messages, tool, max_tokens, tier).await?;
+        self.record_tool_usage(&caller, sent.1, sent.2);
+        Ok(sent)
+    }
+
+    /// The client as it is now, for a forced tool call made after the lock is let go
+    /// ([`send_tool_unlocked`]). A managed session is refreshed here first (`ManagedClient::fork`).
+    pub async fn tool_caller(&mut self) -> Result<ToolCaller> {
+        let client = match &mut self.client {
             Some(ApiClient::Managed(c)) => {
                 c.ensure_token().await.map_err(redact::request_urls)?;
-                c.send_tool_call(messages, tool, max_tokens, tier).await.map_err(redact::request_urls)?
+                ApiClient::Managed(c.fork())
             }
-            Some(ApiClient::Anthropic(c)) => {
-                c.send_tool_call(&messages, &tool, max_tokens).await.map_err(redact::request_urls)?
-            }
-            Some(ApiClient::Gemini(c)) => c.send_tool_call(&messages, &tool).await.map_err(redact::request_urls)?,
-            Some(ApiClient::Ollama(c)) => {
-                c.send_tool_call(&messages, &tool, max_tokens).await.map_err(redact::request_urls)?
-            }
-            Some(ApiClient::DeepSeek(c))
-            | Some(ApiClient::OpenAI(c))
-            | Some(ApiClient::Qwen(c))
-            | Some(ApiClient::Custom(c)) => {
-                c.send_tool_call(&messages, &tool, max_tokens).await.map_err(redact::request_urls)?
-            }
+            Some(ApiClient::Anthropic(c)) => ApiClient::Anthropic(c.fork()),
+            Some(ApiClient::Gemini(c)) => ApiClient::Gemini(c.fork()),
+            Some(ApiClient::Ollama(c)) => ApiClient::Ollama(c.fork()),
+            Some(ApiClient::DeepSeek(c)) => ApiClient::DeepSeek(c.fork()),
+            Some(ApiClient::OpenAI(c)) => ApiClient::OpenAI(c.fork()),
+            Some(ApiClient::Qwen(c)) => ApiClient::Qwen(c.fork()),
+            Some(ApiClient::Custom(c)) => ApiClient::Custom(c.fork()),
             None => bail!("No API client configured for provider '{}'", self.config.api_provider),
         };
-        let provider = self.config.api_provider.clone();
-        let model = self.get_managed_routed_model().unwrap_or_else(|| self.active_model());
-        self.cost_tracker.record_usage(&provider, &model, in_tokens, out_tokens);
+        Ok(ToolCaller { client, provider: self.config.api_provider.clone(), model: self.active_model() })
+    }
+
+    /// What a [`ToolCaller`]'s request used, on the books and the session it ended in.
+    pub fn record_tool_usage(&mut self, caller: &ToolCaller, in_tokens: u64, out_tokens: u64) {
+        let model = caller.routed_model().unwrap_or_else(|| caller.model.clone());
+        self.cost_tracker.record_usage(&caller.provider, &model, in_tokens, out_tokens);
         if let Some(session) = &mut self.session_manager.current_session {
             session.record_tokens(in_tokens, out_tokens);
         }
-        Ok((args, in_tokens, out_tokens))
     }
+}
+
+/// One forced tool call's copy of the router's client (`AiRouter::tool_caller`), so a request
+/// that runs for a minute (a tutorial's next part, read by omni-flash in 22-107 s) does not hold
+/// the router: while Keep reading held it, a Next waited for the part to come back (founder's
+/// test, 2026-12-11).
+pub struct ToolCaller {
+    client: ApiClient,
+    provider: String,
+    model: String,
+}
+
+impl ToolCaller {
+    /// The model the relay routed the last request to, on the managed path.
+    fn routed_model(&self) -> Option<String> {
+        match &self.client {
+            ApiClient::Managed(c) => c.last_routed_model(),
+            _ => None,
+        }
+    }
+
+    pub async fn send(
+        &self,
+        messages: Vec<serde_json::Value>,
+        tool: serde_json::Value,
+        max_tokens: u32,
+        tier: Option<&str>,
+    ) -> Result<(serde_json::Value, u64, u64)> {
+        match &self.client {
+            ApiClient::Managed(c) => {
+                c.send_tool_call(messages, tool, max_tokens, tier).await.map_err(redact::request_urls)
+            }
+            ApiClient::Anthropic(c) => c.send_tool_call(&messages, &tool, max_tokens).await.map_err(redact::request_urls),
+            ApiClient::Gemini(c) => c.send_tool_call(&messages, &tool).await.map_err(redact::request_urls),
+            ApiClient::Ollama(c) => c.send_tool_call(&messages, &tool, max_tokens).await.map_err(redact::request_urls),
+            ApiClient::DeepSeek(c) | ApiClient::OpenAI(c) | ApiClient::Qwen(c) | ApiClient::Custom(c) => {
+                c.send_tool_call(&messages, &tool, max_tokens).await.map_err(redact::request_urls)
+            }
+        }
+    }
+}
+
+/// A forced tool call that holds the router's lock only to copy the client and, after, to book
+/// what it used: the guidance loop goes on meanwhile.
+pub async fn send_tool_unlocked(
+    router: &tokio::sync::Mutex<AiRouter>,
+    messages: Vec<serde_json::Value>,
+    tool: serde_json::Value,
+    max_tokens: u32,
+    tier: Option<&str>,
+) -> Result<(serde_json::Value, u64, u64)> {
+    let caller = router.lock().await.tool_caller().await?;
+    let sent = caller.send(messages, tool, max_tokens, tier).await?;
+    router.lock().await.record_tool_usage(&caller, sent.1, sent.2);
+    Ok(sent)
 }

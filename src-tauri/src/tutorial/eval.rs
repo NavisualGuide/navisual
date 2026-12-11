@@ -197,7 +197,9 @@ async fn video_digest_live() {
         let t_read = t0.elapsed().as_millis();
         let t1 = Instant::now();
         let before = tokens(&mut router);
-        let heard = super::hear_video(&mut router, &read).await;
+        let locked = tokio::sync::Mutex::new(router);
+        let heard = super::hear_video(&locked, &read).await;
+        router = locked.into_inner();
         let t_hear = t1.elapsed().as_millis();
         let (hear_in, hear_out) = tokens(&mut router);
         let (hear_in, hear_out) = (hear_in - before.0, hear_out - before.1);

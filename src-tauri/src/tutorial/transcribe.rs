@@ -135,17 +135,19 @@ pub enum Heard {
 /// Every piece of sound (`video::sound_pieces`) written down by the model in use, one request
 /// each, in order. One failed piece fails the whole: half a narration with no word that the
 /// rest is missing would read as the whole tutorial.
-pub async fn run(router: &mut crate::ai::router::AiRouter, pieces: &[(u64, u64, Vec<u8>)]) -> Heard {
+/// The router is locked only around each request (`send_tool_unlocked`), so guidance goes on
+/// while a long video is heard.
+pub async fn run(router: &tokio::sync::Mutex<crate::ai::router::AiRouter>, pieces: &[(u64, u64, Vec<u8>)]) -> Heard {
     if pieces.is_empty() {
         return Heard::NothingSaid;
     }
-    if !router.hears() {
+    if !router.lock().await.hears() {
         return Heard::CannotHear;
     }
     let (mut all, mut lang) = (Vec::new(), None);
     for (offset, ms, mp3) in pieces {
         let started = std::time::Instant::now();
-        let sent = router.send_tool_request(messages(mp3, *ms), tool(), MAX_TOKENS, None).await;
+        let sent = crate::ai::router::send_tool_unlocked(router, messages(mp3, *ms), tool(), MAX_TOKENS, None).await;
         let parsed = sent.and_then(|(args, input, output)| {
             log::info!(
                 "[tutorial] transcript of {}-{}: {input} in / {output} out, {} ms",

@@ -80,6 +80,29 @@ pub struct DeepSeekClient {
 }
 
 impl DeepSeekClient {
+    /// A copy for one forced tool call made without the router's lock (`router::ToolCaller`):
+    /// the same connection pool, key and model, side channels of its own.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            name: self.name.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            last_usage: Default::default(),
+            expected_result: self.expected_result,
+            inspect_frame: None,
+            inspect_mode: crate::ai::inspect::Mode::Off,
+            inspect_tools: self.inspect_tools,
+            recall_screens: None,
+            recall_max: self.recall_max,
+            ui_snapshot: None,
+            last_inspects: Default::default(),
+            last_served: Default::default(),
+        }
+    }
+
     /// One forced tool call, not streamed (the tutorial digest; `one_call`). OpenAI goes through
     /// the Responses API with a real tool, as its guidance does; DeepSeek, Qwen and Custom in
     /// JSON mode, as their guidance does. DeepSeek's text-only models get no pictures.

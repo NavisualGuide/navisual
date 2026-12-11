@@ -299,7 +299,7 @@ pub fn read_video(path: &std::path::Path, from_ms: u64, first_picture: usize, pr
 
 /// Step 2: the sound written down by the model in use, when it hears.
 #[cfg(windows)]
-pub async fn hear_video(router: &mut crate::ai::router::AiRouter, read: &VideoRead) -> transcribe::Heard {
+pub async fn hear_video(router: &tokio::sync::Mutex<crate::ai::router::AiRouter>, read: &VideoRead) -> transcribe::Heard {
     transcribe::run(router, &read.pieces).await
 }
 
@@ -545,11 +545,8 @@ pub async fn read_video_file(
         length.map(|ms| ms / 1000),
         started.elapsed().as_millis()
     );
-    let (heard, managed) = {
-        let mut r = router.lock().await;
-        let managed = r.config.api_provider == "managed";
-        (hear_video(&mut r, &read).await, managed)
-    };
+    let managed = router.lock().await.config.api_provider == "managed";
+    let heard = hear_video(router, &read).await;
     let note = match &heard {
         transcribe::Heard::Said { segments, lang } => {
             log::info!("[tutorial] video {name:?}: {} parts of narration ({lang:?})", segments.len());
@@ -996,7 +993,7 @@ pub async fn watch_on(
                 })?;
             let (start, end, length) = read.stretch();
             log::info!("[tutorial] watching on: {name:?} {start}-{end} ms of {length:?}, {} ms to read", started.elapsed().as_millis());
-            let heard = hear_video(&mut *router.lock().await, &read).await;
+            let heard = hear_video(router, &read).await;
             let n = name.clone();
             let attached = tokio::task::spawn_blocking(move || finish_video(&n, read, &heard)).await.map_err(|_| "video_unreadable")?;
             let page = std::sync::Arc::new(read_attached(attached).await);
@@ -1016,7 +1013,9 @@ pub async fn watch_on(
     };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
-        let sent = router.lock().await.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
+        // Not under the router's lock: a part can take a minute, and Next and a new request
+        // need the router meanwhile (`send_tool_unlocked`).
+        let sent = crate::ai::router::send_tool_unlocked(router, messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
         let ms = started.elapsed().as_millis();
         match sent {
             Ok((args, _, _)) => {

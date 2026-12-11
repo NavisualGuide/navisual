@@ -43,6 +43,29 @@ pub struct GeminiClient {
 }
 
 impl GeminiClient {
+    /// A copy for one forced tool call made without the router's lock (`router::ToolCaller`):
+    /// the same connection pool, key and model, side channels of its own.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            thinking_budget: self.thinking_budget,
+            thinking_level: self.thinking_level.clone(),
+            last_usage: Default::default(),
+            expected_result: self.expected_result,
+            inspect_frame: None,
+            inspect_mode: crate::ai::inspect::Mode::Off,
+            inspect_tools: self.inspect_tools,
+            recall_screens: None,
+            recall_max: self.recall_max,
+            ui_snapshot: None,
+            last_inspects: Default::default(),
+            last_served: Default::default(),
+            last_modalities: Default::default(),
+        }
+    }
+
     /// The `thinkingConfig` both requests send (see the comment above its use in
     /// `send_message`): the shared effort word clamped to Gemini's levels, else the 2.5-era
     /// budget, else none (the provider's default).
