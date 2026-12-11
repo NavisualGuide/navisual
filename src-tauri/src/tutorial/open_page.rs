@@ -7,8 +7,13 @@
 //! accessibility tree is built, which `a11y::prime` asks for (about 1.7 s the first time).
 //!
 //! Only Chromium browsers (Chrome, Edge and the rest), the ones measured. A window counts as a
-//! browser by what it shows -- an address bar holding a web address -- not by its program's name
-//! (rule 16), so an Electron app without one gets no offer.
+//! browser by what it shows -- a page whose own address is a web address -- not by its program's
+//! name (rule 16). Until 2026-12-11 it was any text box holding something address-like, and VS
+//! Code (Electron, the same window class) was offered its page: a file name such as
+//! `privacy.html` passes for `https://privacy.html` (the founder saw the offer there). A page's
+//! document gives its address itself (measured: Chrome's is the `https://` address the bar shows;
+//! VS Code's are `vscode-file://` and `vscode-webview://`), so an Electron app's own screens never
+//! count, whatever its text boxes hold.
 //!
 //! The pictures themselves are not in the tree, only their descriptions. `read_open_page` in
 //! `lib.rs` therefore downloads the address too, when that is safe, and keeps the download (with
@@ -29,9 +34,11 @@ const WALK_BUDGET: Duration = Duration::from_secs(4);
 /// `HeadingLevel1`; levels 1-9 follow it.
 const HEADING_LEVEL_1: i32 = 80051;
 
-/// The web address a browser window's address bar shows, `https://` added when the bar hides
-/// it. `None` for a window that is not a Chromium browser, or shows no web address (a new-tab
-/// or settings page).
+/// The web address of the page open in Chromium window `hwnd`, as the page's own document gives
+/// it. `None` for a window that is not Chromium, one whose documents are none of them web pages
+/// (an Electron app's screens, a new-tab or settings page), or one with no page at all. A
+/// browser builds its page's accessibility tree only when asked: with no document yet the tree
+/// is primed once (up to ~1.5 s, the first time for a window) and looked at again.
 pub fn address_of(hwnd: usize) -> Option<String> {
     if !crate::locator::a11y::window_class_is_chromium(hwnd) {
         return None;
@@ -40,39 +47,61 @@ pub fn address_of(hwnd: usize) -> Option<String> {
     let root = automation
         .element_from_handle(windows::Win32::Foundation::HWND(hwnd as *mut _).into())
         .ok()?;
-    let bar = automation
+    match page_address(&automation, &root) {
+        Documents::Web(a) => Some(a),
+        Documents::NotWeb => None,
+        Documents::None => {
+            crate::locator::a11y::prime(hwnd);
+            match page_address(&automation, &root) {
+                Documents::Web(a) => Some(a),
+                _ => None,
+            }
+        }
+    }
+}
+
+enum Documents {
+    /// The first document, in tree order, that gives an address is a web page: the page itself
+    /// (its frames come after it).
+    Web(String),
+    /// The first gives another kind of address: an app's own screen (VS Code's workbench).
+    NotWeb,
+    None,
+}
+
+/// Only the first document that gives an address: the page in a browser, the app's own screen in
+/// an Electron app. Looking through all of them took 5.6 s in VS Code (2026-12-11), and this runs
+/// whenever the target window changes.
+fn page_address(automation: &UIAutomation, root: &UIElement) -> Documents {
+    let Ok(doc) = automation
         .create_matcher()
-        .from_ref(&root)
-        .depth(20)
+        .from_ref(root)
+        .depth(30)
         .timeout(800)
-        .control_type(ControlType::Edit)
-        .filter_fn(Box::new(|el: &UIElement| Ok(value_of(el).and_then(|v| web_address(&v)).is_some())))
+        .control_type(ControlType::Document)
+        .filter_fn(Box::new(|el: &UIElement| Ok(value_of(el).is_some_and(|v| !v.trim().is_empty()))))
         .find_first()
-        .ok()?;
-    value_of(&bar).and_then(|v| web_address(&v))
+    else {
+        return Documents::None;
+    };
+    value_of(&doc).and_then(|v| page_url(&v)).map_or(Documents::NotWeb, Documents::Web)
 }
 
 fn value_of(el: &UIElement) -> Option<String> {
     el.get_pattern::<uiautomation::patterns::UIValuePattern>().and_then(|v| v.get_value()).ok()
 }
 
-/// A web address as an address bar shows it: "example.com/a" or "https://example.com/a".
-/// Search text, an empty bar and the browser's own pages (chrome://, edge://) are not.
-pub(crate) fn web_address(value: &str) -> Option<String> {
+/// A page's own address when it is a web page's: http or https with a host. An app's own
+/// screens (`vscode-file://`, `vscode-webview://`), the browser's (`chrome://`), `file://` and
+/// anything without a scheme are not.
+pub(crate) fn page_url(value: &str) -> Option<String> {
     let v = value.trim();
-    if v.is_empty() || v.contains(char::is_whitespace) {
+    if !(v.starts_with("http://") || v.starts_with("https://")) {
         return None;
     }
-    let full = if v.starts_with("http://") || v.starts_with("https://") {
-        v.to_string()
-    } else if v.contains("://") {
-        return None;
-    } else {
-        format!("https://{v}")
-    };
-    let u = url::Url::parse(&full).ok()?;
-    let host = u.host_str()?;
-    (host.contains('.') || host == "localhost").then(|| u.to_string())
+    let u = url::Url::parse(v).ok()?;
+    u.host_str().filter(|h| !h.is_empty())?;
+    Some(u.to_string())
 }
 
 /// What the page shows: its title, its text and the pictures' descriptions.
@@ -210,14 +239,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn web_addresses_as_a_bar_shows_them() {
-        assert_eq!(web_address("navisualguide.com/guides/x/").as_deref(), Some("https://navisualguide.com/guides/x/"));
-        assert_eq!(web_address("http://192.168.0.1/").as_deref(), Some("http://192.168.0.1/"));
-        assert_eq!(web_address("https://example.com").as_deref(), Some("https://example.com/"));
-        assert_eq!(web_address("how to zip files"), None);
-        assert_eq!(web_address(""), None);
-        assert_eq!(web_address("chrome://settings"), None);
-        assert_eq!(web_address("orcaslicer"), None);
+    fn only_a_web_pages_own_address_counts() {
+        assert_eq!(
+            page_url("https://navisualguide.com/guides/orcaslicer-connect-printer-wifi/").as_deref(),
+            Some("https://navisualguide.com/guides/orcaslicer-connect-printer-wifi/")
+        );
+        assert_eq!(page_url("http://192.168.0.1/").as_deref(), Some("http://192.168.0.1/"));
+        assert_eq!(page_url("https://example.com").as_deref(), Some("https://example.com/"));
+        // What VS Code's documents give (measured 2026-12-11), and a file name in one of its
+        // text boxes, which the old address-bar rule read as https://privacy.html.
+        assert_eq!(page_url("vscode-file://vscode-app/c:/Program%20Files/x/workbench.html"), None);
+        assert_eq!(page_url("vscode-webview://0a1b/index.html?id=1"), None);
+        assert_eq!(page_url("privacy.html"), None);
+        assert_eq!(page_url("navisualguide.com/guides/x/"), None);
+        assert_eq!(page_url("chrome://newtab/"), None);
+        assert_eq!(page_url("file:///C:/a.html"), None);
+        assert_eq!(page_url(""), None);
     }
 
     #[test]
@@ -247,8 +284,23 @@ mod tests {
     fn open_page_live() {
         let hwnd: usize = std::env::var("NAVISUAL_BROWSER_HWND").expect("NAVISUAL_BROWSER_HWND").parse().unwrap();
         let t0 = Instant::now();
+        if let (Ok(a), true) = (UIAutomation::new(), std::env::var("NAVISUAL_ADDRESS_ONLY").is_ok()) {
+            let root = a.element_from_handle(windows::Win32::Foundation::HWND(hwnd as *mut _).into()).unwrap();
+            let found = match page_address(&a, &root) {
+                Documents::Web(_) => "web",
+                Documents::NotWeb => "not web",
+                Documents::None => "none",
+            };
+            println!("documents alone: {found} in {} ms", t0.elapsed().as_millis());
+        }
+        let t0 = Instant::now();
         let address = address_of(hwnd);
         println!("address: {address:?} in {} ms", t0.elapsed().as_millis());
+        // Only whether the window is offered (e.g. an app that is not a browser, whose text
+        // should not be printed).
+        if std::env::var("NAVISUAL_ADDRESS_ONLY").is_ok() {
+            return;
+        }
         let shown = read(hwnd, address.as_deref().unwrap_or("")).expect("read");
         println!("{:?}: {} elements, {} ms, {} chars", shown.title, shown.elements, shown.millis, shown.doc.text_len());
         for b in &shown.doc.blocks {
