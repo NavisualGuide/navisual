@@ -63,8 +63,15 @@ fn price_for(model: &str) -> Option<(f64, f64)> {
         // Gemini 4 Argon, Google's frontier model (GA on the API 2026-10-13): $2 / $10 through
         // 2026-11-30, then $4 / $20 from 2026-12-01 (ai.google.dev/gemini-api/docs/pricing,
         // checked 2026-10-16). Cached input $0.10 -> $0.20, implicit caching only; no free tier.
-        // Thinking bills as output. From December this row under-states by half.
-        "gemini-4-argon" => (2.0, 10.0),
+        // Thinking bills as output. $4 / $20 since 2026-12-01 (aistudio.google.com/docs/pricing,
+        // read 2026-12-11). Deprecated: from 2026-12-15 its requests route to gemini-4-carbon at
+        // Carbon's rates, which are the same (aistudio.google.com/docs/deprecations).
+        "gemini-4-argon" => (4.0, 20.0),
+        // Gemini 4 Neon and Carbon (aistudio.google.com/docs/pricing, read 2026-12-11): Neon GA
+        // 2026-11-18, $3 / $15, cached $0.15; Carbon $4 / $20 (introductory $2 / $10 through
+        // 2026-11-30), cached $0.20. Both paid-only, no free tier; thinking bills as output.
+        "gemini-4-neon" => (3.0, 15.0),
+        "gemini-4-carbon" => (4.0, 20.0),
         // Gemini 4 Hydrogen, the fast Gemini 4 model and Google's recommended upgrade from 3.8
         // Flash (released 2026-11-12): $1.50 / $7.50 flat across the 1M context
         // (blog.google "Introducing Gemini 4 Hydrogen", read 2026-11-23; the Developer API
