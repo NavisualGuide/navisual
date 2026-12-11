@@ -7969,8 +7969,12 @@ async fn tutorial_entry(state: State<'_, AppState>, task: String) -> Result<Opti
         tutorial::entry::Entry::Skip(_) => "skip",
     };
     // Its length from YouTube's page (no cookies), as reading it would ask anyway; managed only,
-    // where the price depends on it.
-    let managed = state.ai_router.lock().await.config.api_provider == "managed";
+    // where the price depends on it, and not on the mainland's way, where YouTube is not watched
+    // (a price there would ask for coins it then does not take).
+    let managed = {
+        let router = state.ai_router.lock().await;
+        router.config.api_provider == "managed" && !router.managed_mainland
+    };
     let video_s = match tutorial::watch::youtube_address(&url) {
         Some(v) if managed && entry != "skip" => {
             let clips = tutorial::watch::clips(&[v]).await;
