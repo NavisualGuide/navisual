@@ -64,6 +64,7 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "acct.newPassword": "新密碼",
   "acct.saving": "儲存中…",
   "acct.signedOutNote": "已登出 —— 你回到了免費檔。",
+  "acct.signedOutNoteByok": "已登出。",
   "acct.setNewPassword": "設定新密碼",
   "acct.billing": "帳單與儲值",
   "acct.changePassword": "變更密碼",

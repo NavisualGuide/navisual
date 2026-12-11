@@ -7968,22 +7968,28 @@ async fn tutorial_entry(state: State<'_, AppState>, task: String) -> Result<Opti
         tutorial::entry::Entry::Ask => "ask",
         tutorial::entry::Entry::Skip(_) => "skip",
     };
-    // Its length from YouTube's page (no cookies), as reading it would ask anyway; managed only,
-    // where the price depends on it, and not on the mainland's way, where YouTube is not watched
-    // (a price there would ask for coins it then does not take).
-    let managed = {
-        let router = state.ai_router.lock().await;
-        router.config.api_provider == "managed" && !router.managed_mainland
-    };
-    let video_s = match tutorial::watch::youtube_address(&url) {
-        Some(v) if managed && entry != "skip" => {
-            let clips = tutorial::watch::clips(&[v]).await;
-            let budget = tutorial::watch::WATCH_BUDGET_S;
-            Some(clips.first().and_then(|c| c.length_s).map(|l| l.min(budget)).unwrap_or(budget))
-        }
-        _ => None,
-    };
+    let video_s = if entry == "skip" { None } else { managed_youtube_seconds(&state, &url).await };
     Ok(Some(TutorialEntry { entry, host, video_s }))
+}
+
+/// The seconds of a YouTube video at `url` that managed would watch, which is what it charges by
+/// the minute (relay `video.ts`): its length from YouTube's page (no cookies), at most one
+/// stretch, a whole stretch when the length is unknown. `None` off managed, on the mainland's way
+/// (YouTube is not watched there; a price would ask for coins it then does not take), and for any
+/// address that is not a YouTube video -- that page is priced as a part. For a typed address, a
+/// pasted page and the page open in the browser alike: the founder's test of 2026-12-11 read a
+/// YouTube page from Chrome, priced at a part's 24 coins and charged a minute's 6.
+async fn managed_youtube_seconds(state: &State<'_, AppState>, url: &str) -> Option<u64> {
+    let v = tutorial::watch::youtube_address(url)?;
+    {
+        let router = state.ai_router.lock().await;
+        if router.config.api_provider != "managed" || router.managed_mainland {
+            return None;
+        }
+    }
+    let clips = tutorial::watch::clips(&[v]).await;
+    let budget = tutorial::watch::WATCH_BUDGET_S;
+    Some(clips.first().and_then(|c| c.length_s).map(|l| l.min(budget)).unwrap_or(budget))
 }
 
 #[derive(serde::Serialize)]
@@ -8019,7 +8025,7 @@ const MAX_PASTE_BYTES: usize = 3_000_000;
 /// or too little text -- and the panel pastes the plain text as usual. Nothing is sent or logged
 /// here; the page goes with the request, as a read address does.
 #[tauri::command]
-fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, String> {
+async fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, String> {
     #[cfg(windows)]
     {
         let (html, source) = match tutorial::paste::read_clipboard_html() {
@@ -8055,6 +8061,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
                 return Ok(None);
             }
         };
+        let video_s = managed_youtube_seconds(&state, &doc.source.url).await;
         let page = PastedPage {
             title: doc.source.title.clone(),
             file: None,
@@ -8064,7 +8071,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             browser: false,
             video_note: None,
             video_first_min: None,
-            video_s: None,
+            video_s,
         };
         log::info!(
             "[tutorial] paste: {} chars, {} pictures, {} hidden passages dropped, from {} (title {:?})",
@@ -8153,6 +8160,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
             .ok()
             .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
             .unwrap_or_default();
+        let video_s = managed_youtube_seconds(&state, &doc.source.url).await;
         let page = PastedPage {
             title: doc.source.title.clone().or(Some(shown.title.clone())).filter(|t| !t.is_empty()),
             file: None,
@@ -8162,7 +8170,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
             browser: true,
             video_note: None,
             video_first_min: None,
-            video_s: None,
+            video_s,
         };
         log::info!(
             "[tutorial] open page {}: {how}; {} chars, {} pictures, {} elements read in {} ms, {} ms in all",

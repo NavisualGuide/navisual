@@ -65,6 +65,7 @@ export const en = {
   "acct.newPassword": "New password",
   "acct.saving": "Saving…",
   "acct.signedOutNote": "Signed out \u2014 you're back on the free tier.",
+  "acct.signedOutNoteByok": "Signed out.",
   "acct.setNewPassword": "Set new password",
   "acct.billing": "Billing",
   "acct.changePassword": "Change password",

@@ -6306,7 +6306,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
               provider={settingsForm.api_provider}
               onBuy={buyCoins}
               onRefreshBalance={refreshBalance}
-              onSignedOut={() => addToHistory("system", t("acct.signedOutNote"))}
+              onSignedOut={() => addToHistory("system", t(settingsForm.api_provider === "managed" ? "acct.signedOutNote" : "acct.signedOutNoteByok"))}
             />
           {:else if settingsTab === "provider"}
             <!-- Provider selector — grouped so it scales as providers + paid tiers grow -->
