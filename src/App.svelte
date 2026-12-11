@@ -1761,9 +1761,12 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     if (lightboxHoldTimer) { clearTimeout(lightboxHoldTimer); lightboxHoldTimer = null; }
     lightboxHoldsWindow = true;
     try {
-      const outer = await win.outerSize();      // physical pixels
+      // The inner size, because that is what setSize sets on the way back: the outer size
+      // put back as inner grew the panel by its frame on every close, and while docked the
+      // grown panel squeezed the partner app (founder's test, 2026-12-11).
+      const inner = await win.innerSize();      // physical pixels
       const pos   = await win.outerPosition();
-      _lightboxPrevSize = { w: outer.width, h: outer.height };
+      _lightboxPrevSize = { w: inner.width, h: inner.height };
       _lightboxPrevPos  = { x: pos.x, y: pos.y };
 
       // Size + center on the monitor the panel is CURRENTLY on (not the primary),
