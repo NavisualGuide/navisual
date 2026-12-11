@@ -1326,7 +1326,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   // missing here is shown as "Custom" with a text box. By 2026-10-09 four of the five had
   // drifted, so every provider's default model opened as Custom.
   const MODEL_PRESETS_ANTHROPIC = ["claude-haiku-4-5-20251001","claude-sonnet-5","claude-opus-5"];
-  const MODEL_PRESETS_GEMINI    = ["gemini-3.8-flash","gemini-2.5-flash-lite","gemini-4-argon","gemini-3.1-pro-preview","gemini-2.5-flash"];
+  const MODEL_PRESETS_GEMINI    = ["gemini-4-hydrogen","gemini-3.5-flash-lite","gemini-4-carbon","gemini-4-neon","gemini-3.8-flash"];
   const MODEL_PRESETS_OPENAI    = ["gpt-6.1-sol","gpt-6-luna","gpt-6-astra"];
   const MODEL_PRESETS_DEEPSEEK  = ["deepseek-flash","deepseek-v4-pro"];
   const MODEL_PRESETS_QWEN      = ["qwen3.8-omni-flash","qwen4-max"];
@@ -6404,20 +6404,22 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
                 <select id="gemini-model" class="setting-select"
                   value={customGemini ? "__custom__" : settingsForm.gemini_model}
                   onchange={(e) => { const v = e.currentTarget.value; if (v !== "__custom__") { customGemini = false; settingsForm.gemini_model = v; } else { customGemini = true; settingsForm.gemini_model = ""; } }}>
-                  <!-- 3.7 is gone: Google retired it on 2026-10-09 and redirects every request
-                       naming it to 3.8, which has carried forced tool calls fine since
-                       (native API and the relay's OpenAI-compatible path, with and
-                       without thinking at "low"). -->
-                  <option value="gemini-3.8-flash">gemini-3.8-flash {t("pv.qRecommended")}</option>
-                  <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite {t("pv.qFast")}</option>
-                  <option value="gemini-4-argon">gemini-4-argon {t("pv.qBest")}</option>
-                  <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
-                  <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                  <!-- 2026-12-11 (model-comparison.md): Hydrogen is Google's named upgrade from
+                       3.8 Flash and Regular's model on the relay; Carbon replaces Argon, which is
+                       deprecated and routes to Carbon from 2026-12-15. 2.5 Flash and 2.5 Flash-Lite
+                       are gone from the list (Google routes 2.5 Flash to 3.5 Flash-Lite since
+                       2026-12-01); a saved one still works, shown as Custom. 3.8 Flash stays: half
+                       Hydrogen's price until 2026-12-31. -->
+                  <option value="gemini-4-hydrogen">gemini-4-hydrogen {t("pv.qRecommended")}</option>
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite {t("pv.qFast")}</option>
+                  <option value="gemini-4-carbon">gemini-4-carbon {t("pv.qBest")}</option>
+                  <option value="gemini-4-neon">gemini-4-neon</option>
+                  <option value="gemini-3.8-flash">gemini-3.8-flash</option>
                   <option value="__custom__">{t("pv.customModel")}</option>
                 </select>
                 {#if customGemini}
                   <input class="setting-input" type="text" bind:value={settingsForm.gemini_model}
-                    placeholder="e.g. gemini-3.8-flash" spellcheck="false" style="margin-top:6px" />
+                    placeholder="e.g. gemini-4-hydrogen" spellcheck="false" style="margin-top:6px" />
                 {/if}
               </div>
 
