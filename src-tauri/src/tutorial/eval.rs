@@ -206,7 +206,7 @@ async fn video_digest_live() {
         let t2 = Instant::now();
         let f = file.clone();
         let h = heard.clone();
-        let attached = tokio::task::spawn_blocking(move || super::finish_video(&f, read, &h)).await.expect("join");
+        let attached = tokio::task::spawn_blocking(move || super::finish_video(&f, read, &h, &|_| {})).await.expect("join");
         let page = super::read_attached(attached).await;
         let t_frames = t2.elapsed().as_millis();
         let said = match &heard {

@@ -272,9 +272,11 @@ fn jpeg(img: &RgbaImage, quality: u8) -> Vec<u8> {
 /// part's): each one's time, and its text --
 /// all of the first screen's, then only what is inside the part that changed, with that part's
 /// box (0-1000 of the frame), as for a GIF. Blocking (OCR).
-pub(super) fn pictures(v: &Video, first: usize, ocr_hint: Option<&str>) -> Vec<Picture> {
+/// `read_one` hears how many frames are done, for the panel's percent.
+pub(super) fn pictures(v: &Video, first: usize, ocr_hint: Option<&str>, read_one: &(dyn Fn(usize) + Sync)) -> Vec<Picture> {
     // Four at a time: OCR is most of it, and each call has its own recognizer.
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let finished = std::sync::atomic::AtomicUsize::new(0);
     let done = parking_lot::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..4 {
@@ -286,6 +288,7 @@ pub(super) fn pictures(v: &Video, first: usize, ocr_hint: Option<&str>) -> Vec<P
                     if let Some(p) = picture(first + i, k, ocr_hint) {
                         done.lock().push(p);
                     }
+                    read_one(finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
                 }
             });
         }
@@ -604,7 +607,7 @@ mod tests {
                     }
                     if std::env::var("NAVISUAL_VIDEO_OCR").is_ok() {
                         let t2 = std::time::Instant::now();
-                        let p = super::pictures(&v, 1, None);
+                        let p = super::pictures(&v, 1, None, &|_| {});
                         println!("  text of {} frames read in {} ms", p.len(), t2.elapsed().as_millis());
                     }
                     let stem = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().to_string();

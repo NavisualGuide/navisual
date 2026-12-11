@@ -316,13 +316,13 @@ pub async fn hear_video(router: &tokio::sync::Mutex<crate::ai::router::AiRouter>
 
 /// Step 3: the frames' text read and the tutorial put together. Blocking (OCR).
 #[cfg(windows)]
-pub fn finish_video(name: &str, read: VideoRead, heard: &transcribe::Heard) -> Attached {
+pub fn finish_video(name: &str, read: VideoRead, heard: &transcribe::Heard, read_one: &(dyn Fn(usize) + Sync)) -> Attached {
     let hint = match heard {
         transcribe::Heard::Said { lang: Some(l), .. } if l.starts_with("zh") || l.starts_with("ja") => Some("中文"),
         _ => None,
     };
     let (start_ms, end_ms_read, length_ms) = read.stretch();
-    let read_pictures = video::pictures(&read.video, read.first_picture, hint);
+    let read_pictures = video::pictures(&read.video, read.first_picture, hint, read_one);
     let mut doc = video::doc(name, &read.video, read.first_picture, heard);
     doc.source.url = file::address_of(name);
     // A cut stretch ran to its end; the next starts there.
@@ -345,6 +345,37 @@ pub fn finish_video(name: &str, read: VideoRead, heard: &transcribe::Heard) -> A
         inline: None,
         video_s: Some(end_ms_read.saturating_sub(start_ms).div_ceil(1000)),
     }
+}
+
+/// Where each stage of reading a video ends on the panel's percent: the frames, the narration
+/// written down, the frames' text read. The founder's test of 2026-12-11 sat at 99% for as long
+/// as it had taken to get there, since the percent was the frames' alone; measured in release on
+/// the 66 s demo, the three took 6.6 s, 7 s and 6.3 s. Without narration to write down (a model
+/// that does not hear, a silent video) the frames and their text share it.
+#[cfg(windows)]
+fn stage_ends(hears: bool) -> (u32, u32) {
+    if hears { (40, 70) } else { (60, 60) }
+}
+
+/// The frames' text read (step 3), its percent from where the narration left it to 100.
+#[cfg(windows)]
+async fn finish_with_progress(
+    name: String,
+    read: VideoRead,
+    heard: transcribe::Heard,
+    hears: bool,
+    progress: Progress,
+) -> Result<Attached, &'static str> {
+    let (frames_end, heard_end) = stage_ends(hears);
+    let from = if read.pieces.is_empty() { frames_end } else { heard_end };
+    let total = read.video.kept.len().max(1) as u32;
+    tokio::task::spawn_blocking(move || {
+        finish_video(&name, read, &heard, &|done| {
+            progress(from + (100 - from) * (done as u32).min(total) / total);
+        })
+    })
+    .await
+    .map_err(|_| "video_unreadable")
 }
 
 /// How long the stretch from `from_ms` is: the budget, or what is left of the video.
@@ -577,8 +608,10 @@ pub async fn read_video_file(
             Err(_) => return Err("video_unreadable"),
         }
     }
+    let hears = router.lock().await.hears();
+    let (frames_end, _) = stage_ends(hears);
     let (p, pr) = (path.clone(), progress.clone());
-    let read = match tokio::task::spawn_blocking(move || read_video(&p, 0, 1, &*pr)).await {
+    let read = match tokio::task::spawn_blocking(move || read_video(&p, 0, 1, &|x| pr(x * frames_end / 100))).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) if e.is::<Cancelled>() => return Err("video_cancelled"),
         Ok(Err(e)) => {
@@ -594,8 +627,12 @@ pub async fn read_video_file(
         length.map(|ms| ms / 1000),
         started.elapsed().as_millis()
     );
+    progress(frames_end);
     let managed = router.lock().await.config.api_provider == "managed";
     let heard = hear_video(router, &read).await;
+    if pieces > 0 {
+        log::info!("[tutorial] video {name:?}: sound heard, {} ms", started.elapsed().as_millis());
+    }
     let note = match &heard {
         transcribe::Heard::Said { segments, lang } => {
             log::info!("[tutorial] video {name:?}: {} parts of narration ({lang:?})", segments.len());
@@ -610,8 +647,7 @@ pub async fn read_video_file(
     if let Some(n) = note {
         log::info!("[tutorial] video {name:?}: the panel notes {n}");
     }
-    let n = name.clone();
-    let attached = tokio::task::spawn_blocking(move || finish_video(&n, read, &heard)).await.map_err(|_| "video_unreadable")?;
+    let attached = finish_with_progress(name.clone(), read, heard, hears, progress).await?;
     Ok((attached, note))
 }
 
@@ -1089,9 +1125,11 @@ pub async fn watch_on(
         }
         #[cfg(windows)]
         route::MoreFrom::File { path: Some(path), name, next_ms, next_picture, .. } => {
+            let hears = router.lock().await.hears();
+            let (frames_end, _) = stage_ends(hears);
             let (p, from, first, pr) = (path.clone(), *next_ms, *next_picture, progress.clone());
             let started = std::time::Instant::now();
-            let read = tokio::task::spawn_blocking(move || read_video(&p, from, first, &*pr))
+            let read = tokio::task::spawn_blocking(move || read_video(&p, from, first, &|x| pr(x * frames_end / 100)))
                 .await
                 .map_err(|_| "video_unreadable")?
                 .map_err(|e| {
@@ -1104,9 +1142,9 @@ pub async fn watch_on(
             let (start, end, length) = read.stretch();
             frames_s = Some(end.saturating_sub(start).div_ceil(1000));
             log::info!("[tutorial] watching on: {name:?} {start}-{end} ms of {length:?}, {} ms to read", started.elapsed().as_millis());
+            progress(frames_end);
             let heard = hear_video(router, &read).await;
-            let n = name.clone();
-            let attached = tokio::task::spawn_blocking(move || finish_video(&n, read, &heard)).await.map_err(|_| "video_unreadable")?;
+            let attached = finish_with_progress(name.clone(), read, heard, hears, progress.clone()).await?;
             let page = std::sync::Arc::new(read_attached(attached).await);
             let messages = digest::continued(digest::messages(&page.doc, &page.picture_inputs()), &so_far, last);
             let next = page.more.clone().map(|mut m| {
