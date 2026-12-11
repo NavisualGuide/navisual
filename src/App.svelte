@@ -3580,8 +3580,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   // Reading a tutorial spends coins on a paid managed tier (founder, 2026-12-10): it is asked
   // first with its price, a known site included, and refused before anything is sent when the
   // balance cannot pay for it. BYOK users pay their provider; the free tier spends a request.
+  // The Free preference spends free requests while any are left (the relay's handleRelay), and
+  // coins only after.
   function digestCharged(): boolean {
-    return settingsForm.api_provider === "managed" && billing.tier === "paid";
+    if (settingsForm.api_provider !== "managed" || billing.tier !== "paid") return false;
+    return settingsForm.managed_tier !== "free" || billing.freeRemaining === 0;
   }
 
   // True when the reading may go ahead; else a note says why it did not.
