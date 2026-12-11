@@ -33,6 +33,11 @@ export const MICRO_PER_COIN = 5_000;
  *  drive the picker's hints and the per-tier counts below. */
 export const TIER_COINS: Record<string, number> = { free: 0, speed: 6, regular: 12, smart: 18 };
 
+/** Coins one part of a tutorial costs to read on a paid managed tier. Every tier's digest is
+ *  requested on Regular (`tutorial::digest_tier`), and the relay bills it as one Regular
+ *  request; per-part billing (plan section 7, 24 coins provisional) changes this with it. */
+export const DIGEST_PART_COINS = TIER_COINS.regular;
+
 /** How many requests `coins` buys on each paid tier, formatted with `fmt`. "The faster
  *  models" read as Speed while the figure beside it was Regular's (2026-11-22), so every
  *  sentence that counts requests names all three. */

@@ -18,7 +18,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { prettyHotkey, acceleratorCombo, combosInText, comboLabel } from "./lib/hotkey";
   import { DEFAULT_THICKNESS, strokeScale } from "./lib/overlay-weight";
   import { providerName } from "./lib/providers";
-  import { billing, MICRO_PER_COIN, TIER_COINS, requestsPerTier } from "./lib/billing.svelte";
+  import { billing, MICRO_PER_COIN, TIER_COINS, DIGEST_PART_COINS, requestsPerTier } from "./lib/billing.svelte";
   import { account } from "./lib/account.svelte";
   import { i18n, t, packStarter, fmtNum, fmtDate, localeFromTag, siteUrl, UI_LANGUAGE_CHOICES, UI_LANGUAGE_LABELS } from "./lib/i18n.svelte";
   import type { MessageKey } from "./locales/en";
@@ -3577,8 +3577,23 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     invoke("drop_pasted_tutorial").catch(() => {});
   }
 
+  // Reading a tutorial spends coins on a paid managed tier (founder, 2026-12-10): it is asked
+  // first with its price, a known site included, and refused before anything is sent when the
+  // balance cannot pay for it. BYOK users pay their provider; the free tier spends a request.
+  function digestCharged(): boolean {
+    return settingsForm.api_provider === "managed" && billing.tier === "paid";
+  }
+
+  // True when the reading may go ahead; else a note says why it did not.
+  function digestAffordable(): boolean {
+    if (!digestCharged() || billing.coins == null || billing.coins >= DIGEST_PART_COINS) return true;
+    addToHistory("system", "📖 " + t("tut.notEnoughCoins", { n: DIGEST_PART_COINS, have: billing.coins }));
+    return false;
+  }
+
   async function guide() {
     if (!task.trim() && !pastedPage) return;
+    if (pastedPage && !digestAffordable()) return;
     isOverlayCleared = false;
     const pasted = pastedPage;
     pastedPage = null; // the backend takes it with this message
@@ -3601,7 +3616,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     // 3.4): ask first, send nothing yet (plan 3.5).
     // A pasted page goes instead of any address the message names; nothing to ask.
     const entry = pasted ? null : await invoke<{ entry: string; host: string } | null>("tutorial_entry", { task: taskText }).catch(() => null);
-    if (entry?.entry === "ask") {
+    if (entry?.entry === "ask" || (entry?.entry === "read" && digestCharged())) {
       tutorialAsk = { host: entry.host, task: taskText, isReply, userEntryId, prevPhase };
       return;
     }
@@ -3612,6 +3627,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   async function answerTutorialAsk(choice: "read" | "skip") {
     const ask = tutorialAsk;
     if (!ask) return;
+    if (choice === "read" && !digestAffordable()) return;
     tutorialAsk = null;
     // The click on the question took focus; hand it back, as a submit does.
     invoke("focus_target_window").catch(() => {});
@@ -3633,6 +3649,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   async function watchOn() {
     if (watchingOn || !tutorialCard) return;
     const reading = tutorialCard.more_parts != null;
+    if (reading && !digestAffordable()) return;
     watchingOn = true;
     videoPercent = null;
     try {
@@ -5050,7 +5067,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
           <div class="tut-more">
             <span class="tut-more-text">{t("tut.readParts", { k: tutorialCard.more_parts[0], of: tutorialCard.more_parts[1] })}</span>
             <button class="tut-drop" onclick={watchOn} disabled={watchingOn} title={t("tut.readTitle")}>
-              {watchingOn ? t("tut.readBusy") : t("tut.readButton")}
+              {watchingOn ? t("tut.readBusy") : digestCharged() ? t("tut.readButtonPrice", { n: DIGEST_PART_COINS }) : t("tut.readButton")}
             </button>
           </div>
         {:else if tutorialCard.more_after_s != null}
@@ -5578,7 +5595,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
         <span class="stale-icon">📖</span>
         <span class="stale-text">{t("tut.askText", { host: tutorialAsk.host })}</span>
         <div class="notarget-actions">
-          <button class="stale-action" onclick={() => answerTutorialAsk("read")}>{t("tut.askRead")}</button>
+          <button class="stale-action" onclick={() => answerTutorialAsk("read")}>{digestCharged() ? t("tut.askReadPrice", { n: DIGEST_PART_COINS }) : t("tut.askRead")}</button>
           <button class="stale-action" onclick={() => answerTutorialAsk("skip")}>{t("tut.askSkip")}</button>
         </div>
       </div>
@@ -5657,6 +5674,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
             {/if}
             {#if pastedPage.pictures > 0}<span class="pasted-chip-meta"> · {t("tut.pastedPictures", { n: pastedPage.pictures })}</span>{/if}
             {#if pastedPage.video_first_min != null}<span class="pasted-chip-meta"> · {t("tut.videoFirstPart", { n: pastedPage.video_first_min })}</span>{/if}
+            {#if digestCharged()}<span class="pasted-chip-meta"> · {t("tut.digestPrice", { n: DIGEST_PART_COINS })}</span>{/if}
           </span>
           <button class="stale-dismiss" onclick={dropPastedPage} title={t("tut.pastedRemove")} aria-label={t("tut.pastedRemove")}>✕</button>
         </div>

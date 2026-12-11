@@ -1092,13 +1092,15 @@ impl Outcome {
     }
 }
 
-/// The paid tier a digest is requested on, when not the session's own. Smart digests on Regular
-/// (founder, 2026-12-05): copying a page into steps needs no reasoning model, both tested models
-/// did it fully, and Smart's model costs more than Smart's price on a long page (GIMP, ~$0.22
-/// against $0.09). The request is billed at the tier it names, so the user pays Regular's price.
-/// Free users are routed by the relay whatever is sent.
+/// The paid tier a digest is requested on, when not the session's own: Regular, whatever the
+/// session's tier (founder, 2026-12-10, plan section 7). One model reads a page on every tier --
+/// Regular's, which the relay sends to Qwen on the mainland -- at one price. Before: Smart digested
+/// on Regular (2026-12-05: Smart's model cost more than Smart's price on a long page) and Speed on
+/// its own Luna, which gave no facts on a help page, twice. The request is billed at the tier it
+/// names; the panel shows that price before reading (`DIGEST_PART_COINS`). Free users are routed
+/// by the relay whatever is sent.
 fn digest_tier(session_tier: &str) -> Option<&'static str> {
-    (session_tier == "smart").then_some("regular")
+    (session_tier != "regular").then_some("regular")
 }
 
 /// An address for a log line: scheme, host and path. The query is left out, since it can hold a
@@ -1316,10 +1318,10 @@ mod tests {
     }
 
     #[test]
-    fn smart_digests_on_regular_and_the_others_on_their_own() {
+    fn every_tier_digests_on_regular() {
         assert_eq!(digest_tier("smart"), Some("regular"));
         assert_eq!(digest_tier("regular"), None);
-        assert_eq!(digest_tier("speed"), None);
+        assert_eq!(digest_tier("speed"), Some("regular"));
     }
 
     #[test]
