@@ -79,6 +79,8 @@ encoding_rs = "0.8"
 # read here with no Office; Markdown is rendered to HTML for the page converter. zip and
 # quick-xml are already built for other crates.
 zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+# Already in the tree through zip; read directly for a page sent compressed unasked (tutorial/web.rs).
+flate2 = "1"
 quick-xml = "0.38"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 

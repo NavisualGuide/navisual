@@ -2711,6 +2711,7 @@ dependencies = [
  "dotenvy",
  "encoding_rs",
  "eventsource-stream",
+ "flate2",
  "font8x8",
  "futures-util",
  "image",

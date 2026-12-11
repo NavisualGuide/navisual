@@ -123,6 +123,13 @@ pub async fn read(address: &str) -> Result<TutorialDoc, ReadError> {
     if resp.content_length().is_some_and(|n| n as usize > MAX_BYTES) {
         return Err(ReadError::TooLarge);
     }
+    let encoding = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(unreachable)? {
         bytes.extend_from_slice(&chunk);
@@ -130,6 +137,7 @@ pub async fn read(address: &str) -> Result<TutorialDoc, ReadError> {
             return Err(ReadError::TooLarge);
         }
     }
+    let bytes = uncompressed(bytes, &encoding)?;
     let html = decode(&bytes, &ctype);
     let page = if ctype.contains("text/plain") {
         Parsed {
@@ -221,6 +229,36 @@ fn looks_like_sign_in(u: &url::Url) -> bool {
 
 /// Bytes to text by the declared charset: the header, else a `<meta>` in the first few KB,
 /// else UTF-8. Chinese sites still serve GBK.
+/// The body as sent before compression. Some sites compress a page they were never asked to
+/// (Bilibili sends gzip to a request with no Accept-Encoding, 2026-12-11), and this client asks for
+/// none, so reqwest hands the bytes over as they came: the founder's test sent 40,891 characters of
+/// gzip to the digest, which called them "unreadable binary data" and charged a part. gzip and
+/// deflate are undone here, within `MAX_BYTES` (a small body can unpack to a huge one); anything
+/// else that is not plain is refused rather than read as text.
+fn uncompressed(bytes: Vec<u8>, encoding: &str) -> Result<Vec<u8>, ReadError> {
+    use std::io::Read;
+    let gzip = encoding.contains("gzip") || bytes.starts_with(&[0x1f, 0x8b]);
+    let reader: Box<dyn Read + '_> = if gzip {
+        Box::new(flate2::read::GzDecoder::new(&bytes[..]))
+    } else if encoding.contains("deflate") {
+        Box::new(flate2::read::ZlibDecoder::new(&bytes[..]))
+    } else if encoding.is_empty() || encoding == "identity" {
+        return Ok(bytes);
+    } else {
+        return Err(ReadError::NotWebPage(format!("sent as {encoding}")));
+    };
+    let mut out = Vec::new();
+    reader
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| ReadError::NotWebPage(format!("compressed and unreadable: {e}")))?;
+    if out.len() > MAX_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    log::info!("[tutorial] page sent compressed ({}): {} bytes became {}", if gzip { "gzip" } else { "deflate" }, bytes.len(), out.len());
+    Ok(out)
+}
+
 pub fn decode(bytes: &[u8], content_type: &str) -> String {
     fn label_in(s: &str) -> Option<String> {
         let i = s.find("charset")?;
@@ -790,6 +828,21 @@ fn collapse(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_sent_compressed_unasked_is_read_uncompressed() {
+        use std::io::Write;
+        let page = "<html><title>数据透视表</title><p>第一步</p></html>".repeat(50).into_bytes();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&page).unwrap();
+        let packed = gz.finish().unwrap();
+        // Named in the header, and not named (the bytes say gzip) alike.
+        assert_eq!(uncompressed(packed.clone(), "gzip").ok(), Some(page.clone()));
+        assert_eq!(uncompressed(packed, "").ok(), Some(page.clone()));
+        assert_eq!(uncompressed(page.clone(), "").ok(), Some(page.clone()));
+        assert_eq!(uncompressed(page.clone(), "identity").ok(), Some(page.clone()));
+        assert!(matches!(uncompressed(page, "br"), Err(ReadError::NotWebPage(_))));
+    }
 
     fn base() -> url::Url {
         url::Url::parse("https://site.example/guides/page.html").unwrap()
