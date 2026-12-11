@@ -59,6 +59,10 @@ struct GuidanceState {
     /// Capture rect from the most recent guide() call — stored so next_step()
     /// can confine the visual grid overlay to the same app window.
     capture_rect: Option<capture::Rect>,
+    /// The pointer each step of the current answer got, by its index in `steps` (None: missed,
+    /// or not shown yet). A step reads the one before it as where the work is when a dialog is
+    /// in front and the model gave it no box (`LocateOptions::prev_pointer`).
+    step_pointers: Vec<Option<capture::Rect>>,
     /// Raw HWND (as usize) of the target app window discovered on first guide().
     /// Reused on every subsequent call so the program never loses track of the
     /// target even after git dialogs, credential prompts, or other transient
@@ -981,6 +985,7 @@ fn locate_for_step(
     packs: &packs::PackRegistry,
     context_elements: Option<std::sync::Arc<Vec<locator::ContextElement>>>,
     pre_ocr: Option<(&[u8], capture::Rect)>,
+    prev_pointer: Option<capture::Rect>,
 ) -> (
     Option<locator::LocateResult>,
     Option<locator::trace::LocateTrace>,
@@ -1039,6 +1044,7 @@ fn locate_for_step(
                 context_elements: context_elements.clone(),
                 selected_element_id,
                 app_windows: None,
+                prev_pointer,
             };
             let text_owned = text.clone();
             match locator::orchestrator::locate(&text_owned, &opts, pre_ocr) {
@@ -1058,6 +1064,7 @@ fn locate_for_step(
                 avoid_bboxes,
                 &pre_ocr,
                 &context_elements,
+                prev_pointer,
             );
             (None, None)
         }
@@ -1084,6 +1091,25 @@ type StepOutcome = (
     Vec<capture::Rect>,
     Option<capture::Rect>,
 );
+
+/// The pointer step `step_index - 1` of the current answer got, if it got one.
+fn last_pointer_before(state: &AppState, step_index: usize) -> Option<capture::Rect> {
+    let i = step_index.checked_sub(1)?;
+    state.guidance.lock().step_pointers.get(i).copied().flatten()
+}
+
+/// Remembers where step `step_index` was pointed at (None after a miss), for the next step. Step
+/// 0 is a new answer, so it forgets the last one's.
+fn remember_pointer(state: &AppState, step_index: usize, located: Option<&locator::LocateResult>) {
+    let mut g = state.guidance.lock();
+    if step_index == 0 {
+        g.step_pointers.clear();
+    }
+    if g.step_pointers.len() <= step_index {
+        g.step_pointers.resize(step_index + 1, None);
+    }
+    g.step_pointers[step_index] = located.map(|r| r.bbox);
+}
 
 /// Do two screen-space rects overlap at all? (Used to tell when the AI's target region sits under
 /// our own panel — see the "behind-our-own-panel" cue in `execute_step`.)
@@ -1143,6 +1169,9 @@ fn execute_step(
     // here. None is the local-advance path, which has no AI capture to piggyback on and
     // where the PREVIOUS step's pointer really is still on screen.
     pre_export: Option<(Vec<u8>, capture::Rect)>,
+    // The pointer the previous step of this answer got (`last_pointer_before`), for the front
+    // window's rule 2 only. None for an answer's first step.
+    prev_pointer: Option<capture::Rect>,
 ) -> Result<StepOutcome, String> {
     // §0.4 — capture the export frame BEFORE anything is drawn.
     //
@@ -1192,6 +1221,7 @@ fn execute_step(
             packs,
             context_elements,
             pre_ocr.as_ref().map(|(p, r)| (p.as_slice(), *r)),
+            prev_pointer,
         ),
     };
 
@@ -6089,8 +6119,10 @@ async fn guide_inner(
             Some(h) => h.await.ok().flatten(),
             None => None,
         },
+        None, // an answer's first step
     )
     .unwrap_or((None, None, false, Vec::new(), None));
+    remember_pointer(&state, 0, located.as_ref());
     learned_step_shown(&state, learned_target.as_ref(), &steps[0], located.is_some(), learned_list.as_deref());
     // Flow B: a first-locate ambiguity set was drawn — arm the state readback.
     arm_candidates_if_shown(
@@ -6274,8 +6306,10 @@ async fn next_step_inner(
         // next_step(): a local advance through steps guide() already recorded.
         Some(step_index),
         None, // no AI capture on this path — see execute_step's pre_export
+        last_pointer_before(&state, step_index),
     )
     .unwrap_or((None, None, false, Vec::new(), None));
+    remember_pointer(&state, step_index, located.as_ref());
     // The list on hand was captured before the steps began, so it cannot vouch for this screen.
     learned_step_shown(&state, learned_target.as_ref(), &steps[step_index], located.is_some(), None);
     arm_candidates_if_shown(
@@ -6423,6 +6457,7 @@ async fn retry_locate(
         None
     };
     let ai_bbox = compute_ai_bbox_for_step(&steps[step_index], capture_rect, &provider);
+    let prev_pointer = last_pointer_before(&state, step_index);
 
     // Flow A — candidate collection. Run the primary locate, then up to 2 more with
     // the previous winners added to the avoid list: each pass's own ranking yields the
@@ -6440,6 +6475,7 @@ async fn retry_locate(
         &state.packs,
         context_elements.clone(),
         None, // fresh OCR re-capture — the screen may have changed since the AI saw it
+        prev_pointer,
     );
     let mut candidate_boxes: Vec<capture::Rect> = Vec::new();
     if let Some(ref w1) = primary {
@@ -6457,6 +6493,7 @@ async fn retry_locate(
                 &state.packs,
                 context_elements.clone(),
                 None,
+                prev_pointer,
             );
             match next {
                 Some(r) => candidate_boxes.push(r.bbox),
@@ -6485,8 +6522,10 @@ async fn retry_locate(
         // next_step(): a local advance through steps already recorded by guide().
         Some(step_index),
         None, // no AI capture on this path — see execute_step's pre_export
+        prev_pointer, // unused: the locate is precomputed
     )
     .unwrap_or((None, None, false, Vec::new(), None));
+    remember_pointer(&state, step_index, located.as_ref());
 
     // Arm the state-readback on whatever was actually drawn — the Flow A collection,
     // or (when the collection came up short and the retry's own locate missed on a
@@ -7319,8 +7358,10 @@ was asked what they see.)"
             Some(h) => h.await.ok().flatten(),
             None => None,
         },
+        None, // an answer's first step
     )
     .unwrap_or((None, None, false, Vec::new(), None));
+    remember_pointer(&state, 0, located.as_ref());
     learned_step_shown(&state, learned_target.as_ref(), &steps[0], located.is_some(), learned_list.as_deref());
     arm_candidates_if_shown(
         &state,
@@ -8788,6 +8829,7 @@ async fn locate_a11y(
             selected_element_id: None,
             screen_scope: None,
             app_windows: None,
+            prev_pointer: None,
         };
         let (result, _trace) =
             tokio::task::spawn_blocking(move || locator::a11y::find_element(&text, &opts))
@@ -8834,6 +8876,7 @@ async fn locate_element(
             selected_element_id: None,
             screen_scope: None,
             app_windows: None,
+            prev_pointer: None,
         };
         let (result, _trace) =
             tokio::task::spawn_blocking(move || locator::orchestrator::locate(&text, &opts, None))

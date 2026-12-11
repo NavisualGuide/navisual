@@ -9,7 +9,11 @@
 //! 1. The main window is disabled (a modal dialog is up): nothing outside the front window can
 //!    be clicked, so nothing outside it is pointed at.
 //! 2. A dialog of the same app is in front and the model's box lies inside it: the model is
-//!    guiding inside the dialog, so a match outside it is another element of that name.
+//!    guiding inside the dialog, so a match outside it is another element of that name. A step
+//!    the model gave no box for (a later step of one answer, on a screen it has not seen) takes
+//!    the pointer the previous step of that answer got instead: live 2026-12-11, LibreOffice's
+//!    Options tree, step 1 "LibreOffice Calc" pointed inside the dialog, step 2 "Formula" had no
+//!    box, and the main window's Formula button got the pointer.
 //! 3. A candidate under a window of the same app that is in front of its own window is covered:
 //!    a person sees the dialog there, not the control. Never drawn.
 //!
@@ -147,16 +151,23 @@ impl AppWindows {
         Verdict::Keep
     }
 
-    /// One line for the log: the front window, where it is, and why it rules.
-    pub fn describe(&self, ai: Option<Rect>) -> String {
+    /// One line for the log: the front window, where it is, and why it rules. `prev` says the box
+    /// is the previous step's pointer, standing in for a model box this step did not have.
+    pub fn describe(&self, ai: Option<Rect>, prev: bool) -> String {
         match self.front() {
             None => "no dialog in front".to_string(),
             Some(f) => format!(
-                "dialog {:#x} in front at {:?}; main window {}; model's box {}",
+                "dialog {:#x} in front at {:?}; main window {}; {}",
                 self.stack[f].hwnd,
                 self.stack[f].rect,
                 if self.main_disabled { "disabled" } else { "enabled" },
-                if self.ai_in_front(ai) { "inside it" } else { "outside it" },
+                match (ai.is_some(), prev, self.ai_in_front(ai)) {
+                    (false, _, _) => "no model box",
+                    (true, false, true) => "model's box inside it",
+                    (true, false, false) => "model's box outside it",
+                    (true, true, true) => "no model box; previous step's pointer inside it",
+                    (true, true, false) => "no model box; previous step's pointer outside it",
+                },
             ),
         }
     }
@@ -231,6 +242,8 @@ mod tests {
         // The model's box inside the dialog: the main window's same-named match is not it (rule 2).
         assert_eq!(w.judge((100, 100), Own::Main, Some(r(700, 400, 40, 20))), Verdict::OutsideFront);
         assert_eq!(w.judge((100, 100), Own::Main, None), Verdict::Keep);
+        assert!(w.describe(None, false).ends_with("no model box"), "{}", w.describe(None, false));
+        assert!(w.describe(Some(r(700, 400, 40, 20)), true).ends_with("previous step's pointer inside it"));
     }
 
     #[test]

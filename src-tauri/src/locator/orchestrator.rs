@@ -101,6 +101,22 @@ pub struct LocateOptions {
     /// The target app's windows at locate time (`front`), filled by `locate` when a window is
     /// pinned. Decides which candidates a dialog in front rules out.
     pub app_windows: Option<super::front::AppWindows>,
+    /// The pointer the previous step of the same answer got, in virtual-desktop physical pixels.
+    /// Read only by `front`'s rule 2, and only when this step has no trusted model box: never a
+    /// search hint, a corroboration vote or a hint ring.
+    pub prev_pointer: Option<Rect>,
+}
+
+impl LocateOptions {
+    /// What says where the work is, for `front`'s rule 2: the model's box when it is trusted,
+    /// else the previous step's pointer. The flag is true when the pointer stands in.
+    pub fn front_evidence(&self) -> (Option<Rect>, bool) {
+        match (self.bbox_decisive.then_some(self.ai_bbox).flatten(), self.prev_pointer) {
+            (Some(b), _) => (Some(b), false),
+            (None, Some(p)) => (Some(p), true),
+            (None, None) => (None, false),
+        }
+    }
 }
 
 /// B5 "wrong spot" veto for the deterministic passes: a result whose centre sits
@@ -157,14 +173,14 @@ pub fn locate(
                 _ => None,
             };
             if let Some(own) = own {
-                let ai = if opts.bbox_decisive { opts.ai_bbox } else { None };
+                let (ai, prev) = opts.front_evidence();
                 let verdict = aw.judge(super::front::centre(&h.bbox), own, ai);
                 log::info!(
                     "[front] {target_text:?}: {:?} at {:?} {}; {}",
                     trace.final_decision,
                     h.bbox,
                     verdict.reason(),
-                    aw.describe(ai)
+                    aw.describe(ai, prev)
                 );
                 if verdict != super::front::Verdict::Keep {
                     trace.final_decision = FinalDecision::RejectedUncorroborated {
@@ -1602,6 +1618,19 @@ fn uia_snap_plausible(er: &Rect, ocr: &Rect, crop: &Rect) -> bool {
 mod tests {
     use super::*;
 
+    /// The model's box when trusted; else the previous step's pointer (LibreOffice's Options tree,
+    /// founder's test 2026-12-11: step 2 "Formula" had no box and went to the main window).
+    #[test]
+    fn front_evidence_falls_back_to_the_previous_pointer() {
+        let b = Rect { x: 10, y: 10, width: 5, height: 5 };
+        let p = Rect { x: 500, y: 500, width: 50, height: 20 };
+        let o = |ai, decisive, prev| LocateOptions { ai_bbox: ai, bbox_decisive: decisive, prev_pointer: prev, ..Default::default() };
+        assert_eq!(o(Some(b), true, Some(p)).front_evidence(), (Some(b), false));
+        assert_eq!(o(None, true, Some(p)).front_evidence(), (Some(p), true));
+        assert_eq!(o(Some(b), false, Some(p)).front_evidence(), (Some(p), true), "an untrusted box does not count");
+        assert_eq!(o(None, true, None).front_evidence(), (None, false));
+    }
+
     /// OrcaSlicer's Create Filament dialog, founder's test 2026-12-07: the checkbox named
     /// "Vendor" against the model's box on the Vendor input, and the radio named "Filament
     /// Preset" against its box on the preset dropdown. Both wholly apart.
@@ -1784,7 +1813,7 @@ mod tests {
             ..Default::default()
         };
         if let Some(aw) = a11y::app_windows(hwnd) {
-            println!("\n[live] {}", aw.describe(ai_bbox));
+            println!("\n[live] {}", aw.describe(ai_bbox, false));
             for w in &aw.stack {
                 println!("[live]   {:#x} {:?} caption={} owned={} enabled={}", w.hwnd, w.rect, w.caption, w.owned, w.enabled);
             }

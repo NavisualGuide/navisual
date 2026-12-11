@@ -2039,7 +2039,7 @@ fn probe_in_front(opts: &super::orchestrator::LocateOptions, hit: &LocateResult,
     let Some(aw) = opts.app_windows.as_ref() else {
         return true;
     };
-    let ai = if opts.bbox_decisive { opts.ai_bbox } else { None };
+    let (ai, prev) = opts.front_evidence();
     let verdict = aw.judge(super::front::centre(&hit.bbox), super::front::Own::Unknown, ai);
     if verdict != super::front::Verdict::Keep {
         log::info!(
@@ -2047,7 +2047,7 @@ fn probe_in_front(opts: &super::orchestrator::LocateOptions, hit: &LocateResult,
             hit.name,
             hit.bbox,
             verdict.reason(),
-            aw.describe(ai)
+            aw.describe(ai, prev)
         );
     }
     verdict == super::front::Verdict::Keep
@@ -2408,7 +2408,7 @@ pub fn find_element(
     // A dialog of the target app in front (`front`): drop what lies outside it while it is the
     // window being worked in, and what it covers.
     if let Some(aw) = opts.app_windows.as_ref().filter(|aw| aw.front().is_some()) {
-        let ai = if opts.bbox_decisive { opts.ai_bbox } else { None };
+        let (ai, prev) = opts.front_evidence();
         let known = cand_own.len() == candidates.len();
         let before = candidates.len();
         let mut kept = Vec::with_capacity(before);
@@ -2434,7 +2434,7 @@ pub fn find_element(
         candidates = kept;
         log::info!(
             "[front] a11y {target_text:?}: {}; kept {} of {before} candidates",
-            aw.describe(ai),
+            aw.describe(ai, prev),
             candidates.len()
         );
     }
