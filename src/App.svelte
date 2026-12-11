@@ -3587,10 +3587,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     return settingsForm.managed_tier !== "free" || billing.freeRemaining === 0;
   }
 
+  // What a part costs: the relay's word once it has given it, else the constant.
+  function digestCoins(): number {
+    return billing.digestPartCoins ?? DIGEST_PART_COINS;
+  }
+
   // True when the reading may go ahead; else a note says why it did not.
   function digestAffordable(): boolean {
-    if (!digestCharged() || billing.coins == null || billing.coins >= DIGEST_PART_COINS) return true;
-    addToHistory("system", "📖 " + t("tut.notEnoughCoins", { n: DIGEST_PART_COINS, have: billing.coins }));
+    if (!digestCharged() || billing.coins == null || billing.coins >= digestCoins()) return true;
+    addToHistory("system", "📖 " + t("tut.notEnoughCoins", { n: digestCoins(), have: billing.coins }));
     return false;
   }
 
@@ -4578,6 +4583,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 
     // Paid tier — coins debited server-side after each request; relay returns
     // the new µ$ balance in X-Coin-Balance and the backend forwards it here.
+    listen<number>("digest_price_update", (event) => {
+      billing.digestPartCoins = Math.round(event.payload / MICRO_PER_COIN);
+    });
     listen<number>("coin_balance_update", (event) => {
       billing.applyCoinBalance(event.payload);
       // Balance just hit zero on a paid account — the modal's copy must say
@@ -5070,7 +5078,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
           <div class="tut-more">
             <span class="tut-more-text">{t("tut.readParts", { k: tutorialCard.more_parts[0], of: tutorialCard.more_parts[1] })}</span>
             <button class="tut-drop" onclick={watchOn} disabled={watchingOn} title={t("tut.readTitle")}>
-              {watchingOn ? t("tut.readBusy") : digestCharged() ? t("tut.readButtonPrice", { n: DIGEST_PART_COINS }) : t("tut.readButton")}
+              {watchingOn ? t("tut.readBusy") : digestCharged() ? t("tut.readButtonPrice", { n: digestCoins() }) : t("tut.readButton")}
             </button>
           </div>
         {:else if tutorialCard.more_after_s != null}
@@ -5598,7 +5606,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
         <span class="stale-icon">📖</span>
         <span class="stale-text">{t("tut.askText", { host: tutorialAsk.host })}</span>
         <div class="notarget-actions">
-          <button class="stale-action" onclick={() => answerTutorialAsk("read")}>{digestCharged() ? t("tut.askReadPrice", { n: DIGEST_PART_COINS }) : t("tut.askRead")}</button>
+          <button class="stale-action" onclick={() => answerTutorialAsk("read")}>{digestCharged() ? t("tut.askReadPrice", { n: digestCoins() }) : t("tut.askRead")}</button>
           <button class="stale-action" onclick={() => answerTutorialAsk("skip")}>{t("tut.askSkip")}</button>
         </div>
       </div>
@@ -5677,7 +5685,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
             {/if}
             {#if pastedPage.pictures > 0}<span class="pasted-chip-meta"> · {t("tut.pastedPictures", { n: pastedPage.pictures })}</span>{/if}
             {#if pastedPage.video_first_min != null}<span class="pasted-chip-meta"> · {t("tut.videoFirstPart", { n: pastedPage.video_first_min })}</span>{/if}
-            {#if digestCharged()}<span class="pasted-chip-meta"> · {t("tut.digestPrice", { n: DIGEST_PART_COINS })}</span>{/if}
+            {#if digestCharged()}<span class="pasted-chip-meta"> · {t("tut.digestPrice", { n: digestCoins() })}</span>{/if}
           </span>
           <button class="stale-dismiss" onclick={dropPastedPage} title={t("tut.pastedRemove")} aria-label={t("tut.pastedRemove")}>✕</button>
         </div>

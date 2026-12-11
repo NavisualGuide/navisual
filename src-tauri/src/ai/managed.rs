@@ -42,6 +42,10 @@ struct AccountState {
     /// silently kicks in, not to track billing state generally (coin_balance_micro
     /// already does that).
     tier_auto_selected: Option<(String, i64)>,
+    /// µ$ one part of a tutorial costs to read, from each paid response's
+    /// `X-Digest-Part-Price` (relay `digest.ts`, 2026-12-10). None = not seen yet; the panel
+    /// then shows its own constant.
+    digest_part_price: Option<i64>,
 }
 
 pub struct ManagedClient {
@@ -118,6 +122,10 @@ impl ManagedClient {
     /// no paid request has run this session).
     pub fn coin_balance_micro(&self) -> Option<i64> {
         self.account.lock().coin_balance_micro
+    }
+
+    pub fn digest_part_price_micro(&self) -> Option<i64> {
+        self.account.lock().digest_part_price
     }
 
     /// Record the billing tier the relay reported ("paid" ⇒ paid, anything else ⇒ free).
@@ -373,6 +381,11 @@ impl ManagedClient {
             .get("x-tier-auto-selected-price")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<i64>().ok());
+        let digest_price = resp
+            .headers()
+            .get("x-digest-part-price")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok());
 
         {
             let mut acct = self.account.lock();
@@ -381,6 +394,9 @@ impl ManagedClient {
             }
             if let Some(c) = coin_balance {
                 acct.coin_balance_micro = Some(c);
+            }
+            if let Some(p) = digest_price {
+                acct.digest_part_price = Some(p);
             }
             // The two balance headers are mutually exclusive per relay branch: handleFree
             // sends X-Free-Remaining, handlePaid sends X-Coin-Balance. Use whichever

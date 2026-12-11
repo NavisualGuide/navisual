@@ -203,6 +203,15 @@ impl AiRouter {
 
     /// µ$ coin balance from the relay's last paid request (None for non-managed
     /// or before any paid request this session).
+    /// µ$ a tutorial part costs to read, as the relay last said (`X-Digest-Part-Price`).
+    pub fn get_managed_digest_part_price(&self) -> Option<i64> {
+        if let Some(ApiClient::Managed(ref c)) = self.client {
+            c.digest_part_price_micro()
+        } else {
+            None
+        }
+    }
+
     pub fn get_managed_coin_balance(&self) -> Option<i64> {
         if let Some(ApiClient::Managed(ref c)) = self.client {
             c.coin_balance_micro()

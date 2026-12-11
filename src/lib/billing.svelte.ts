@@ -33,10 +33,11 @@ export const MICRO_PER_COIN = 5_000;
  *  drive the picker's hints and the per-tier counts below. */
 export const TIER_COINS: Record<string, number> = { free: 0, speed: 6, regular: 12, smart: 18 };
 
-/** Coins one part of a tutorial costs to read on a paid managed tier. Every tier's digest is
- *  requested on Regular (`tutorial::digest_tier`), and the relay bills it as one Regular
- *  request; per-part billing (plan section 7, 24 coins provisional) changes this with it. */
-export const DIGEST_PART_COINS = TIER_COINS.regular;
+/** Coins one part of a tutorial costs to read on a paid managed tier: the relay bills a digest
+ *  one part's price on any tier (relay `digest.ts`, 2026-12-10; 24 coins provisional). The
+ *  relay's `X-Digest-Part-Price` overrides this once a paid response has carried it
+ *  (`billing.digestPartCoins`), so a retune needs no release. */
+export const DIGEST_PART_COINS = 24;
 
 /** How many requests `coins` buys on each paid tier, formatted with `fmt`. "The faster
  *  models" read as Speed while the figure beside it was Regular's (2026-11-22), so every
@@ -54,6 +55,8 @@ class Billing {
   freeRemaining = $state<number | null>(null);
   /** Coin balance in µ$ (divide by MICRO_PER_COIN for coins); null = unknown. */
   coinBalanceMicro = $state<number | null>(null);
+  /** Coins a tutorial part costs, as the relay last said; null until it has. */
+  digestPartCoins = $state<number | null>(null);
   /**
    * Whether this is a paying customer. Derived ONLY from the relay-reported
    * account tier — never from free_remaining (a paid account with unused free

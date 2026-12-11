@@ -5822,6 +5822,9 @@ async fn guide_inner(
     if let Some(coins) = router.get_managed_coin_balance() {
         let _ = app.emit("coin_balance_update", coins);
     }
+    if let Some(price) = router.get_managed_digest_part_price() {
+        let _ = app.emit("digest_price_update", price);
+    }
     // One-shot: only present when THIS request billed real coins despite a
     // "Free" quality-tier preference (ran out mid-preference, silently fell
     // back to paid — reported live 2026-07-11, needed a user-visible notice).
@@ -7065,6 +7068,9 @@ async fn send_correction_inner(
     if let Some(coins) = router.get_managed_coin_balance() {
         let _ = app.emit("coin_balance_update", coins);
     }
+    if let Some(price) = router.get_managed_digest_part_price() {
+        let _ = app.emit("digest_price_update", price);
+    }
     if let Some((tier, price_micro)) = router.take_managed_tier_auto_selected() {
         let _ = app.emit("tier_auto_selected", (tier, price_micro));
     }
@@ -8307,6 +8313,13 @@ async fn watch_on_tutorial(app: AppHandle, state: State<'_, AppState>) -> Result
     let card = followed.card();
     session.tutorial = Some(followed);
     router.session_manager.save_session(None);
+    // Keep reading spent coins outside a guided turn, whose emits would otherwise carry them.
+    if let Some(coins) = router.get_managed_coin_balance() {
+        let _ = app.emit("coin_balance_update", coins);
+    }
+    if let Some(price) = router.get_managed_digest_part_price() {
+        let _ = app.emit("digest_price_update", price);
+    }
     Ok(WatchedOnReply { card, added: done.added, from_s: done.from_s, to_s: done.to_s, part: done.part })
 }
 
