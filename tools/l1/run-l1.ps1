@@ -73,7 +73,7 @@ New-Item -ItemType Directory -Force -Path $OutDir, $RunRoot | Out-Null
 
 $Roster = @{
     speed   = @{ provider = 'openai'; model = 'gpt-6-luna';       effort = ''; usdIn = 0.10; usdOut = 0.50 }
-    regular = @{ provider = 'gemini'; model = 'gemini-3.8-flash'; effort = 'low'; usdIn = 0.75; usdOut = 3.75 }
+    regular = @{ provider = 'gemini'; model = 'gemini-4-hydrogen'; effort = 'low'; usdIn = 1.50; usdOut = 7.50 }
     smart   = @{ provider = 'openai'; model = 'gpt-6.1-sol';      effort = ''; usdIn = 2.0; usdOut = 10.0 }
 }
 # What produced the run: the app's commit and the build it ran.
