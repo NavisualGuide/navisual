@@ -72,26 +72,52 @@ pub fn parse(args: &Value, offset_ms: u64, piece_ms: u64) -> Result<Option<Vec<S
     if args["speech"] == json!(false) && segments.is_empty() {
         return Ok(None);
     }
-    let mut out: Vec<Segment> = Vec::new();
-    for s in &segments {
-        let text = s["text"].as_str().unwrap_or("").trim().to_string();
-        if text.is_empty() {
-            continue;
-        }
-        let at = s["start"].as_str().and_then(parse_clock).or_else(|| s["start"].as_f64().map(|v| (v * 1000.0) as u64));
-        let Some(at) = at else { continue };
-        out.push(Segment { at_ms: offset_ms + at.min(piece_ms), text });
+    let said: Vec<(Option<u64>, String)> = segments
+        .iter()
+        .filter_map(|s| {
+            let text = s["text"].as_str().unwrap_or("").trim().to_string();
+            let at = s["start"].as_str().and_then(parse_clock).or_else(|| s["start"].as_f64().map(|v| (v * 1000.0) as u64));
+            (!text.is_empty()).then_some((at, text))
+        })
+        .collect();
+    if said.is_empty() && !segments.is_empty() {
+        bail!("no segment said anything");
     }
-    if out.is_empty() && !segments.is_empty() {
-        bail!("no segment had a time");
+    // The words count more than their times: a segment with none takes the one before's (the
+    // piece's start for the first), and with none at all they are spread over the piece in order.
+    // omni-flash gave none once (2026-12-11, a cloud desktop in Chengdu), and the narration was lost.
+    let timed = said.iter().filter(|(at, _)| at.is_some()).count();
+    if timed < said.len() {
+        log::info!("[tutorial] transcript: {} of {} segments had no time; placed in order", said.len() - timed, said.len());
     }
+    let n = said.len() as u64;
+    let mut last = 0;
+    let mut out: Vec<Segment> = said
+        .into_iter()
+        .enumerate()
+        .map(|(i, (at, text))| {
+            let at = match at {
+                Some(at) => at.min(piece_ms),
+                None if timed == 0 => piece_ms * i as u64 / n,
+                None => last,
+            };
+            last = at;
+            Segment { at_ms: offset_ms + at, text }
+        })
+        .collect();
     out.sort_by_key(|s| s.at_ms);
     Ok(Some(out))
 }
 
 /// `m:ss`, `h:mm:ss` or seconds, with or without a fraction, as ms.
 pub(super) fn parse_clock(s: &str) -> Option<u64> {
-    let s = s.trim().trim_start_matches('[').trim_end_matches(']');
+    // The time a model writes first: "0:05" out of "0:05-0:10", "5s" or "0:05秒".
+    let s = s.trim().trim_start_matches('[');
+    let s = &s[..s.find(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.')).unwrap_or(s.len())];
+    let s = s.trim_end_matches(['.', ':']);
+    if s.is_empty() {
+        return None;
+    }
     let mut total = 0.0f64;
     for part in s.split(':') {
         total = total * 60.0 + part.trim().parse::<f64>().ok()?;
@@ -195,7 +221,26 @@ mod tests {
         assert_eq!(s.iter().map(|s| s.at_ms).collect::<Vec<_>>(), vec![605_000, 640_000, 1_200_000]);
         assert_eq!(s[0].text, "Draw a circle.");
         assert_eq!(parse(&json!({"speech": false, "segments": []}), 0, 1).unwrap(), None);
-        assert!(parse(&json!({"speech": true, "segments": [{"start": "x", "text": "a"}]}), 0, 1).is_err());
+        assert!(parse(&json!({"speech": true, "segments": [{"start": "0:01", "text": " "}]}), 0, 1).is_err());
+        assert_eq!(parse_clock("0:05-0:10"), Some(5_000));
+        assert_eq!(parse_clock("5s"), Some(5_000));
+        assert_eq!(parse_clock("0:05秒"), Some(5_000));
+        assert_eq!(parse_clock("00:00:05,200"), Some(5_000));
+        assert_eq!(parse_clock(""), None);
+    }
+
+    #[test]
+    fn words_without_times_are_kept_in_order() {
+        // None has a time: spread over the piece.
+        let args = json!({"speech": true, "segments": [{"text": "Open Excel."}, {"start": "soon", "text": "Click Insert."}]});
+        let s = parse(&args, 60_000, 66_000).unwrap().unwrap();
+        assert_eq!(s.iter().map(|s| (s.at_ms, s.text.as_str())).collect::<Vec<_>>(), vec![(60_000, "Open Excel."), (93_000, "Click Insert.")]);
+        // Some have one: the untimed takes the one before's.
+        let args = json!({"speech": true, "segments": [
+            {"start": "0:10", "text": "a"}, {"text": "b"}, {"start": "0:20", "text": "c"}
+        ]});
+        let s = parse(&args, 0, 60_000).unwrap().unwrap();
+        assert_eq!(s.iter().map(|s| (s.at_ms, s.text.as_str())).collect::<Vec<_>>(), vec![(10_000, "a"), (10_000, "b"), (20_000, "c")]);
     }
 
     #[test]

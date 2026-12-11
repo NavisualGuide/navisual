@@ -38,6 +38,10 @@ const PICTURE_WAIT: Duration = Duration::from_secs(10);
 const SOME_TEXT: usize = 200;
 /// How long a verification page may stay up before the view gives up on it.
 const VERIFY_WAIT: Duration = Duration::from_secs(8);
+/// A view that has not answered once by now was never made: on a Chengdu cloud desktop
+/// (2026-12-11) WebView2 refused it at once (0x80010108, logged by Tauri, not returned by
+/// `build`), and the user waited the whole deadline for nothing.
+const NO_ANSWER: Duration = Duration::from_secs(8);
 
 /// What the page looks like now: its load state, how much text it shows, where it ended up, its
 /// title and its HTTP status.
@@ -125,7 +129,15 @@ pub async fn read(app: &AppHandle, address: &str) -> Result<(TutorialDoc, HashMa
                     _ => {}
                 }
             }
-            Err(e) => log::debug!("[tutorial] hidden reader probe: {e}"),
+            Err(e) => {
+                log::debug!("[tutorial] hidden reader probe: {e}");
+                if seen.is_none() && started.elapsed() > NO_ANSWER {
+                    return Err(ReadError::Unreachable(format!(
+                        "browser view never answered in {} ms: {e}",
+                        started.elapsed().as_millis()
+                    )));
+                }
+            }
         }
         if started.elapsed() > DEADLINE {
             break;

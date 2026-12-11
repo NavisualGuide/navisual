@@ -378,6 +378,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   // A page pasted into the task box (plan 4.2) or a file attached with 📎 or dropped on the
   // panel (plan 4.3), held by the backend until the message goes. `file` is set for a file.
   let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number; browser: boolean; video_note: string | null; video_first_min: number | null; video_s: number | null } | null>(null);
+  // The attachment a message took, until its answer comes back (`sendGuide`).
+  let pastedSending: typeof pastedPage = null;
   /// The site of the page open in the target window when it is a browser (plan 3.4): the panel
   /// offers to follow it. Checked when the target changes and when the panel takes focus.
   let browserOffer = $state<string | null>(null);
@@ -3646,6 +3648,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     isOverlayCleared = false;
     const pasted = pastedPage;
     pastedPage = null; // the backend takes it with this message
+    pastedSending = pasted;
     const taskText = task.trim() || t("tut.pastedDefaultTask");
     task = "";
     lastRequestHint = taskText;
@@ -3797,9 +3800,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       logged = true;
       if (token !== requestToken) return;
       if (res.chat_thumb_b64) attachThumb(userEntryId, res.chat_thumb_b64, res.request_id);
+      const sending = pastedSending;
+      pastedSending = null;
       if (!res.ok) {
         phase = prevPhase;
         lastRequestFailed = true;
+        // Refused before anything was sent (no request id): the backend kept the attachment, so
+        // its chip comes back with the restored text.
+        if (sending && res.request_id == null) pastedPage = sending;
         if (res.no_target) {
           // The task text is restored just below, so re-running guide() picks it up.
           offerScreenInstead(() => guide());
@@ -3811,6 +3819,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       }
       applyResponse(res, 0, token);
     } catch (e) {
+      pastedSending = null;
       tutorialReading = false;
       stopTimer();
       if (!logged) logRequest(taskText, null);

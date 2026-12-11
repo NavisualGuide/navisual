@@ -4972,14 +4972,18 @@ async fn guide_inner(
     // continuation with no typed text (Next, Autopilot) never reads one.
     // A page the user pasted (plan 4.2) goes with the message it was pasted into, and stands in
     // for any address the message names: the user chose this page and has already seen it.
-    let pasted = (!task.is_empty() && !is_next_requery).then(|| state.pasted_page.lock().take()).flatten();
-    let tutorial_fetch = if let Some(doc) = pasted {
-        log::info!("[tutorial] the attached {:?} goes with this request", doc.doc.source.title);
-        let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "reading" }));
-        Some(tutorial::Reading(tokio::spawn(async move {
-            let url = doc.doc.source.url.clone();
-            (url, Ok(tutorial::read_attached(doc).await))
-        })))
+    // It leaves the panel only once the screen is captured: a request refused before that (the
+    // pinned window minimized or gone, nothing to capture) puts it back, so a two-minute video
+    // read is not lost with it (seen on 2026-12-11, darktable on a cloud desktop).
+    let mut pasted = (!task.is_empty() && !is_next_requery).then(|| state.pasted_page.lock().take()).flatten();
+    let put_back = |p: Option<tutorial::Attached>| {
+        if let Some(p) = p {
+            log::info!("[tutorial] the attached {:?} stays attached: nothing was sent", p.doc.source.title);
+            *state.pasted_page.lock() = Some(p);
+        }
+    };
+    let mut tutorial_fetch = if pasted.is_some() {
+        None
     } else {
         (!task.is_empty() && !is_next_requery)
             .then(|| tutorial::entry::find_urls(&task).into_iter().next())
@@ -5155,6 +5159,7 @@ async fn guide_inner(
                         // window is simply whatever was last in front.
                         if is_pinned { "The pinned app" } else { "The target app" }.to_string()
                     });
+                put_back(pasted.take());
                 return Ok(GuideResponse {
         last_click: None,
                     goal: session_goal(&state),
@@ -5391,6 +5396,7 @@ async fn guide_inner(
                     "a target was found but the capture or encode failed"
                 }
             );
+            put_back(pasted.take());
             return Ok(GuideResponse {
         last_click: None,
                 goal: session_goal(&state),
@@ -5434,6 +5440,15 @@ async fn guide_inner(
             });
         }
     };
+    // The screen is in hand, so the attached tutorial goes now.
+    if let Some(doc) = pasted.take() {
+        log::info!("[tutorial] the attached {:?} goes with this request", doc.doc.source.title);
+        let _ = app.emit("tutorial_stage", serde_json::json!({ "stage": "reading" }));
+        tutorial_fetch = Some(tutorial::Reading(tokio::spawn(async move {
+            let url = doc.doc.source.url.clone();
+            (url, Ok(tutorial::read_attached(doc).await))
+        })));
+    }
 
     // Finish the frame captured above WHILE THE AI IS THINKING. Only the encode is
     // left here (~355 ms); the pixels are already read, so nothing downstream — the
