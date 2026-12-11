@@ -750,6 +750,11 @@ unsafe extern "system" fn settle_timer_proc(_hwnd: HWND, _msg: u32, id: usize, _
 /// `moved || resized` and emits whenever `should_show` holds, regardless. Normal
 /// WinEvent-driven calls pass `force: false`, preserving the original "only emit when
 /// something visually relevant changed" behaviour.
+/// The last tracked window `recompute` logged as gone (`GetWindowRect` failed), so it is logged
+/// once rather than on every event until the next pointer.
+#[cfg(windows)]
+static GONE_LOGGED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
 #[cfg(windows)]
 unsafe fn recompute(force: bool) {
     // Widen logging to cover natural (non-forced) calls too, for a while after a real
@@ -792,11 +797,14 @@ unsafe fn recompute(force: bool) {
 
     let mut wr = RECT::default();
     if GetWindowRect(hwnd, &mut wr).is_err() {
-        // Window gone — hide the pointer if it was showing. Always logged (not gated) —
-        // this is rare enough that it's never hot-path noise, and it's exactly the kind of
-        // fact ("the tracked hwnd itself disappeared") that would otherwise need its own
-        // special-cased gate to catch during a long unlogged stretch.
-        log::info!("recompute(force={force}): GetWindowRect failed for target hwnd {:#x} — treating as gone", s.hwnd);
+        // Window gone — hide the pointer if it was showing. Logged once per window, not
+        // gated by the display-change window: the fact ("the tracked hwnd itself
+        // disappeared") matters during a long unlogged stretch, but every later event
+        // asks again until the next pointer, and the founder's test of 2026-12-11 logged
+        // it 2,121 times over five closed dialogs (671 for one).
+        if GONE_LOGGED.swap(s.hwnd, std::sync::atomic::Ordering::Relaxed) != s.hwnd {
+            log::info!("recompute(force={force}): GetWindowRect failed for target hwnd {:#x} — treating as gone (logged once for this window)", s.hwnd);
+        }
         if s.shown {
             if let Ok(u) = overlay::make_update(OverlayKind::None, None, None) {
                 let _ = overlay::emit_update(&s.app, u);
