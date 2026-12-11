@@ -34,6 +34,10 @@ pub struct BalanceResponse {
     /// error that costs them their balance.
     #[serde(default)]
     pub promo_coins_granted: u32,
+    /// The relay routes this connection the mainland's way (relay `video.ts`): a video's frames
+    /// are read here there. Absent from an older relay: false.
+    #[serde(default)]
+    pub mainland: bool,
     /// The offer to advertise to someone who has not signed up, or `None` when no
     /// campaign is live. Deliberately server-supplied: the amount is tunable with a
     /// single UPDATE, so a number compiled into the app would start lying the first

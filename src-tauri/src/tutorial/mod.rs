@@ -95,6 +95,9 @@ pub struct ReadPage {
     pub more: Option<route::More>,
     /// A video file sent whole to the model ([`InlineVideo`]).
     pub inline: Option<InlineVideo>,
+    /// A video file's stretch taken in by this request, in seconds: on managed the relay charges
+    /// its minutes (relay `video.ts`; [`video_tool`] for the frames' digest). None for a page.
+    pub video_s: Option<u64>,
 }
 
 /// A video file's stretch sent whole to a model that watches video (plan 4.4; the founder's
@@ -162,6 +165,7 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
             pictures: Default::default(),
             more: None,
             inline: None,
+            video_s: None,
         });
     }
     #[allow(unused_mut)]
@@ -218,6 +222,7 @@ pub async fn read_page(address: &str, app: Option<&tauri::AppHandle>) -> Result<
         pictures,
         more: None,
         inline: None,
+        video_s: None,
     })
 }
 
@@ -233,6 +238,8 @@ pub struct Attached {
     pub more: Option<route::More>,
     /// A video file sent whole ([`InlineVideo`]).
     pub inline: Option<InlineVideo>,
+    /// A video file's stretch, in seconds ([`ReadPage::video_s`]).
+    pub video_s: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -310,6 +317,7 @@ pub fn finish_video(name: &str, read: VideoRead, heard: &transcribe::Heard) -> A
         transcribe::Heard::Said { lang: Some(l), .. } if l.starts_with("zh") || l.starts_with("ja") => Some("中文"),
         _ => None,
     };
+    let (start_ms, end_ms_read, length_ms) = read.stretch();
     let read_pictures = video::pictures(&read.video, read.first_picture, hint);
     let mut doc = video::doc(name, &read.video, read.first_picture, heard);
     doc.source.url = file::address_of(name);
@@ -322,6 +330,7 @@ pub fn finish_video(name: &str, read: VideoRead, heard: &transcribe::Heard) -> A
             name: name.to_string(),
             next_ms: end_ms,
             next_picture: read.first_picture + read.video.kept.len(),
+            length_ms,
         },
     });
     Attached {
@@ -330,6 +339,7 @@ pub fn finish_video(name: &str, read: VideoRead, heard: &transcribe::Heard) -> A
         prepared: Some(images::Pictures { read: read_pictures, skipped: Vec::new() }),
         more,
         inline: None,
+        video_s: Some(end_ms_read.saturating_sub(start_ms).div_ceil(1000)),
     }
 }
 
@@ -375,11 +385,11 @@ pub fn inline_video(
     let as_it_is = measured
         && match watcher {
             VideoWatcher::Qwen => from_ms == 0 && size <= MAX_INLINE_BYTES && length_ms.is_some_and(|l| l <= window),
-            VideoWatcher::Gemini => size <= GEMINI_AS_IS_BYTES && length_ms.is_some_and(|l| l > from_ms),
+            VideoWatcher::Gemini | VideoWatcher::Relay => size <= GEMINI_AS_IS_BYTES && length_ms.is_some_and(|l| l > from_ms),
         };
     let (ladder, fits): (&[(u32, u32)], usize) = match watcher {
         VideoWatcher::Qwen => (&[(1280, 50), (960, 35)], MAX_INLINE_BYTES),
-        VideoWatcher::Gemini => (&[(1280, 50)], usize::MAX),
+        VideoWatcher::Gemini | VideoWatcher::Relay => (&[(1280, 50)], usize::MAX),
     };
     let (bytes, mime, to_ms, cut) = if as_it_is {
         let length = length_ms.unwrap_or(0);
@@ -422,7 +432,7 @@ pub fn inline_video(
     };
     let more = cut.then(|| route::More {
         watched_s: to_ms / 1000,
-        from: route::MoreFrom::File { path: Some(path.to_path_buf()), name: name.clone(), next_ms: to_ms, next_picture: 1 },
+        from: route::MoreFrom::File { path: Some(path.to_path_buf()), name: name.clone(), next_ms: to_ms, next_picture: 1, length_ms },
     });
     let len = bytes.len();
     let video = InlineVideo {
@@ -442,10 +452,13 @@ pub fn inline_video(
 /// The part of a request that carries a video sent whole: a data URL for Qwen; for Gemini the
 /// file uploaded to Google and processed, named with the stretch to watch when it went as it is,
 /// and deleted once the request is done (the guard, however the request ends). `files` is the
-/// Gemini key's File API, taken from the router so the upload holds no lock.
+/// Gemini key's File API, taken from the router so the upload holds no lock. On managed
+/// (`relay`, a copy of the managed client) the relay opens the upload and deletes the file once
+/// it is watched (relay `video.ts`); its refusal is a code (`video_mainland`, ...).
 pub async fn video_part(
     v: &InlineVideo,
     files: Option<crate::ai::gemini::GeminiFiles>,
+    relay: Option<crate::ai::managed::ManagedClient>,
 ) -> anyhow::Result<(serde_json::Value, Option<crate::ai::gemini::FileGuard>)> {
     use base64::Engine as _;
     use serde_json::json;
@@ -476,7 +489,38 @@ pub async fn video_part(
             }
             Ok((json!({"type": "file_data", "file_data": file}), Some(guard)))
         }
+        crate::ai::router::VideoWatcher::Relay => {
+            let relay = relay.ok_or_else(|| anyhow::anyhow!("no managed session to upload the video with"))?;
+            let started = std::time::Instant::now();
+            let seconds = v.to_ms.saturating_sub(v.from_ms).div_ceil(1000);
+            let (address, _) = relay.video_upload(v.bytes, &v.mime, seconds).await?;
+            let up = crate::ai::gemini::upload_to(&address, v.data.to_vec(), &v.mime).await?;
+            log::info!(
+                "[tutorial] video {:?} uploaded to Google on the relay's upload: {} KB in {} ms; the relay checks it is ready",
+                v.name,
+                v.bytes / 1024,
+                started.elapsed().as_millis()
+            );
+            let mut file = json!({"uri": up.uri, "mime": up.mime});
+            if !v.compressed {
+                if v.from_ms > 0 {
+                    file["start_s"] = json!(v.from_ms / 1000);
+                }
+                file["end_s"] = json!(v.to_ms.div_ceil(1000));
+            }
+            Ok((json!({"type": "file_data", "file_data": file}), None))
+        }
     }
+}
+
+/// The digest's tool, saying how long the video whose frames it reads is when the relay charges
+/// by the minute (managed; relay `video.ts`). The managed client moves it onto the request.
+pub fn video_tool(video_s: Option<u64>, managed: bool) -> serde_json::Value {
+    let mut tool = digest::tool();
+    if let (Some(s), true) = (video_s, managed) {
+        tool["video_seconds"] = serde_json::json!(s);
+    }
+    tool
 }
 
 /// What a video sent whole stands as before the request: its name and length. The model reads
@@ -521,7 +565,8 @@ pub async fn read_video_file(
                     started.elapsed().as_millis()
                 );
                 let doc = inline_doc(&v);
-                return Ok((Attached { doc, taken: Default::default(), prepared: None, more, inline: Some(v) }, None));
+                let video_s = Some(v.to_ms.saturating_sub(v.from_ms).div_ceil(1000));
+                return Ok((Attached { doc, taken: Default::default(), prepared: None, more, inline: Some(v), video_s }, None));
             }
             Ok(Err(e)) if e.is::<Cancelled>() => return Err("video_cancelled"),
             Ok(Err(e)) => log::info!("[tutorial] video {name:?} not sent whole ({e:#}); its frames are read instead"),
@@ -568,7 +613,7 @@ pub async fn read_video_file(
 
 /// An attached tutorial: already converted, so only its pictures are read.
 pub async fn read_attached(a: Attached) -> ReadPage {
-    let Attached { doc, taken, prepared, more, inline } = a;
+    let Attached { doc, taken, prepared, more, inline, video_s } = a;
     #[cfg(windows)]
     let pictures = {
         let started = std::time::Instant::now();
@@ -595,6 +640,7 @@ pub async fn read_attached(a: Attached) -> ReadPage {
         pictures,
         more,
         inline,
+        video_s,
     }
 }
 
@@ -701,21 +747,29 @@ pub async fn first_turn_block(
         // Says which model digests: on BYOK it is the user's own, paid by them.
         log::info!("[tutorial] digest by {} {}", router.config.api_provider, router.active_model());
     }
-    // A YouTube video is watched by Gemini from its address (plan 4.4): BYOK Gemini only, since
-    // no other model takes a video address and the relay does not pass one on yet.
+    // A YouTube video is watched by Gemini from its address (plan 4.4): BYOK Gemini, or managed
+    // through the relay (relay `video.ts`, 2026-12-11) outside the mainland. No other model takes
+    // a video address.
     let youtube = watch::youtube_address(url);
-    if youtube.is_some() && router.gemini().is_none() {
+    let relay_watches = router.video_watcher() == Some(crate::ai::router::VideoWatcher::Relay);
+    if youtube.is_some() && router.gemini().is_none() && !relay_watches {
+        if managed && router.managed_mainland {
+            log::info!("[tutorial] YouTube on the mainland's way: the relay offers no Gemini there; guided by the screen");
+            return (String::new(), None, Outcome::YoutubeMainland);
+        }
         log::info!("[tutorial] YouTube needs BYOK Gemini; provider is {}, guided by the screen", router.config.api_provider);
         return (String::new(), None, Outcome::YoutubeNeedsGemini);
     }
     // The videos Gemini watches: the YouTube address, or the ones a page plays, in page order,
     // until `WATCH_BUDGET_S` of them is taken (the founder, 2026-12-08); the card offers the rest.
-    // Any other provider reads a page alone (the text usually says what its videos show).
+    // Any other provider reads a page alone (the text usually says what its videos show), and so
+    // does managed: a page's part is priced by the part, a video by the minute, and one request
+    // is not both.
     let videos: Vec<String> = match &youtube {
         Some(v) => vec![v.clone()],
         None => page.doc.videos().map(str::to_string).collect(),
     };
-    let watches = !videos.is_empty() && router.gemini().is_some();
+    let watches = !videos.is_empty() && (router.gemini().is_some() || (youtube.is_some() && relay_watches));
     let (mut clips, mut parts, mut next) = (Vec::new(), Vec::new(), None);
     if watches {
         clips = watch::clips(&videos).await;
@@ -743,10 +797,19 @@ pub async fn first_turn_block(
     let (video, _upload) = match &page.inline {
         Some(v) => {
             log::info!("[tutorial] video {:?} watched whole by {} ({} KB)", v.name, router.active_model(), v.bytes / 1024);
-            match video_part(v, router.gemini().map(|g| g.files())).await {
+            let relay = if v.watcher == crate::ai::router::VideoWatcher::Relay { router.managed_for_video().await.ok().flatten() } else { None };
+            match video_part(v, router.gemini().map(|g| g.files()), relay).await {
                 Ok((part, up)) => (Some(part), up),
                 Err(e) => {
                     log::warn!("[tutorial] video {:?} could not be sent whole: {e:#}", v.name);
+                    // Learned late (the balance had not said): the frames are read next time.
+                    if format!("{e:#}") == "video_mainland" {
+                        router.managed_mainland = true;
+                        return (String::new(), None, Outcome::VideoMainland);
+                    }
+                    if format!("{e:#}") == "insufficient_coins" {
+                        return (String::new(), None, Outcome::VideoNeedsCoins);
+                    }
                     return (stopgap_prompt(&page.doc), None, Outcome::NotDigested);
                 }
             }
@@ -779,7 +842,12 @@ pub async fn first_turn_block(
     let text_messages = || if long { digest::part_messages(&page.doc, &part_pictures, 0, &pieces) } else { digest::messages(&page.doc, &pictures) };
     let messages = match (&page.inline, &youtube) {
         (Some(v), _) => watch::inline_messages(v, video.clone().expect("made above")),
-        (None, Some(v)) => watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
+        // Watched to where the video ends when YouTube said, not to the budget: on managed the
+        // relay charges the stretch's minutes.
+        (None, Some(v)) => watch::with_stretch(
+            watch::messages(page.doc.source.title.as_deref().unwrap_or("YouTube video"), None, v, None, None),
+            parts.first().map(|p| p.to_s),
+        ),
         (None, None) if watches => watch::with_embedded(text_messages(), &parts),
         (None, None) => text_messages(),
     };
@@ -794,9 +862,11 @@ pub async fn first_turn_block(
         }),
         None => page.more.clone(),
     };
+    // A video's frames are charged by its minutes on managed (relay `video.ts`).
+    let tool = if page.inline.is_none() && youtube.is_none() { video_tool(page.video_s, managed) } else { digest::tool() };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
-        let sent = router.send_tool_request(messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
+        let sent = router.send_tool_request(messages.clone(), tool.clone(), digest::MAX_TOKENS, tier).await;
         let ms = started.elapsed().as_millis();
         match sent {
             Ok((args, _, _)) => {
@@ -846,6 +916,17 @@ platform {:?}, {} ms (attempt {attempt})",
                 // Asking again with a refused key only fails again.
                 if format!("{e:#}").contains(" API error (401") && router.config.api_provider != "managed" {
                     return (String::new(), None, Outcome::KeyRejected);
+                }
+                // A video the relay refused: asking again is refused the same way.
+                match format!("{e:#}").as_str() {
+                    "video_mainland" if youtube.is_some() => {
+                        router.managed_mainland = true;
+                        return (String::new(), None, Outcome::YoutubeMainland);
+                    }
+                    "insufficient_coins" if youtube.is_some() || page.video_s.is_some() => {
+                        return (String::new(), None, Outcome::VideoNeedsCoins);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -919,6 +1000,9 @@ pub async fn watch_on(
     let mut inline_made: Option<(InlineVideo, Option<route::More>)> = None;
     // A later clip made smaller has its own clock from 0:00; its steps' times move by its start.
     let mut shift_s = 0u32;
+    // A video file's next stretch read from its frames: its seconds, charged by the minute on
+    // managed (`video_tool`).
+    let mut frames_s = None;
     // An upload is deleted when this goes.
     let mut _upload = None;
     let mut part = None;
@@ -940,8 +1024,15 @@ pub async fn watch_on(
             (messages, Some(kept.0.clone()), after, 0)
         }
         route::MoreFrom::Watch { videos, next } => {
-            if router.lock().await.gemini().is_none() {
-                return Err("tutorial_youtube_needs_gemini");
+            {
+                let r = router.lock().await;
+                if r.gemini().is_none() && r.video_watcher() != Some(crate::ai::router::VideoWatcher::Relay) {
+                    return Err(if r.config.api_provider == "managed" && r.managed_mainland {
+                        "tutorial_youtube_mainland"
+                    } else {
+                        "tutorial_youtube_needs_gemini"
+                    });
+                }
             }
             let (parts, after) = watch::plan(videos, *next, watch::WATCH_BUDGET_S);
             let _ = &progress;
@@ -964,11 +1055,26 @@ pub async fn watch_on(
             if v.compressed {
                 shift_s = (v.from_ms / 1000) as u32;
             }
-            let files = router.lock().await.gemini().map(|g| g.files());
-            let (part, up) = video_part(&v, files).await.map_err(|e| {
-                log::warn!("[tutorial] watching on: {:?} could not be sent whole: {e:#}", v.name);
-                "tutorial_more_failed"
-            })?;
+            let (files, relay) = {
+                let mut r = router.lock().await;
+                let relay = if v.watcher == crate::ai::router::VideoWatcher::Relay { r.managed_for_video().await.ok().flatten() } else { None };
+                (r.gemini().map(|g| g.files()), relay)
+            };
+            let sent = video_part(&v, files, relay).await;
+            let (part, up) = match sent {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("[tutorial] watching on: {:?} could not be sent whole: {e:#}", v.name);
+                    return Err(match format!("{e:#}").as_str() {
+                        "video_mainland" => {
+                            router.lock().await.managed_mainland = true;
+                            "tutorial_video_mainland"
+                        }
+                        "insufficient_coins" => "tutorial_video_needs_coins",
+                        _ => "tutorial_more_failed",
+                    });
+                }
+            };
             _upload = up;
             let watched = v.to_ms / 1000;
             let next = after.map(|mut m| {
@@ -978,7 +1084,7 @@ pub async fn watch_on(
             (watch::continued(&followed.digest.title, &so_far, last, watch::inline_parts(&v, part).to_vec()), None, next, watched)
         }
         #[cfg(windows)]
-        route::MoreFrom::File { path: Some(path), name, next_ms, next_picture } => {
+        route::MoreFrom::File { path: Some(path), name, next_ms, next_picture, .. } => {
             let (p, from, first, pr) = (path.clone(), *next_ms, *next_picture, progress.clone());
             let started = std::time::Instant::now();
             let read = tokio::task::spawn_blocking(move || read_video(&p, from, first, &*pr))
@@ -992,6 +1098,7 @@ pub async fn watch_on(
                     "video_unreadable"
                 })?;
             let (start, end, length) = read.stretch();
+            frames_s = Some(end.saturating_sub(start).div_ceil(1000));
             log::info!("[tutorial] watching on: {name:?} {start}-{end} ms of {length:?}, {} ms to read", started.elapsed().as_millis());
             let heard = hear_video(router, &read).await;
             let n = name.clone();
@@ -1007,15 +1114,17 @@ pub async fn watch_on(
         }
         _ => return Err("tutorial_more_none"),
     };
-    let tier = {
+    let (tier, managed) = {
         let r = router.lock().await;
-        if r.config.api_provider == "managed" { digest_tier(&r.config.managed_tier) } else { None }
+        let managed = r.config.api_provider == "managed";
+        (if managed { digest_tier(&r.config.managed_tier) } else { None }, managed)
     };
+    let tool = video_tool(frames_s, managed);
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
         // Not under the router's lock: a part can take a minute, and Next and a new request
         // need the router meanwhile (`send_tool_unlocked`).
-        let sent = crate::ai::router::send_tool_unlocked(router, messages.clone(), digest::tool(), digest::MAX_TOKENS, tier).await;
+        let sent = crate::ai::router::send_tool_unlocked(router, messages.clone(), tool.clone(), digest::MAX_TOKENS, tier).await;
         let ms = started.elapsed().as_millis();
         match sent {
             Ok((args, _, _)) => {
@@ -1052,7 +1161,18 @@ pub async fn watch_on(
                 followed.more = next;
                 return Ok(WatchedOn { added, from_s: more.watched_s, to_s, page, part });
             }
-            Err(e) => log::warn!("[tutorial] watching on failed after {ms} ms (attempt {attempt}): {e:#}"),
+            Err(e) => {
+                log::warn!("[tutorial] watching on failed after {ms} ms (attempt {attempt}): {e:#}");
+                // A video the relay refused: asking again is refused the same way.
+                match format!("{e:#}").as_str() {
+                    "video_mainland" => {
+                        router.lock().await.managed_mainland = true;
+                        return Err("tutorial_youtube_mainland");
+                    }
+                    "insufficient_coins" if part.is_none() => return Err("tutorial_video_needs_coins"),
+                    _ => {}
+                }
+            }
         }
     }
     Err("tutorial_more_failed")
@@ -1072,6 +1192,13 @@ pub enum Outcome {
     YoutubeNeedsGemini,
     /// A video file made to send whole, and the provider changed before it went: not sent.
     VideoModelChanged,
+    /// YouTube on managed from the mainland: the relay offers no Gemini there (relay `video.ts`).
+    YoutubeMainland,
+    /// A video file made to upload on managed, refused because the connection takes the mainland's
+    /// way, which the app learned only then: the panel asks to attach it again (its frames are read).
+    VideoMainland,
+    /// A video on managed without the coins for its minutes (or signed out): not read.
+    VideoNeedsCoins,
     /// The provider refused the BYOK key: no note, since the request that follows fails the same
     /// way and the panel says what to do (`byok_key_rejected`). Said once, not as "not digested,
     /// the page text went instead" -- a video has no page text (2026-12-09).
@@ -1086,6 +1213,9 @@ impl Outcome {
             Outcome::NotDigested => "tutorial_not_digested",
             Outcome::YoutubeNeedsGemini => "tutorial_youtube_needs_gemini",
             Outcome::VideoModelChanged => "tutorial_video_model_changed",
+            Outcome::YoutubeMainland => "tutorial_youtube_mainland",
+            Outcome::VideoMainland => "tutorial_video_mainland",
+            Outcome::VideoNeedsCoins => "tutorial_video_needs_coins",
             Outcome::KeyRejected => "tutorial_key_rejected",
         }
     }
@@ -1324,6 +1454,24 @@ mod tests {
         assert_eq!(digest_tier("speed"), Some("regular"));
         // The Free preference keeps its free requests.
         assert_eq!(digest_tier("free"), None);
+    }
+
+    #[test]
+    fn a_videos_frames_say_its_length_on_managed_only() {
+        assert_eq!(video_tool(Some(67), true)["video_seconds"], 67);
+        assert!(video_tool(Some(67), false).get("video_seconds").is_none());
+        assert!(video_tool(None, true).get("video_seconds").is_none());
+        assert_eq!(video_tool(Some(67), true)["function"]["name"], digest::tool()["function"]["name"]);
+    }
+
+    #[test]
+    fn a_youtube_stretch_ends_where_the_video_does() {
+        let m = watch::messages("t", None, "https://www.youtube.com/watch?v=rZKBgV9a41A", None, None);
+        assert_eq!(m[1]["content"][1]["file_data"]["end_s"], watch::WATCH_BUDGET_S);
+        let m = watch::with_stretch(m, Some(120));
+        assert_eq!(m[1]["content"][1]["file_data"]["end_s"], 120);
+        let unknown = watch::with_stretch(watch::messages("t", None, "u", None, None), None);
+        assert_eq!(unknown[1]["content"][1]["file_data"]["end_s"], watch::WATCH_BUDGET_S);
     }
 
     #[test]

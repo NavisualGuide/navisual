@@ -5855,6 +5855,9 @@ async fn guide_inner(
     if let Some(price) = router.get_managed_digest_part_price() {
         let _ = app.emit("digest_price_update", price);
     }
+    if let Some(price) = router.get_managed_video_minute_price() {
+        let _ = app.emit("video_price_update", price);
+    }
     // One-shot: only present when THIS request billed real coins despite a
     // "Free" quality-tier preference (ran out mid-preference, silently fell
     // back to paid — reported live 2026-07-11, needed a user-visible notice).
@@ -7110,6 +7113,9 @@ async fn send_correction_inner(
     if let Some(price) = router.get_managed_digest_part_price() {
         let _ = app.emit("digest_price_update", price);
     }
+    if let Some(price) = router.get_managed_video_minute_price() {
+        let _ = app.emit("video_price_update", price);
+    }
     if let Some((tier, price_micro)) = router.take_managed_tier_auto_selected() {
         let _ = app.emit("tier_auto_selected", (tier, price_micro));
     }
@@ -7942,22 +7948,38 @@ struct TutorialEntry {
     /// user's own network, a download, a document file).
     entry: &'static str,
     host: String,
+    /// A YouTube video on managed: the seconds the first request watches (its length up to 15
+    /// minutes; 15 when YouTube did not say), for the price the panel asks with.
+    video_s: Option<u64>,
 }
 
 /// What a new task's first web address will get, so the panel can ask before anything is sent
 /// (plan 3.5: asking first saves a request, and the first step never comes before the tutorial).
 /// None when the task names no address.
 #[tauri::command]
-fn tutorial_entry(task: String) -> Option<TutorialEntry> {
-    let url = tutorial::entry::find_urls(&task).into_iter().next()?;
-    let host = url::Url::parse(&url).ok()?.host_str()?.trim_start_matches("www.").to_string();
+async fn tutorial_entry(state: State<'_, AppState>, task: String) -> Result<Option<TutorialEntry>, String> {
+    let Some(url) = tutorial::entry::find_urls(&task).into_iter().next() else { return Ok(None) };
+    let Some(host) = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string())) else {
+        return Ok(None);
+    };
     let entry = match tutorial::entry::classify(&url) {
         tutorial::entry::Entry::Read => "read",
         tutorial::entry::Entry::Ask if ask_answers_yes() => "read",
         tutorial::entry::Entry::Ask => "ask",
         tutorial::entry::Entry::Skip(_) => "skip",
     };
-    Some(TutorialEntry { entry, host })
+    // Its length from YouTube's page (no cookies), as reading it would ask anyway; managed only,
+    // where the price depends on it.
+    let managed = state.ai_router.lock().await.config.api_provider == "managed";
+    let video_s = match tutorial::watch::youtube_address(&url) {
+        Some(v) if managed && entry != "skip" => {
+            let clips = tutorial::watch::clips(&[v]).await;
+            let budget = tutorial::watch::WATCH_BUDGET_S;
+            Some(clips.first().and_then(|c| c.length_s).map(|l| l.min(budget)).unwrap_or(budget))
+        }
+        _ => None,
+    };
+    Ok(Some(TutorialEntry { entry, host, video_s }))
 }
 
 #[derive(serde::Serialize)]
@@ -7978,6 +8000,9 @@ struct PastedPage {
     /// the card's "keep watching". The chip says so, since the percent shown while attaching is
     /// only the preparing (the founder read 100% as the whole video, 2026-12-09).
     video_first_min: Option<u64>,
+    /// A video's stretch taken in when the request goes, in seconds: on managed the chip shows
+    /// its price by the minute (relay `video.ts`).
+    video_s: Option<u64>,
 }
 
 /// A copied page larger than this is not read: a page download stops at 3 MB too (plan 5).
@@ -8035,6 +8060,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             browser: false,
             video_note: None,
             video_first_min: None,
+            video_s: None,
         };
         log::info!(
             "[tutorial] paste: {} chars, {} pictures, {} hidden passages dropped, from {} (title {:?})",
@@ -8044,7 +8070,7 @@ fn paste_tutorial(state: State<'_, AppState>) -> Result<Option<PastedPage>, Stri
             tutorial::for_log(base.as_str()),
             page.title
         );
-        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None, inline: None });
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None, inline: None, video_s: None });
         Ok(Some(page))
     }
     #[cfg(not(windows))]
@@ -8132,6 +8158,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
             browser: true,
             video_note: None,
             video_first_min: None,
+            video_s: None,
         };
         log::info!(
             "[tutorial] open page {}: {how}; {} chars, {} pictures, {} elements read in {} ms, {} ms in all",
@@ -8142,7 +8169,7 @@ async fn read_open_page(state: State<'_, AppState>, hwnd: u64) -> Result<PastedP
             shown.millis,
             started.elapsed().as_millis()
         );
-        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None, inline: None });
+        *state.pasted_page.lock() = Some(tutorial::Attached { doc, taken: Default::default(), prepared: None, more: None, inline: None, video_s: None });
         Ok(page)
     }
     #[cfg(not(windows))]
@@ -8202,6 +8229,7 @@ async fn attach_tutorial_file(app: AppHandle, state: State<'_, AppState>, path: 
         browser: false,
         video_note: None,
         video_first_min: None,
+        video_s: None,
     };
     log::info!(
         "[tutorial] file {name:?}: {} chars, {} blocks, {} pictures ({} unpacked), {} hidden passages dropped, {} ms (title {:?})",
@@ -8213,7 +8241,7 @@ async fn attach_tutorial_file(app: AppHandle, state: State<'_, AppState>, path: 
         started.elapsed().as_millis(),
         page.title
     );
-    *state.pasted_page.lock() = Some(tutorial::Attached { doc: f.doc, taken: f.taken, prepared: None, more: None, inline: None });
+    *state.pasted_page.lock() = Some(tutorial::Attached { doc: f.doc, taken: f.taken, prepared: None, more: None, inline: None, video_s: None });
     Ok(Some(page))
 }
 
@@ -8230,6 +8258,15 @@ async fn attach_tutorial_video(
     name: String,
 ) -> Result<Option<PastedPage>, String> {
     let started = std::time::Instant::now();
+    // On managed a video is read with coins only, by the minute (the founder, 2026-12-08): a
+    // signed-out or free account is told before anything is read or sent.
+    {
+        let r = state.ai_router.lock().await;
+        if r.config.api_provider == "managed" && r.managed_billing_paid() == Some(false) {
+            log::info!("[tutorial] video {name:?} not read: managed without coins");
+            return Err("video_needs_coins".into());
+        }
+    }
     let progress = video_progress(app, &state.video_cancel);
     let (attached, video_note) = match tutorial::read_video_file(&state.ai_router, path, progress).await {
         Ok(r) => r,
@@ -8249,6 +8286,7 @@ async fn attach_tutorial_video(
         browser: false,
         video_note,
         video_first_min: attached.more.as_ref().map(|m| m.watched_s.div_ceil(60)),
+        video_s: attached.video_s,
     };
     log::info!(
         "[tutorial] video {name:?}: attached, {} chars, {} screens, {} ms in all",
@@ -8360,6 +8398,9 @@ async fn watch_on_tutorial(app: AppHandle, state: State<'_, AppState>) -> Result
     }
     if let Some(price) = router.get_managed_digest_part_price() {
         let _ = app.emit("digest_price_update", price);
+    }
+    if let Some(price) = router.get_managed_video_minute_price() {
+        let _ = app.emit("video_price_update", price);
     }
     Ok(WatchedOnReply { card, added: done.added, from_s: done.from_s, to_s: done.to_s, part: done.part })
 }
@@ -9356,6 +9397,15 @@ async fn get_balance(state: State<'_, AppState>) -> Result<server::BalanceRespon
         .lock()
         .await
         .set_managed_billing_tier(&balance.tier);
+    // Whether this connection takes the mainland's way, where a video's frames are read rather
+    // than uploaded for Gemini (relay `video.ts`). An older relay does not say: false.
+    {
+        let mut r = state.ai_router.lock().await;
+        if r.managed_mainland != balance.mainland {
+            log::info!("[video] the relay says the mainland's way applies: {}", balance.mainland);
+        }
+        r.managed_mainland = balance.mainland;
+    }
 
     // Rule 1, on a path where the two outcomes are indistinguishable from outside. A
     // signed-in user on a machine that has already claimed sees nothing -- correctly --

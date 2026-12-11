@@ -772,4 +772,12 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.noteVerification": "这个网站要先通过人工验证，Navisual 读不到。请在浏览器里打开，全选、复制，把步骤粘贴到这里。如果图片要紧，也可以打印成 PDF（Ctrl+P，选“另存为 PDF”），再用 📎 附加。",
   "tut.noteNoText": "这个网页不用浏览器打开几乎没有文字。请在浏览器里打开，全选、复制，把步骤粘贴到这里。",
   "tut.noteVideoModelChanged": "这段视频是为能看视频的模型准备的，现在用的 AI 看不了。请用 📎 重新添加。",
+  "tut.askWatchPrice": "看视频（{n} 金币）",
+  "tut.videoPrice": "看视频要 {n} 金币",
+  "tut.moreButtonPrice": "继续看（{n} 金币）",
+  "tut.videoNotEnoughCoins": "金币不够：看这段视频要 {n} 金币，还剩 {have}。可以先充值，或者不用这段视频。",
+  "tut.noteVideoNeedsCoins": "看视频要用金币，按分钟算：请登录并购买金币，或者用你自己的 Gemini 或千问 key（设置里的「服务商」）。接下来按屏幕带。",
+  "err.videoNeedsCoins": "看视频要用金币，按分钟算：请登录并购买金币，或者用你自己的 Gemini 或千问 key（设置里的「服务商」）。",
+  "tut.noteYoutubeMainland": "在中国大陆，托管模式看不了 YouTube 视频。接下来按屏幕带。",
+  "tut.noteVideoMainland": "这段视频是按上传准备的；在中国大陆改为读视频里的画面和讲解。请用 📎 重新添加。",
 };

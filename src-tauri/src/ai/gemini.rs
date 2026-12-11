@@ -187,25 +187,7 @@ impl GeminiFiles {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| anyhow!("Gemini file upload: no upload address in the answer"))?
             .to_string();
-        let done = http
-            .post(&address)
-            .header("X-Goog-Upload-Offset", "0")
-            .header("X-Goog-Upload-Command", "upload, finalize")
-            .body(bytes)
-            .send()
-            .await
-            .map_err(no_url)?;
-        let status = done.status();
-        let body: Value = done.json().await.map_err(no_url)?;
-        if !status.is_success() {
-            bail!("Gemini file upload failed ({status}): {body}");
-        }
-        let f = &body["file"];
-        Ok(UploadedFile {
-            name: f["name"].as_str().unwrap_or_default().to_string(),
-            uri: f["uri"].as_str().ok_or_else(|| anyhow!("Gemini file upload: no uri in {body}"))?.to_string(),
-            mime: f["mimeType"].as_str().unwrap_or(mime).to_string(),
-        })
+        upload_to(&address, bytes, mime).await
     }
 
     /// Waits until Google has processed the file (a video is `PROCESSING` for a while first).
@@ -243,6 +225,31 @@ impl GeminiFiles {
         }
         Ok(())
     }
+}
+
+/// Sends a file's bytes to an upload Google opened (resumable protocol, one piece), with no key:
+/// on BYOK the address `upload_file` opened, on managed the relay's (relay `handleVideoUpload`).
+/// The address is never logged or put in an error: it lets anyone send the file.
+pub async fn upload_to(address: &str, bytes: Vec<u8>, mime: &str) -> Result<UploadedFile> {
+    let done = GeminiFiles::http()?
+        .post(address)
+        .header("X-Goog-Upload-Offset", "0")
+        .header("X-Goog-Upload-Command", "upload, finalize")
+        .body(bytes)
+        .send()
+        .await
+        .map_err(no_url)?;
+    let status = done.status();
+    let body: Value = done.json().await.map_err(no_url)?;
+    if !status.is_success() {
+        bail!("Gemini file upload failed ({status}): {body}");
+    }
+    let f = &body["file"];
+    Ok(UploadedFile {
+        name: f["name"].as_str().unwrap_or_default().to_string(),
+        uri: f["uri"].as_str().ok_or_else(|| anyhow!("Gemini file upload: no uri in {body}"))?.to_string(),
+        mime: f["mimeType"].as_str().unwrap_or(mime).to_string(),
+    })
 }
 
 /// An uploaded file, deleted from Google when this is dropped, however the request that named it

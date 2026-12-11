@@ -41,6 +41,10 @@ pub enum VideoWatcher {
     Gemini,
     /// Inline as a data URL, to a Qwen omni model.
     Qwen,
+    /// On managed: uploaded to Google on an address the relay opens, and watched by Gemini through
+    /// the relay (relay `video.ts`, 2026-12-11). Not on the mainland, where the relay offers no
+    /// Gemini and a video's frames are read here.
+    Relay,
 }
 
 /// The Qwen model the panel offers to switch to for a video (`AiRouter::qwen_needs_omni`); the
@@ -80,6 +84,10 @@ pub struct AiRouter {
     /// app. A field only so the replay harness can run the memory plan's 3 / 5 / 8 comparison
     /// (S3); nothing in the app changes it.
     pub conversation_exchanges: usize,
+    /// The relay said this connection takes the mainland's way (the balance answer's `mainland`,
+    /// or a video refused with `video_mainland`): a video's frames are read here rather than
+    /// uploaded for Gemini. Kept across config reloads, which rebuild the managed client.
+    pub managed_mainland: bool,
 }
 
 impl AiRouter {
@@ -112,6 +120,7 @@ impl AiRouter {
             recall_screens: None,
             ui_snapshot: None,
             conversation_exchanges: CONVERSATION_EXCHANGES,
+            managed_mainland: false,
         };
         router.init_client();
         router
@@ -167,7 +176,20 @@ impl AiRouter {
         match self.config.api_provider.as_str() {
             "gemini" if self.gemini().is_some() => Some(VideoWatcher::Gemini),
             "qwen" if self.config.qwen_model.contains("omni") => Some(VideoWatcher::Qwen),
+            "managed" if !self.managed_mainland && matches!(self.client, Some(ApiClient::Managed(_))) => Some(VideoWatcher::Relay),
             _ => None,
+        }
+    }
+
+    /// A copy of the managed client for a video's upload, made without holding the router
+    /// (`tutorial::video_part`); the session is refreshed first, as for a tool call.
+    pub async fn managed_for_video(&mut self) -> Result<Option<crate::ai::managed::ManagedClient>> {
+        match &mut self.client {
+            Some(ApiClient::Managed(c)) => {
+                c.ensure_token().await.map_err(redact::request_urls)?;
+                Ok(Some(c.fork()))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -181,11 +203,11 @@ impl AiRouter {
     }
 
     /// Whether a tutorial video's narration can be written down (`tutorial::transcribe`): Gemini
-    /// hears; of Qwen, the omni models. The relay carries no sound yet, and the others hear
-    /// nothing; a video is then read from its frames alone.
+    /// hears; of Qwen, the omni models; on managed, the relay (Gemini, omni-flash on the mainland;
+    /// relay `video.ts`). The others hear nothing; a video is then read from its frames alone.
     pub fn hears(&self) -> bool {
         match self.config.api_provider.as_str() {
-            "gemini" => true,
+            "gemini" | "managed" => true,
             "qwen" => self.config.qwen_model.contains("omni"),
             _ => false,
         }
@@ -207,6 +229,25 @@ impl AiRouter {
     pub fn get_managed_digest_part_price(&self) -> Option<i64> {
         if let Some(ApiClient::Managed(ref c)) = self.client {
             c.digest_part_price_micro()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the managed account pays in coins, as the relay last said (balance or headers);
+    /// None before it has.
+    pub fn managed_billing_paid(&self) -> Option<bool> {
+        if let Some(ApiClient::Managed(ref c)) = self.client {
+            c.billing_paid()
+        } else {
+            None
+        }
+    }
+
+    /// µ$ a minute of tutorial video costs, as the relay last said (`X-Video-Minute-Price`).
+    pub fn get_managed_video_minute_price(&self) -> Option<i64> {
+        if let Some(ApiClient::Managed(ref c)) = self.client {
+            c.video_minute_price_micro()
         } else {
             None
         }

@@ -26,10 +26,10 @@ struct AccountState {
     coin_balance_micro: Option<i64>,
     /// Which billing tier the relay serves this session. Learned from the balance GET
     /// (`tier`) and from each relay response's headers (X-Free-Remaining ⇒ free,
-    /// X-Coin-Balance ⇒ paid). No reader left as of 2026-07-11 (used to drive the
-    /// now-removed is_free_tier(), which gated Structured-Context off for the free
-    /// tier — see router::structured_context_enabled for why that gate was lifted) —
-    /// kept written in case a future feature needs it.
+    /// X-Coin-Balance ⇒ paid). Read since 2026-12-11 by the video check (a video on managed
+    /// is read with coins only: lib.rs `attach_tutorial_video`); from 2026-07-11 until then it
+    /// had no reader (it drove the removed is_free_tier(); see
+    /// router::structured_context_enabled for why that gate was lifted).
     billing_paid: Option<bool>,
     /// The model the relay actually routed to on the last request (the relay picks the
     /// real model server-side; the response `model` names the concrete model used).
@@ -46,6 +46,9 @@ struct AccountState {
     /// `X-Digest-Part-Price` (relay `digest.ts`, 2026-12-10). None = not seen yet; the panel
     /// then shows its own constant.
     digest_part_price: Option<i64>,
+    /// µ$ a minute of tutorial video costs, from each paid response's `X-Video-Minute-Price`
+    /// (relay `video.ts`, 2026-12-11). None = not seen yet; the panel shows its own constant.
+    video_minute_price: Option<i64>,
 }
 
 pub struct ManagedClient {
@@ -147,6 +150,28 @@ impl ManagedClient {
         self.account.lock().digest_part_price
     }
 
+    pub fn billing_paid(&self) -> Option<bool> {
+        self.account.lock().billing_paid
+    }
+
+    pub fn video_minute_price_micro(&self) -> Option<i64> {
+        self.account.lock().video_minute_price
+    }
+
+    /// Opens an upload of a tutorial video for Gemini to watch (relay `handleVideoUpload`,
+    /// 2026-12-11): the relay asks Google with its key and returns where to send the bytes, with
+    /// no key, and the file's uri to name in the digest request. `seconds` is the stretch to be
+    /// watched, for the relay to check the coins first. An error is a code (`video_mainland`,
+    /// `insufficient_coins`, `video_unavailable`, ...) or a sentence. Neither address is logged.
+    pub async fn video_upload(&self, bytes: usize, mime: &str, seconds: u64) -> Result<(String, String)> {
+        let body = self
+            .post_relay(&json!({"video_upload": {"bytes": bytes, "mime": mime, "seconds": seconds}}), false)
+            .await?;
+        let url = body["upload_url"].as_str().ok_or_else(|| anyhow!("video_unavailable"))?;
+        let uri = body["uri"].as_str().ok_or_else(|| anyhow!("video_unavailable"))?;
+        Ok((url.to_string(), uri.to_string()))
+    }
+
     /// Record the billing tier the relay reported ("paid" ⇒ paid, anything else ⇒ free).
     /// Called from the balance GET and inferred from each relay response's headers.
     pub fn set_billing_tier(&self, tier: &str) {
@@ -206,7 +231,7 @@ impl ManagedClient {
             "tools": [tool],
             "tool_choice": {"type": "function", "function": {"name": "navigate_step"}},
         });
-        let body = self.post_relay(&payload).await?;
+        let body = self.post_relay(&payload, false).await?;
         let is_responses_shape = body.get("output").is_some();
         let (in_tokens, out_tokens) = log_usage(&body, is_responses_shape);
         let nav_response = navigate_response(&body, is_responses_shape)?;
@@ -233,7 +258,18 @@ impl ManagedClient {
         tier: Option<&str>,
     ) -> Result<(Value, u64, u64)> {
         let name = tool["function"]["name"].as_str().unwrap_or_default().to_string();
-        let payload = json!({
+        // A digest of a video's frames says how long the video is, for the relay to charge its
+        // minutes (`tutorial::video_tool`); it rides on the tool here and goes on the request.
+        let mut tool = tool;
+        let video_seconds = tool.as_object_mut().and_then(|t| t.remove("video_seconds"));
+        // A video watched, a narration written down or a tutorial read can take the relay its
+        // whole 140 s (Gemini on 15 minutes; omni-flash on a long part), past the usual timeout.
+        let long = name == "tutorial_digest"
+            || name == "transcript"
+            || messages
+                .iter()
+                .any(|m| m["content"].as_array().is_some_and(|a| a.iter().any(|p| p["type"] == "file_data")));
+        let mut payload = json!({
             "model": self.model,
             "tier": tier.unwrap_or(&self.tier),
             "max_tokens": max_tokens,
@@ -241,7 +277,10 @@ impl ManagedClient {
             "tools": [tool],
             "tool_choice": {"type": "function", "function": {"name": name}},
         });
-        let body = self.post_relay(&payload).await?;
+        if let Some(v) = video_seconds {
+            payload["video_seconds"] = v;
+        }
+        let body = self.post_relay(&payload, long).await?;
         let is_responses_shape = body.get("output").is_some();
         let (in_tokens, out_tokens) = log_usage(&body, is_responses_shape);
         let args = tool_arguments(&body, is_responses_shape).ok_or_else(|| {
@@ -254,7 +293,7 @@ impl ManagedClient {
     /// Send a payload to the relay and return the answer's JSON body: the session token, the
     /// device and version headers, the three kinds of 402, a relay or upstream failure turned
     /// into a sentence a user can act on, and the balance headers read into the account.
-    async fn post_relay(&self, payload: &Value) -> Result<Value> {
+    async fn post_relay(&self, payload: &Value, long: bool) -> Result<Value> {
         let access_token = self
             .session
             .as_ref()
@@ -280,6 +319,9 @@ impl ManagedClient {
         // to lack this line never sends the header at all, which the relay
         // reads as "old" unambiguously. Bump only if this contract changes.
         req = req.header("X-App-Version", env!("CARGO_PKG_VERSION"));
+        if long {
+            req = req.timeout(Duration::from_secs(160));
+        }
         // A send-level failure -- the relay could not be REACHED at all: offline,
         // DNS, TLS, Supabase itself down. It never reaches the 5xx branch below,
         // because there is no response to read a status from, so it used to
@@ -345,6 +387,16 @@ impl ManagedClient {
 
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            // The relay's video refusals are codes the tutorial code acts on (`video_mainland`:
+            // read the frames instead) and the panel translates (relay `video.ts`).
+            if let Some(code) = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .filter(|c| c.starts_with("video_"))
+            {
+                log::warn!("[managed] relay {status}: {code}");
+                bail!("{code}");
+            }
             // Always logged: a relay failure otherwise left NO trace on disk at all —
             // it went straight to the conversation and nowhere else, so a report of one
             // could not be checked against anything afterwards.
@@ -405,6 +457,11 @@ impl ManagedClient {
             .get("x-digest-part-price")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<i64>().ok());
+        let video_price = resp
+            .headers()
+            .get("x-video-minute-price")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok());
 
         {
             let mut acct = self.account.lock();
@@ -416,6 +473,9 @@ impl ManagedClient {
             }
             if let Some(p) = digest_price {
                 acct.digest_part_price = Some(p);
+            }
+            if let Some(p) = video_price {
+                acct.video_minute_price = Some(p);
             }
             // The two balance headers are mutually exclusive per relay branch: handleFree
             // sends X-Free-Remaining, handlePaid sends X-Coin-Balance. Use whichever

@@ -796,6 +796,14 @@ export const en = {
   "tut.noteVerification": "The site wants a person to pass a check first, so Navisual can't read it. Open it in your browser, select all, copy, and paste the steps here. If its pictures matter, print it instead (Ctrl+P, Save as PDF) and attach the PDF with 📎.",
   "tut.noteNoText": "The page shows almost no text without a browser. Open it in your browser, select all, copy, and paste the steps here.",
   "tut.noteVideoModelChanged": "The video was prepared for a model that watches video, and the AI in use now does not. Attach it again with 📎.",
+  "tut.askWatchPrice": "Watch the video ({n} coins)",
+  "tut.videoPrice": "watching it costs {n} coins",
+  "tut.moreButtonPrice": "Keep watching ({n} coins)",
+  "tut.videoNotEnoughCoins": "Not enough coins: watching this video costs {n} coins, and {have} are left. Top up first, or go on without it.",
+  "tut.noteVideoNeedsCoins": "Watching a video takes coins, by the minute: sign in and buy coins, or use your own Gemini or Qwen key (Settings, Provider). I'm guiding by the screen.",
+  "err.videoNeedsCoins": "Watching a video takes coins, by the minute: sign in and buy coins, or use your own Gemini or Qwen key (Settings, Provider).",
+  "tut.noteYoutubeMainland": "From mainland China, managed mode can't watch YouTube videos. I'm guiding by the screen.",
+  "tut.noteVideoMainland": "This video was prepared to upload; from mainland China it is read from its screens and narration instead. Attach it again with 📎.",
 };
 
 /** Every key the reference dictionary defines. Typing the call site and the other

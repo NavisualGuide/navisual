@@ -40,6 +40,21 @@ pub fn messages(name: &str, length_ms: Option<u64>, uri: &str, mime: Option<&str
     ]
 }
 
+/// A watched video's request ([`messages`]) with its stretch ending at `to_s` rather than the
+/// budget, when the video's length is known: on managed the relay charges the stretch's minutes.
+pub fn with_stretch(mut messages: Vec<Value>, to_s: Option<u64>) -> Vec<Value> {
+    if let Some(to) = to_s {
+        for m in messages.iter_mut() {
+            if let Some(parts) = m.get_mut("content").and_then(Value::as_array_mut) {
+                for p in parts.iter_mut().filter(|p| p["type"] == "file_data") {
+                    p["file_data"]["end_s"] = json!(to);
+                }
+            }
+        }
+    }
+    messages
+}
+
 const EMBEDDED_NOTE: &str = "
 
 The page also plays videos where it says [Video: ...]. The ones attached below are watched with their sound, in the order the page plays them, each from and to the time its label gives; a video not attached was not watched. Take the steps from the page and the videos together, one step for what both show. Copy on-screen names as they appear on screen. Give at, as m:ss, for a step a video shows being done.";

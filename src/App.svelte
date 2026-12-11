@@ -18,7 +18,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { prettyHotkey, acceleratorCombo, combosInText, comboLabel } from "./lib/hotkey";
   import { DEFAULT_THICKNESS, strokeScale } from "./lib/overlay-weight";
   import { providerName } from "./lib/providers";
-  import { billing, MICRO_PER_COIN, TIER_COINS, DIGEST_PART_COINS, requestsPerTier } from "./lib/billing.svelte";
+  import { billing, MICRO_PER_COIN, TIER_COINS, DIGEST_PART_COINS, VIDEO_MINUTE_COINS, requestsPerTier } from "./lib/billing.svelte";
   import { account } from "./lib/account.svelte";
   import { i18n, t, packStarter, fmtNum, fmtDate, localeFromTag, siteUrl, UI_LANGUAGE_CHOICES, UI_LANGUAGE_LABELS } from "./lib/i18n.svelte";
   import type { MessageKey } from "./locales/en";
@@ -103,6 +103,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     more_after_s: number | null;
     /** A long page read in parts: [parts read, parts in all] when there is more (the "Keep reading" row). */
     more_parts: [number, number] | null;
+    /** Seconds of video the next "Keep watching" takes in, for its price on managed. */
+    more_next_s: number | null;
   };
   type AppPhase = "idle" | "thinking" | "guiding" | "needs_input" | "error";
   // "completed" is the user's own action -- the machine-built `[User completed: "..."]`
@@ -375,7 +377,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   // no request is spent and the first step never comes before the tutorial.
   // A page pasted into the task box (plan 4.2) or a file attached with 📎 or dropped on the
   // panel (plan 4.3), held by the backend until the message goes. `file` is set for a file.
-  let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number; browser: boolean; video_note: string | null; video_first_min: number | null } | null>(null);
+  let pastedPage = $state<{ title: string | null; file: string | null; host: string; chars: number; pictures: number; browser: boolean; video_note: string | null; video_first_min: number | null; video_s: number | null } | null>(null);
   /// The site of the page open in the target window when it is a browser (plan 3.4): the panel
   /// offers to follow it. Checked when the target changes and when the panel takes focus.
   let browserOffer = $state<string | null>(null);
@@ -396,7 +398,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   let videoPercent = $state<number | null>(null);
   // Removed with the panel, so a reloaded panel never handles one drop twice.
   let stopDragDrop: (() => void) | null = null;
-  let tutorialAsk = $state<{ host: string; task: string; isReply: boolean; userEntryId: number; prevPhase: AppPhase } | null>(null);
+  let tutorialAsk = $state<{ host: string; task: string; isReply: boolean; userEntryId: number; prevPhase: AppPhase; videoS: number | null } | null>(null);
   // From the page being fetched until its digest is back: the thinking line says so.
   let tutorialReading = $state(false);
   // The card's steps, under their parts when the tutorial has alternative ones (plan 3.6).
@@ -421,6 +423,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     tutorial_more_none: "tut.moreNone",
     tutorial_more_failed: "tut.moreFailed",
     tutorial_youtube_needs_gemini: "tut.noteYoutubeNeedsGemini",
+    tutorial_youtube_mainland: "tut.noteYoutubeMainland",
+    tutorial_video_mainland: "tut.noteVideoMainland",
+    tutorial_video_needs_coins: "err.videoNeedsCoins",
     video_unreadable: "err.videoUnreadable",
     video_cancelled: "tut.videoStopped",
   };
@@ -440,6 +445,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     tutorial_verification: "tut.noteVerification",
     tutorial_no_text: "tut.noteNoText",
     tutorial_video_model_changed: "tut.noteVideoModelChanged",
+    tutorial_youtube_mainland: "tut.noteYoutubeMainland",
+    tutorial_video_mainland: "tut.noteVideoMainland",
+    tutorial_video_needs_coins: "tut.noteVideoNeedsCoins",
   };
   const TUTORIAL_RISKS: Record<TutorialRisk, MessageKey> = {
     install: "tut.riskInstall",
@@ -3399,6 +3407,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     file_unreadable: "err.fileUnreadable",
     file_no_text: "err.fileNoText",
     video_unreadable: "err.videoUnreadable",
+    video_needs_coins: "err.videoNeedsCoins",
     byok_key_rejected: "err.byokKeyRejected",
   };
   // Nothing was open to guide. Not an error to report -- a scope to offer. One helper so
@@ -3602,9 +3611,35 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     return false;
   }
 
+  // A video on managed is paid in coins by the minute, on every tier and never from free
+  // requests (relay `video.ts`; the founder, 2026-12-08). A free account is told by the backend.
+  function videoCharged(): boolean {
+    return settingsForm.api_provider === "managed" && billing.tier === "paid";
+  }
+
+  // What `seconds` of video costs: a started minute whole, at least one, at most fifteen.
+  function videoCoins(seconds: number): number {
+    const minutes = Math.ceil(Math.min(Math.max(seconds, 1), 900) / 60);
+    return minutes * (billing.videoMinuteCoins ?? VIDEO_MINUTE_COINS);
+  }
+
+  // As `digestAffordable`, for `seconds` of video.
+  function videoAffordable(seconds: number): boolean {
+    const n = videoCoins(seconds);
+    if (!videoCharged() || billing.coins == null || billing.coins >= n) return true;
+    addToHistory("system", "🎬 " + t("tut.videoNotEnoughCoins", { n, have: billing.coins }));
+    return false;
+  }
+
+  // The pasted page or attached file about to go: a video's minutes, else a part.
+  function pastedAffordable(): boolean {
+    const s = pastedPage?.video_s;
+    return s != null && settingsForm.api_provider === "managed" ? videoAffordable(s) : digestAffordable();
+  }
+
   async function guide() {
     if (!task.trim() && !pastedPage) return;
-    if (pastedPage && !digestAffordable()) return;
+    if (pastedPage && !pastedAffordable()) return;
     isOverlayCleared = false;
     const pasted = pastedPage;
     pastedPage = null; // the backend takes it with this message
@@ -3626,9 +3661,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     // A message naming a page off the known list -- a new task or a typed reply mid-task (plan
     // 3.4): ask first, send nothing yet (plan 3.5).
     // A pasted page goes instead of any address the message names; nothing to ask.
-    const entry = pasted ? null : await invoke<{ entry: string; host: string } | null>("tutorial_entry", { task: taskText }).catch(() => null);
-    if (entry?.entry === "ask" || (entry?.entry === "read" && digestCharged())) {
-      tutorialAsk = { host: entry.host, task: taskText, isReply, userEntryId, prevPhase };
+    const entry = pasted
+      ? null
+      : await invoke<{ entry: string; host: string; video_s: number | null } | null>("tutorial_entry", { task: taskText }).catch(() => null);
+    // A YouTube video on managed is priced by its minutes (`video_s`), and asked like a page.
+    const videoS = entry?.video_s ?? null;
+    const charged = videoS != null ? videoCharged() : digestCharged();
+    if (entry?.entry === "ask" || (entry?.entry === "read" && charged)) {
+      tutorialAsk = { host: entry.host, task: taskText, isReply, userEntryId, prevPhase, videoS };
       return;
     }
     await sendGuide(taskText, isReply, prevPhase, userEntryId, null);
@@ -3638,7 +3678,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   async function answerTutorialAsk(choice: "read" | "skip") {
     const ask = tutorialAsk;
     if (!ask) return;
-    if (choice === "read" && !digestAffordable()) return;
+    if (choice === "read" && !(ask.videoS != null ? videoAffordable(ask.videoS) : digestAffordable())) return;
     tutorialAsk = null;
     // The click on the question took focus; hand it back, as a submit does.
     invoke("focus_target_window").catch(() => {});
@@ -3661,6 +3701,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     if (watchingOn || !tutorialCard) return;
     const reading = tutorialCard.more_parts != null;
     if (reading && !digestAffordable()) return;
+    if (!reading && tutorialCard.more_next_s != null && !videoAffordable(tutorialCard.more_next_s)) return;
     watchingOn = true;
     videoPercent = null;
     try {
@@ -4589,6 +4630,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     listen<number>("digest_price_update", (event) => {
       billing.digestPartCoins = Math.round(event.payload / MICRO_PER_COIN);
     });
+    listen<number>("video_price_update", (event) => {
+      billing.videoMinuteCoins = Math.round(event.payload / MICRO_PER_COIN);
+    });
     listen<number>("coin_balance_update", (event) => {
       billing.applyCoinBalance(event.payload);
       // Balance just hit zero on a paid account — the modal's copy must say
@@ -5090,7 +5134,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
           <div class="tut-more">
             <span class="tut-more-text">{t("tut.moreWatched", { min: Math.round(tutorialCard.more_after_s / 60) })}</span>
             <button class="tut-drop" onclick={watchOn} disabled={watchingOn} title={t("tut.moreTitle")}>
-              {watchingOn ? t("tut.moreBusy") : t("tut.moreButton")}{#if watchingOn && videoPercent != null}&nbsp;{t("tut.videoPercent", { n: videoPercent })}{/if}
+              {watchingOn
+                ? t("tut.moreBusy")
+                : videoCharged() && tutorialCard.more_next_s != null
+                  ? t("tut.moreButtonPrice", { n: videoCoins(tutorialCard.more_next_s) })
+                  : t("tut.moreButton")}{#if watchingOn && videoPercent != null}&nbsp;{t("tut.videoPercent", { n: videoPercent })}{/if}
             </button>
             {#if watchingOn}
               <button class="stale-dismiss" onclick={stopVideoRead} title={t("tut.videoStop")} aria-label={t("tut.videoStop")}>✕</button>
@@ -5609,7 +5657,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
         <span class="stale-icon">📖</span>
         <span class="stale-text">{t("tut.askText", { host: tutorialAsk.host })}</span>
         <div class="notarget-actions">
-          <button class="stale-action" onclick={() => answerTutorialAsk("read")}>{digestCharged() ? t("tut.askReadPrice", { n: digestCoins() }) : t("tut.askRead")}</button>
+          <button class="stale-action" onclick={() => answerTutorialAsk("read")}>
+            {#if tutorialAsk.videoS != null && videoCharged()}{t("tut.askWatchPrice", { n: videoCoins(tutorialAsk.videoS) })}{:else if digestCharged()}{t("tut.askReadPrice", { n: digestCoins() })}{:else}{t("tut.askRead")}{/if}
+          </button>
           <button class="stale-action" onclick={() => answerTutorialAsk("skip")}>{t("tut.askSkip")}</button>
         </div>
       </div>
@@ -5688,7 +5738,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
             {/if}
             {#if pastedPage.pictures > 0}<span class="pasted-chip-meta"> · {t("tut.pastedPictures", { n: pastedPage.pictures })}</span>{/if}
             {#if pastedPage.video_first_min != null}<span class="pasted-chip-meta"> · {t("tut.videoFirstPart", { n: pastedPage.video_first_min })}</span>{/if}
-            {#if digestCharged()}<span class="pasted-chip-meta"> · {t("tut.digestPrice", { n: digestCoins() })}</span>{/if}
+            {#if pastedPage.video_s != null && settingsForm.api_provider === "managed"}
+              {#if videoCharged()}<span class="pasted-chip-meta"> · {t("tut.videoPrice", { n: videoCoins(pastedPage.video_s) })}</span>{/if}
+            {:else if digestCharged()}<span class="pasted-chip-meta"> · {t("tut.digestPrice", { n: digestCoins() })}</span>{/if}
           </span>
           <button class="stale-dismiss" onclick={dropPastedPage} title={t("tut.pastedRemove")} aria-label={t("tut.pastedRemove")}>✕</button>
         </div>

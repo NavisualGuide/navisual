@@ -773,4 +773,12 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "tut.noteVerification": "這個網站要先通過人工驗證，Navisual 讀不到。請在瀏覽器裡開啟，全選、複製，把步驟貼到這裡。如果圖片要緊，也可以列印成 PDF（Ctrl+P，選「儲存為 PDF」），再用 📎 附加。",
   "tut.noteNoText": "這個網頁不用瀏覽器開啟幾乎沒有文字。請在瀏覽器裡開啟，全選、複製，把步驟貼到這裡。",
   "tut.noteVideoModelChanged": "這段影片是為能看影片的模型準備的，現在用的 AI 看不了。請用 📎 重新加入。",
+  "tut.askWatchPrice": "看影片（{n} 金幣）",
+  "tut.videoPrice": "看影片要 {n} 金幣",
+  "tut.moreButtonPrice": "繼續看（{n} 金幣）",
+  "tut.videoNotEnoughCoins": "金幣不夠：看這段影片要 {n} 金幣，還剩 {have}。可以先儲值，或者不用這段影片。",
+  "tut.noteVideoNeedsCoins": "看影片要用金幣，按分鐘算：請登入並購買金幣，或者用你自己的 Gemini 或千問 key（設定裡的「服務商」）。接下來按螢幕帶。",
+  "err.videoNeedsCoins": "看影片要用金幣，按分鐘算：請登入並購買金幣，或者用你自己的 Gemini 或千問 key（設定裡的「服務商」）。",
+  "tut.noteYoutubeMainland": "在中國大陸，託管模式看不了 YouTube 影片。接下來按螢幕帶。",
+  "tut.noteVideoMainland": "這段影片是按上傳準備的；在中國大陸改為讀影片裡的畫面和講解。請用 📎 重新加入。",
 };

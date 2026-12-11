@@ -46,6 +46,9 @@ pub struct Card {
     /// A long page read in parts: [parts read, parts in all], when there is more to read and the
     /// card can offer it; None otherwise.
     pub more_parts: Option<[usize; 2]>,
+    /// Seconds of video the next "keep watching" takes in, for its price on managed (relay
+    /// `video.ts`: by the minute); None when unknown or not a video.
+    pub more_next_s: Option<u64>,
 }
 
 /// This computer's Windows as a person names it ("Windows 11"), read once; empty when unreadable.
@@ -181,6 +184,9 @@ pub enum MoreFrom {
         name: String,
         next_ms: u64,
         next_picture: usize,
+        /// The video's length, for the price of the next stretch on the card.
+        #[serde(default)]
+        length_ms: Option<u64>,
     },
     /// A long page's later parts (`TutorialDoc::parts`): part `next` (from 0) of `parts` is read
     /// next. The page and its pictures stay in memory only, so a reopened session cannot read on.
@@ -334,6 +340,19 @@ The panel is not in the screenshot: the user presses the button themselves; do n
             more_parts: self.more.as_ref().filter(|m| m.available()).and_then(|m| match m.from {
                 MoreFrom::Text { next, parts, .. } => Some([next, parts]),
                 _ => None,
+            }),
+            more_next_s: self.more.as_ref().filter(|m| m.available()).and_then(|m| match &m.from {
+                MoreFrom::Watch { videos, next } => {
+                    let (parts, _) = super::watch::plan(videos, *next, super::watch::WATCH_BUDGET_S);
+                    Some(parts.iter().map(|p| p.to_s - p.from_s).sum())
+                }
+                MoreFrom::File { next_ms, length_ms, .. } => Some(
+                    length_ms
+                        .map(|l| l.saturating_sub(*next_ms).min(super::watch::WATCH_BUDGET_S * 1000))
+                        .unwrap_or(super::watch::WATCH_BUDGET_S * 1000)
+                        .div_ceil(1000),
+                ),
+                MoreFrom::Text { .. } => None,
             }),
         }
     }
@@ -578,6 +597,24 @@ mod tests {
     }
 
     #[test]
+    fn the_next_stretch_of_video_is_priced_by_what_is_left() {
+        let mut f = followed(3, true);
+        let file = |next_ms, length_ms| More {
+            watched_s: 900,
+            from: MoreFrom::File { path: Some("v.mp4".into()), name: "v.mp4".into(), next_ms, next_picture: 1, length_ms },
+        };
+        f.more = Some(file(900_000, Some(1_665_000)));
+        assert_eq!(f.card().more_next_s, Some(765));
+        f.more = Some(file(900_000, Some(3_600_000)));
+        assert_eq!(f.card().more_next_s, Some(900));
+        f.more = Some(file(900_000, None));
+        assert_eq!(f.card().more_next_s, Some(900), "unknown length: the whole budget");
+        let clip = |length_s| super::super::watch::Clip { url: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(), length_s };
+        f.more = Some(More { watched_s: 900, from: MoreFrom::Watch { videos: vec![clip(Some(1360))], next: (0, 900) } });
+        assert_eq!(f.card().more_next_s, Some(460));
+    }
+
+    #[test]
     fn a_long_pages_rest_is_offered_while_the_page_is_in_memory() {
         let page = crate::tutorial::ReadPage {
             doc: crate::tutorial::TutorialDoc {
@@ -588,11 +625,12 @@ mod tests {
             pictures: Default::default(),
             more: None,
             inline: None,
+            video_s: None,
         };
         let mut f = followed(3, true);
         f.more = Some(More { watched_s: 0, from: MoreFrom::Text { page: Some(KeptPage(std::sync::Arc::new(page))), next: 1, parts: 3 } });
         let card = f.card();
-        assert_eq!((card.more_parts, card.more_after_s), (Some([1, 3]), None));
+        assert_eq!((card.more_parts, card.more_after_s, card.more_next_s), (Some([1, 3]), None, None));
         // The model is told the rest is unread, and where the button is.
         let b = f.turn_block();
         assert!(b.contains("read in 3 parts, and 1 of them has been read so far") && b.contains("\"Keep reading\""), "{b}");
@@ -637,6 +675,7 @@ mod tests {
             pictures: Default::default(),
             more: None,
             inline: None,
+            video_s: None,
         };
         let mut f = followed(20, true);
         f.part_starts = vec![11];

@@ -39,6 +39,11 @@ export const TIER_COINS: Record<string, number> = { free: 0, speed: 6, regular: 
  *  (`billing.digestPartCoins`), so a retune needs no release. */
 export const DIGEST_PART_COINS = 24;
 
+/** Coins a minute of tutorial video costs on managed, any tier, a started minute counted whole
+ *  (relay `video.ts`, the founder's 6 of 2026-12-08, kept 2026-12-11). The relay's
+ *  `X-Video-Minute-Price` overrides it (`billing.videoMinuteCoins`). */
+export const VIDEO_MINUTE_COINS = 6;
+
 /** How many requests `coins` buys on each paid tier, formatted with `fmt`. "The faster
  *  models" read as Speed while the figure beside it was Regular's (2026-11-22), so every
  *  sentence that counts requests names all three. */
@@ -57,6 +62,8 @@ class Billing {
   coinBalanceMicro = $state<number | null>(null);
   /** Coins a tutorial part costs, as the relay last said; null until it has. */
   digestPartCoins = $state<number | null>(null);
+  /** Coins a minute of tutorial video costs, as the relay last said; null until it has. */
+  videoMinuteCoins = $state<number | null>(null);
   /**
    * Whether this is a paying customer. Derived ONLY from the relay-reported
    * account tier — never from free_remaining (a paid account with unused free
