@@ -447,6 +447,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     tutorial_video_model_changed: "tut.noteVideoModelChanged",
     tutorial_youtube_mainland: "tut.noteYoutubeMainland",
     tutorial_video_site: "tut.noteVideoSite",
+    tutorial_page_video_address: "tut.notePageVideoAddress",
     tutorial_video_mainland: "tut.noteVideoMainland",
     tutorial_video_needs_coins: "tut.noteVideoNeedsCoins",
   };

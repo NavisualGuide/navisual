@@ -7962,6 +7962,12 @@ async fn tutorial_entry(state: State<'_, AppState>, task: String) -> Result<Opti
     let Some(host) = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string())) else {
         return Ok(None);
     };
+    // A video site's video page is never read (`entry::video_site`): no question and no price,
+    // the request goes and the panel says why (the founder's matrix review, 2026-12-11: it was
+    // asked about at a part's price, then not read).
+    if tutorial::entry::video_site(&url) {
+        return Ok(Some(TutorialEntry { entry: "video", host, video_s: None }));
+    }
     let entry = match tutorial::entry::classify(&url) {
         tutorial::entry::Entry::Read => "read",
         tutorial::entry::Entry::Ask if ask_answers_yes() => "read",

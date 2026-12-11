@@ -764,7 +764,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.riskJoin": "，",
   "tut.noteNotTutorial": "这个网页不像要照着做的步骤，接下来按屏幕带。",
   "tut.noteNotDigested": "教程没能整理成步骤。第一步参考了网页原文，之后按屏幕带。",
-  "tut.noteYoutubeNeedsGemini": "看 YouTube 视频暂时要用你自己的 Gemini key（设置里的「服务商」）。接下来按屏幕带。",
+  "tut.noteYoutubeNeedsGemini": "看 YouTube 视频要用你自己的 Gemini key，或者在中国大陆以外用托管模式（按分钟收金币），在设置里的「服务商」切换。接下来按屏幕带。",
   "tut.noteRefused": "这个网站不让 Navisual 读取网页。请在浏览器里打开，全选、复制，把步骤粘贴到这里。如果图片要紧，也可以打印成 PDF（Ctrl+P，选“另存为 PDF”），再用 📎 附加。",
   "tut.noteNotFound": "这个地址找不到网页。请检查链接，或把步骤粘贴到这里。",
   "tut.noteNotPage": "这个地址不是 Navisual 能读的网页。请把步骤粘贴到这里。",
@@ -781,6 +781,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.noteVideoNeedsCoins": "看视频要用金币，按分钟算：请登录并购买金币，或者用你自己的 Gemini 或千问 key（设置里的「服务商」）。接下来按屏幕带。",
   "err.videoNeedsCoins": "看视频要用金币，按分钟算：请登录并购买金币，或者用你自己的 Gemini 或千问 key（设置里的「服务商」）。",
   "tut.noteYoutubeMainland": "在中国大陆，托管模式看不了 YouTube 视频。接下来按屏幕带。",
+  "tut.notePageVideoAddress": "这个网页主要是里面的 YouTube 视频，只读了网页上的文字。要看视频，请把视频本身的网址发给我（按分钟收金币）。接下来按屏幕带。",
   "tut.noteVideoSite": "这是视频网站上的视频，Navisual 看不了这类网站上的视频，所以没有读它。有视频文件的话，可以点 📎 或直接拖进来。接下来按屏幕带。",
   "tut.noteVideoMainland": "这段视频是按上传准备的；在中国大陆改为读视频里的画面和讲解。请用 📎 重新添加。",
 };

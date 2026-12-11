@@ -926,9 +926,16 @@ platform {:?}, {} ms (attempt {attempt})",
                 );
                 if d.kind == digest::Kind::NotTutorial {
                     log::info!("[tutorial] not a tutorial: {}", d.not_tutorial_reason);
-                    // A page that is mostly its video: say what would read it.
+                    // A page that is mostly its video: say what would read it. On managed that is
+                    // the video's own address outside the mainland (a page's videos are not
+                    // watched with it there: a part and a minute are not one price), and nothing
+                    // on the mainland, where managed watches no YouTube.
                     if !videos.is_empty() && !watches {
-                        return (String::new(), None, Outcome::YoutubeNeedsGemini);
+                        return match (managed, router.managed_mainland) {
+                            (true, true) => (String::new(), None, Outcome::YoutubeMainland),
+                            (true, false) => (String::new(), None, Outcome::PageVideoAddress),
+                            _ => (String::new(), None, Outcome::YoutubeNeedsGemini),
+                        };
                     }
                     return (String::new(), None, Outcome::NotTutorial);
                 }
@@ -1232,6 +1239,9 @@ pub enum Outcome {
     NotDigested,
     /// A YouTube video with a provider that cannot watch one: guided as an ordinary task.
     YoutubeNeedsGemini,
+    /// On managed outside the mainland, a page that is mostly its YouTube video: the video's own
+    /// address would be watched (by the minute); the page's videos are not.
+    PageVideoAddress,
     /// A video file made to send whole, and the provider changed before it went: not sent.
     VideoModelChanged,
     /// YouTube on managed from the mainland: the relay offers no Gemini there (relay `video.ts`).
@@ -1254,6 +1264,7 @@ impl Outcome {
             Outcome::NotTutorial => "tutorial_not_tutorial",
             Outcome::NotDigested => "tutorial_not_digested",
             Outcome::YoutubeNeedsGemini => "tutorial_youtube_needs_gemini",
+            Outcome::PageVideoAddress => "tutorial_page_video_address",
             Outcome::VideoModelChanged => "tutorial_video_model_changed",
             Outcome::YoutubeMainland => "tutorial_youtube_mainland",
             Outcome::VideoMainland => "tutorial_video_mainland",

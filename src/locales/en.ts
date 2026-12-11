@@ -788,7 +788,7 @@ export const en = {
   "tut.riskJoin": ", ",
   "tut.noteNotTutorial": "This page doesn't look like steps to follow, so I'm guiding by the screen.",
   "tut.noteNotDigested": "The tutorial couldn't be sorted into steps. Its text helped with the first step; after that I guide by the screen.",
-  "tut.noteYoutubeNeedsGemini": "Watching a YouTube video needs your own Gemini key for now (Settings, Provider). I'm guiding by the screen.",
+  "tut.noteYoutubeNeedsGemini": "Watching a YouTube video needs your own Gemini key, or managed mode outside mainland China (charged by the minute); change it in Settings, Provider. I'm guiding by the screen.",
   "tut.noteRefused": "The site refused to let Navisual read the page. Open it in your browser, select all, copy, and paste the steps here. If its pictures matter, print it instead (Ctrl+P, Save as PDF) and attach the PDF with 📎.",
   "tut.noteNotFound": "No page was found at that address. Check the link, or paste the steps here.",
   "tut.noteNotPage": "That address isn't a web page Navisual can read. Paste the steps here instead.",
@@ -805,6 +805,7 @@ export const en = {
   "tut.noteVideoNeedsCoins": "Watching a video takes coins, by the minute: sign in and buy coins, or use your own Gemini or Qwen key (Settings, Provider). I'm guiding by the screen.",
   "err.videoNeedsCoins": "Watching a video takes coins, by the minute: sign in and buy coins, or use your own Gemini or Qwen key (Settings, Provider).",
   "tut.noteYoutubeMainland": "From mainland China, managed mode can't watch YouTube videos. I'm guiding by the screen.",
+  "tut.notePageVideoAddress": "This page is mostly its YouTube video, and only the page's text was read. To have the video watched, send me the video's own address (charged by the minute). I'm guiding by the screen.",
   "tut.noteVideoSite": "That's a video on a video site, and Navisual can't watch videos there, so it wasn't read. If you have the video file, attach it with 📎 or drop it here. I'm guiding by the screen.",
   "tut.noteVideoMainland": "This video was prepared to upload; from mainland China it is read from its screens and narration instead. Attach it again with 📎.",
 };
