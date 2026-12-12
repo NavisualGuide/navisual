@@ -3644,6 +3644,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     return s != null && settingsForm.api_provider === "managed" ? videoAffordable(s) : digestAffordable();
   }
 
+  // What an attachment sent with no message asks for (founder, 2026-12-11): by what it is.
+  function pastedDefaultTask(p: NonNullable<typeof pastedPage>): string {
+    if (p.file) {
+      const video = p.video_s != null || /\.(mp4|m4v|webm|mov|mkv|avi|wmv|flv)$/i.test(p.file);
+      return t(video ? "tut.pastedDefaultVideo" : "tut.pastedDefaultFile");
+    }
+    return t(p.browser || p.host ? "tut.pastedDefaultPage" : "tut.pastedDefaultTask");
+  }
+
   async function guide() {
     if (!task.trim() && !pastedPage) return;
     if (pastedPage && !pastedAffordable()) return;
@@ -3651,7 +3660,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     const pasted = pastedPage;
     pastedPage = null; // the backend takes it with this message
     pastedSending = pasted;
-    const taskText = task.trim() || t("tut.pastedDefaultTask");
+    const taskText = task.trim() || (pasted ? pastedDefaultTask(pasted) : t("tut.pastedDefaultTask"));
     task = "";
     lastRequestHint = taskText;
     clearPrefill();
@@ -3841,6 +3850,13 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     // Don't allow next while an AI call is in flight — the hotkey can fire
     // even when the Next button is disabled (Svelte derived state edge case).
     if (phase === "thinking") return;
+    // An attachment waiting on the panel goes with a Next the user presses, as if sent with no
+    // message (founder, 2026-12-11: a video kept through a refused send was then skipped by
+    // Next). Autopilot never sends one: it costs coins, which is the user's call.
+    if (pastedPage && !viaAutopilot && advance === "next") {
+      await guide();
+      return;
+    }
     lastRequestFailed = false; // this attempt supersedes whatever the last one did
     // Any manual advance means the user is engaged — clear the autopilot runaway counter so
     // a genuine hands-on session can't accumulate stalls toward a spurious pause.
