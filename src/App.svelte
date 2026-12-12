@@ -5082,7 +5082,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       >
         <span class="header-shared-dot"></span>
         {#if fullScreenTarget}
-          🖥️ {fullScreenMonitorIndex !== null ? t("target.screenN", { n: fullScreenMonitorIndex + 1 }) : t("target.entireDesktop")}
+          <!-- Windows' own number, as the picker shows it: index + 1 read "Screen 1" over the
+               picker's ticked "Screen 2" (2026-12-12). -->
+          🖥️ {fullScreenMonitorIndex !== null ? t("target.screenN", { n: monitors.find((m) => m.index === fullScreenMonitorIndex)?.display_number ?? fullScreenMonitorIndex + 1 }) : t("target.entireDesktop")}
         {:else if sharedApp}
           {friendlyName(sharedApp.exe_name) || sharedApp.app_name}
           {#if pinnedHwnd !== null}<span class="header-shared-pin">📌</span>{/if}
