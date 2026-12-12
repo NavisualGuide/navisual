@@ -661,6 +661,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     });
   }
 
+  // The guide a panel with no app offers to follow. Both pages live on navisualguide.com,
+  // so the relay reads them free while they stay small (server-plan.md, tutorial digests).
+  const SHOWCASE_GUIDE_EN = "https://navisualguide.com/guides/windows-11-easier-on-the-eyes/";
+  const SHOWCASE_GUIDE_ZH = "https://navisualguide.com/zh/guides/windows-11-easier-on-the-eyes/";
+
   /// Cold-start prefill (P.1) — purely local, no AI call: pack starter tasks for
   /// the focused app (if its nav-pack curates any) ahead of a generic
   /// "Show me around {app}". Runs only while idle with an untouched box.
@@ -691,6 +696,13 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       ? t("prefill.showAround", { app: appName })
       : t("prefill.exploreApp");
     const list = starters.map(packStarter);
+    // With no app to guide, lead with one of our own guides instead: it shows that
+    // Navisual can follow a tutorial (the founder's call, 2026-12-12), it needs nothing
+    // open, and reading it is free. Chinese panels get the Chinese page.
+    if (!sharedApp) {
+      const url = i18n.locale === "en" ? SHOWCASE_GUIDE_EN : SHOWCASE_GUIDE_ZH;
+      list.push(t("prefill.followGuide", { url }));
+    }
     if (!list.some((s) => s.toLowerCase() === generic.toLowerCase())) list.push(generic);
     applyPrefill(list);
   }

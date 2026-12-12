@@ -318,6 +318,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   // ── 任务预填 (P2) ─────────────────────────────────────────────────────────
   "prefill.showAround": "带我熟悉一下 {app}",
   "prefill.exploreApp": "熟悉一下这个应用",
+  "prefill.followGuide": "按这个教程带我做：{url}",
 
   "pack.blenderAround": "带我熟悉一下 Blender",
   "pack.blenderMove": "帮我移动一个物体",

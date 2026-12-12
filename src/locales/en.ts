@@ -334,6 +334,7 @@ export const en = {
   // prefill in a Chinese panel quietly produced an English answer instead.
   "prefill.showAround": "Show me around {app}",
   "prefill.exploreApp": "Explore this app",
+  "prefill.followGuide": "Follow this guide with me: {url}",
 
   // Starter tasks curated by the two bundled nav-packs.
   "pack.blenderAround": "Show me around Blender",
