@@ -2700,7 +2700,7 @@ dependencies = [
 
 [[package]]
 name = "navisual-backend"
-version = "0.7.48"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
