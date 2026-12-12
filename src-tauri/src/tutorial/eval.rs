@@ -21,6 +21,8 @@
 //!   NAVISUAL_DIGEST_SIDE     pictures made smaller first, to at most this many pixels on the long
 //!                            side (the app sends `images::SEND_SIDE`, 1024)
 //!   NAVISUAL_DIGEST_EFFORT   the thinking level (`reasoning_effort`); the relay asks `low`
+//!   NAVISUAL_DIGEST_ESTIMATE_ONLY=1  send nothing: print each request's estimated input tokens
+//!                            (`digest::est_request_tokens`), to set against a run's counted ones
 //!   NAVISUAL_DIGEST_MEDIA_RES  low, medium or high: Gemini's media resolution for the pictures
 //!                            (BYOK Gemini entries only; read in `one_call::gemini_body`)
 //!
@@ -61,6 +63,65 @@ fn shrink(jpeg: &[u8], side: u32) -> Vec<u8> {
     out
 }
 
+/// Whether Gemini's OpenAI-compatible endpoint (the one the relay digests through) can be told to
+/// look at pictures at low resolution, and how. One picture (`NAVISUAL_PROBE_IMAGE`, a JPEG), the
+/// same tiny request each way; prints only the status and the prompt tokens. BYOK key, read-only.
+#[tokio::test]
+#[ignore]
+async fn gemini_compat_media_resolution_probe() {
+    use base64::Engine as _;
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let key = Config::load(Some(&env_path)).gemini_api_key.expect("a BYOK Gemini key");
+    let model = std::env::var("NAVISUAL_PROBE_MODEL").unwrap_or_else(|_| "gemini-4-hydrogen".into());
+    let jpeg = std::fs::read(env("NAVISUAL_PROBE_IMAGE")).expect("image");
+    let url = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&jpeg));
+    let body = |detail: Option<&str>| {
+        let mut image = json!({"url": url});
+        if let Some(d) = detail {
+            image["detail"] = json!(d);
+        }
+        json!({
+            "model": model,
+            "reasoning_effort": "low",
+            "max_tokens": 200,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "Say only the window title in this picture."},
+                {"type": "image_url", "image_url": image},
+            ]}],
+        })
+    };
+    let mut ways: Vec<(&str, serde_json::Value)> = vec![("default", body(None)), ("detail=low", body(Some("low")))];
+    let mut b = body(None);
+    b["extra_body"] = json!({"google": {"media_resolution": "MEDIA_RESOLUTION_LOW"}});
+    ways.push(("extra_body.google.media_resolution", b));
+    let mut b = body(None);
+    b["extra_body"] = json!({"google": {"generation_config": {"media_resolution": "MEDIA_RESOLUTION_LOW"}}});
+    ways.push(("extra_body.google.generation_config", b));
+    let mut b = body(None);
+    b["media_resolution"] = json!("MEDIA_RESOLUTION_LOW");
+    ways.push(("top-level media_resolution", b));
+    let mut b = body(None);
+    b["extra_body"] = json!({"google": {"mediaResolution": "MEDIA_RESOLUTION_LOW"}});
+    ways.push(("extra_body.google.mediaResolution", b));
+    let mut b = body(None);
+    b["extra_body"] = json!({"google": {"generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_LOW"}}});
+    ways.push(("extra_body.google.generationConfig", b));
+    let client = reqwest::Client::new();
+    for (name, b) in ways {
+        let r = client
+            .post("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+            .bearer_auth(&key)
+            .json(&b)
+            .send()
+            .await
+            .expect("send");
+        let status = r.status();
+        let v: serde_json::Value = r.json().await.unwrap_or_default();
+        let err = (!status.is_success()).then(|| v.to_string().chars().take(300).collect::<String>());
+        println!("[probe] {name:<40} {status} prompt_tokens={} {}", v["usage"]["prompt_tokens"], err.unwrap_or_default());
+    }
+}
+
 fn env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("{key} is not set"))
 }
@@ -82,6 +143,7 @@ async fn digest_the_test_set() {
     let text_only = std::env::var("NAVISUAL_DIGEST_TEXT_ONLY").is_ok_and(|v| v == "1");
     let side: Option<u32> = std::env::var("NAVISUAL_DIGEST_SIDE").ok().and_then(|s| s.parse().ok());
     let effort = std::env::var("NAVISUAL_DIGEST_EFFORT").ok().filter(|s| !s.is_empty());
+    let estimate_only = std::env::var("NAVISUAL_DIGEST_ESTIMATE_ONLY").is_ok_and(|v| v == "1");
     let out_path = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
     let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&out_path).expect("results file");
 
@@ -175,6 +237,29 @@ async fn digest_the_test_set() {
                 } else {
                     digest::messages(&page.doc, &pictures)
                 };
+                if estimate_only {
+                    let est = digest::est_request_tokens(&messages, &digest::tool());
+                    // Every character sent, by class, to fit the estimate's weights against the
+                    // tokens a run counted.
+                    let mut all = digest::tool().to_string();
+                    for m in &messages {
+                        match &m["content"] {
+                            serde_json::Value::String(t) => all.push_str(t),
+                            serde_json::Value::Array(ps) => ps.iter().filter_map(|p| p["text"].as_str()).for_each(|t| all.push_str(t)),
+                            _ => {}
+                        }
+                    }
+                    let (mut letters, mut digits, mut punct, mut space, mut cjk, mut other) = (0, 0, 0, 0, 0, 0);
+                    for c in all.chars() {
+                        if c.is_ascii_alphabetic() { letters += 1 } else if c.is_ascii_digit() { digits += 1 }
+                        else if c.is_ascii_whitespace() { space += 1 } else if c.is_ascii() { punct += 1 }
+                        else if digest::char_kinds(&c.to_string()).1 == 1 { cjk += 1 } else { other += 1 }
+                    }
+                    println!("[estimate] {:<22} {est} tokens, {attached} pictures", item.id);
+                    writeln!(out, "{}", json!({"id": item.id, "estimate": est, "attached": attached,
+                        "letters": letters, "digits": digits, "punct": punct, "space": space, "cjk": cjk, "other": other})).expect("write");
+                    continue;
+                }
                 let started = Instant::now();
                 let sent = router.send_tool_request(messages, digest::tool(), digest::MAX_TOKENS, None).await;
                 let ms = started.elapsed().as_millis();

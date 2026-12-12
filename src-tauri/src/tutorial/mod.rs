@@ -558,6 +558,25 @@ pub fn video_tool(video_s: Option<u64>, managed: bool) -> serde_json::Value {
     tool
 }
 
+/// A page or file digest's tool on managed, saying the request's estimated size and, for a web
+/// page, its host: the relay charges by size and reads our own guides free (relay `digest.ts`;
+/// founder, 2026-12-12). The managed client moves both onto the request. `edges` are the relay's
+/// (`X-Digest-Prices`), or [`digest::SIZE_EDGES`] before it has said.
+pub fn sized_tool(mut tool: serde_json::Value, messages: &[serde_json::Value], url: &str, edges: (usize, usize)) -> serde_json::Value {
+    let est = digest::est_request_tokens(messages, &tool);
+    let size = digest::size_of(est, edges);
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    log::info!("[tutorial] digest request estimated at {est} tokens: {size}{}", host.as_deref().map(|h| format!(", from {h}")).unwrap_or_default());
+    tool["digest_size"] = serde_json::json!(size);
+    if let Some(h) = host {
+        tool["digest_source"] = serde_json::json!(h);
+    }
+    tool
+}
+
 /// What a video sent whole stands as before the request: its name and length. The model reads
 /// the video itself (`watch::inline_messages`).
 pub fn inline_doc(v: &InlineVideo) -> TutorialDoc {
@@ -904,6 +923,13 @@ pub async fn first_turn_block(
     };
     // A video's frames are charged by its minutes on managed (relay `video.ts`).
     let tool = if page.inline.is_none() && youtube.is_none() { video_tool(page.video_s, managed) } else { digest::tool() };
+    // A page or file read as text on managed is priced by its size (relay `digest.ts`).
+    let tool = if managed && page.inline.is_none() && youtube.is_none() && page.video_s.is_none() && !watches {
+        let edges = router.get_managed_digest_prices().map_or(digest::SIZE_EDGES, |p| p.edges);
+        sized_tool(tool, &messages, url, edges)
+    } else {
+        tool
+    };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
         let sent = router.send_tool_request(messages.clone(), tool.clone(), digest::MAX_TOKENS, tier).await;
@@ -973,6 +999,9 @@ platform {:?}, {} ms (attempt {attempt})",
                     "insufficient_coins" if youtube.is_some() || page.video_s.is_some() => {
                         return (String::new(), None, Outcome::VideoNeedsCoins);
                     }
+                    // A page priced by its size, more than the balance (relay `digest.ts`): said, and
+                    // the page text goes instead, as for any page not digested.
+                    "insufficient_coins" => return (stopgap_prompt(&page.doc), None, Outcome::PageNeedsCoins),
                     _ => {}
                 }
             }
@@ -1163,12 +1192,18 @@ pub async fn watch_on(
         }
         _ => return Err("tutorial_more_none"),
     };
-    let (tier, managed) = {
+    let (tier, managed, edges) = {
         let r = router.lock().await;
         let managed = r.config.api_provider == "managed";
-        (if managed { digest_tier(&r.config.managed_tier) } else { None }, managed)
+        let edges = r.get_managed_digest_prices().map_or(digest::SIZE_EDGES, |p| p.edges);
+        (if managed { digest_tier(&r.config.managed_tier) } else { None }, managed, edges)
     };
     let tool = video_tool(frames_s, managed);
+    // A long page's next part on managed is priced by its size, as its first was (relay `digest.ts`).
+    let tool = match (&more.from, &page) {
+        (route::MoreFrom::Text { .. }, Some(p)) if managed => sized_tool(tool, &messages, &p.doc.source.url, edges),
+        _ => tool,
+    };
     for attempt in 1..=2 {
         let started = std::time::Instant::now();
         // Not under the router's lock: a part can take a minute, and Next and a new request
@@ -1219,6 +1254,8 @@ pub async fn watch_on(
                         return Err("tutorial_youtube_mainland");
                     }
                     "insufficient_coins" if part.is_none() => return Err("tutorial_video_needs_coins"),
+                    // A part priced by its size, more than the balance (relay `digest.ts`).
+                    "insufficient_coins" => return Err("tutorial_page_needs_coins"),
                     _ => {}
                 }
             }
@@ -1251,6 +1288,9 @@ pub enum Outcome {
     VideoMainland,
     /// A video on managed without the coins for its minutes (or signed out): not read.
     VideoNeedsCoins,
+    /// A page on managed whose size costs more than the balance (relay `digest.ts`): not digested;
+    /// its text goes instead.
+    PageNeedsCoins,
     /// The provider refused the BYOK key: no note, since the request that follows fails the same
     /// way and the panel says what to do (`byok_key_rejected`). Said once, not as "not digested,
     /// the page text went instead" -- a video has no page text (2026-12-09).
@@ -1269,6 +1309,7 @@ impl Outcome {
             Outcome::YoutubeMainland => "tutorial_youtube_mainland",
             Outcome::VideoMainland => "tutorial_video_mainland",
             Outcome::VideoNeedsCoins => "tutorial_video_needs_coins",
+            Outcome::PageNeedsCoins => "tutorial_page_needs_coins",
             Outcome::KeyRejected => "tutorial_key_rejected",
         }
     }
@@ -1477,6 +1518,19 @@ impl TutorialDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page digest on managed says its size and, for a web page, its host (relay `digest.ts`).
+    #[test]
+    fn a_digest_tool_carries_its_size_and_host() {
+        let m = vec![serde_json::json!({"role": "user", "content": "short page"})];
+        let t = sized_tool(digest::tool(), &m, "https://WWW.NavisualGuide.com/zh/guides/x/", digest::SIZE_EDGES);
+        assert_eq!(t["digest_size"], "small");
+        assert_eq!(t["digest_source"], "www.navisualguide.com");
+        let f = sized_tool(digest::tool(), &m, "C:\\docs\\a.docx", digest::SIZE_EDGES);
+        assert!(f.get("digest_source").is_none(), "a file has no host");
+        let big = vec![serde_json::json!({"role": "user", "content": "x".repeat(50_000)})];
+        assert_eq!(sized_tool(digest::tool(), &big, "", (12_000, 24_000))["digest_size"], "medium");
+    }
 
     #[test]
     fn a_long_page_is_cut_before_a_heading_in_each_parts_second_half() {

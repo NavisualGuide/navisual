@@ -225,6 +225,24 @@ impl AiRouter {
 
     /// µ$ coin balance from the relay's last paid request (None for non-managed
     /// or before any paid request this session).
+    /// A tutorial digest's prices by size, as the relay last said (`X-Digest-Prices`).
+    pub fn get_managed_digest_prices(&self) -> Option<crate::ai::managed::DigestPrices> {
+        if let Some(ApiClient::Managed(ref c)) = self.client {
+            c.digest_prices()
+        } else {
+            None
+        }
+    }
+
+    /// µ$ the last page digest was charged (`X-Digest-Charged`), once.
+    pub fn take_managed_digest_charged(&self) -> Option<i64> {
+        if let Some(ApiClient::Managed(ref c)) = self.client {
+            c.take_digest_charged()
+        } else {
+            None
+        }
+    }
+
     /// µ$ a tutorial part costs to read, as the relay last said (`X-Digest-Part-Price`).
     pub fn get_managed_digest_part_price(&self) -> Option<i64> {
         if let Some(ApiClient::Managed(ref c)) = self.client {

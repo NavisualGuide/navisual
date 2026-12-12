@@ -49,6 +49,31 @@ struct AccountState {
     /// µ$ a minute of tutorial video costs, from each paid response's `X-Video-Minute-Price`
     /// (relay `video.ts`, 2026-12-11). None = not seen yet; the panel shows its own constant.
     video_minute_price: Option<i64>,
+    /// A tutorial digest's prices by size, from `X-Digest-Prices` (relay `digest.ts`, 2026-12-12).
+    digest_prices: Option<DigestPrices>,
+    /// µ$ the last page digest was charged (`X-Digest-Charged`), taken once by the panel.
+    digest_charged: Option<i64>,
+}
+
+/// What a tutorial digest costs by its size (relay `digest.ts`): µ$ for small, medium and large,
+/// and the estimated input tokens up to which small and medium run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DigestPrices {
+    pub micro: [i64; 3],
+    pub edges: (usize, usize),
+}
+
+impl DigestPrices {
+    /// `"60000,90000,120000;12000,24000"`, as the relay sends it.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (prices, edges) = s.split_once(';')?;
+        let p: Vec<i64> = prices.split(',').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
+        let e: Vec<usize> = edges.split(',').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
+        match (p.as_slice(), e.as_slice()) {
+            (&[a, b, c], &[x, y]) if a >= 0 && a <= b && b <= c && x <= y => Some(Self { micro: [a, b, c], edges: (x, y) }),
+            _ => None,
+        }
+    }
 }
 
 pub struct ManagedClient {
@@ -158,6 +183,15 @@ impl ManagedClient {
         self.account.lock().video_minute_price
     }
 
+    pub fn digest_prices(&self) -> Option<DigestPrices> {
+        self.account.lock().digest_prices
+    }
+
+    /// µ$ the last page digest was charged, once.
+    pub fn take_digest_charged(&self) -> Option<i64> {
+        self.account.lock().digest_charged.take()
+    }
+
     /// Opens an upload of a tutorial video for Gemini to watch (relay `handleVideoUpload`,
     /// 2026-12-11): the relay asks Google with its key and returns where to send the bytes, with
     /// no key, and the file's uri to name in the digest request. `seconds` is the stretch to be
@@ -262,6 +296,10 @@ impl ManagedClient {
         // minutes (`tutorial::video_tool`); it rides on the tool here and goes on the request.
         let mut tool = tool;
         let video_seconds = tool.as_object_mut().and_then(|t| t.remove("video_seconds"));
+        // A page digest's estimated size and the page's host, likewise (`tutorial::sized_tool`):
+        // the relay charges by size, and our own guides free (relay `digest.ts`).
+        let digest_size = tool.as_object_mut().and_then(|t| t.remove("digest_size"));
+        let digest_source = tool.as_object_mut().and_then(|t| t.remove("digest_source"));
         // A video watched, a narration written down or a tutorial read can take the relay its
         // whole 140 s (Gemini on 15 minutes; omni-flash on a long part), past the usual timeout.
         let long = name == "tutorial_digest"
@@ -279,6 +317,12 @@ impl ManagedClient {
         });
         if let Some(v) = video_seconds {
             payload["video_seconds"] = v;
+        }
+        if let Some(v) = digest_size {
+            payload["digest_size"] = v;
+        }
+        if let Some(v) = digest_source {
+            payload["digest_source"] = v;
         }
         let body = self.post_relay(&payload, long).await?;
         let is_responses_shape = body.get("output").is_some();
@@ -462,6 +506,15 @@ impl ManagedClient {
             .get("x-video-minute-price")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<i64>().ok());
+        let digest_prices = resp.headers().get("x-digest-prices").and_then(|v| v.to_str().ok()).and_then(DigestPrices::parse);
+        let digest_charged = resp
+            .headers()
+            .get("x-digest-charged")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok());
+        if let Some(c) = digest_charged {
+            log::info!("[managed] the tutorial digest was charged {} µ$", c);
+        }
 
         {
             let mut acct = self.account.lock();
@@ -476,6 +529,12 @@ impl ManagedClient {
             }
             if let Some(p) = video_price {
                 acct.video_minute_price = Some(p);
+            }
+            if let Some(p) = digest_prices {
+                acct.digest_prices = Some(p);
+            }
+            if digest_charged.is_some() {
+                acct.digest_charged = digest_charged;
             }
             // The two balance headers are mutually exclusive per relay branch: handleFree
             // sends X-Free-Remaining, handlePaid sends X-Coin-Balance. Use whichever
@@ -947,6 +1006,18 @@ pub(crate) fn navigate_step_tool() -> Value {
 #[cfg(test)]
 mod tests {
     use super::try_recover_leaked_json;
+
+    #[test]
+    fn digest_prices_are_read_as_the_relay_sends_them() {
+        use super::DigestPrices;
+        assert_eq!(
+            DigestPrices::parse("60000,90000,120000;12000,24000"),
+            Some(DigestPrices { micro: [60_000, 90_000, 120_000], edges: (12_000, 24_000) })
+        );
+        assert_eq!(DigestPrices::parse("60000,90000;12000,24000"), None);
+        assert_eq!(DigestPrices::parse("90000,60000,120000;12000,24000"), None, "out of order");
+        assert_eq!(DigestPrices::parse("junk"), None);
+    }
 
     #[test]
     fn recovers_fenced_json() {

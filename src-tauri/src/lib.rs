@@ -5870,6 +5870,13 @@ async fn guide_inner(
     if let Some(price) = router.get_managed_digest_part_price() {
         let _ = app.emit("digest_price_update", price);
     }
+    // A digest's prices by size, and what the one just read was charged (relay `digest.ts`).
+    if let Some(p) = router.get_managed_digest_prices() {
+        let _ = app.emit("digest_prices_update", p.micro);
+    }
+    if let Some(charged) = router.take_managed_digest_charged() {
+        let _ = app.emit("digest_charged", charged);
+    }
     if let Some(price) = router.get_managed_video_minute_price() {
         let _ = app.emit("video_price_update", price);
     }
@@ -7127,6 +7134,13 @@ async fn send_correction_inner(
     }
     if let Some(price) = router.get_managed_digest_part_price() {
         let _ = app.emit("digest_price_update", price);
+    }
+    // A digest's prices by size, and what the one just read was charged (relay `digest.ts`).
+    if let Some(p) = router.get_managed_digest_prices() {
+        let _ = app.emit("digest_prices_update", p.micro);
+    }
+    if let Some(charged) = router.take_managed_digest_charged() {
+        let _ = app.emit("digest_charged", charged);
     }
     if let Some(price) = router.get_managed_video_minute_price() {
         let _ = app.emit("video_price_update", price);
@@ -8443,6 +8457,13 @@ async fn watch_on_tutorial(app: AppHandle, state: State<'_, AppState>) -> Result
     }
     if let Some(price) = router.get_managed_digest_part_price() {
         let _ = app.emit("digest_price_update", price);
+    }
+    // A digest's prices by size, and what the one just read was charged (relay `digest.ts`).
+    if let Some(p) = router.get_managed_digest_prices() {
+        let _ = app.emit("digest_prices_update", p.micro);
+    }
+    if let Some(charged) = router.take_managed_digest_charged() {
+        let _ = app.emit("digest_charged", charged);
     }
     if let Some(price) = router.get_managed_video_minute_price() {
         let _ = app.emit("video_price_update", price);

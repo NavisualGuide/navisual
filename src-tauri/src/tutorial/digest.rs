@@ -65,6 +65,71 @@ pub fn est_tokens(text: &str) -> usize {
     text.chars().map(weight).sum::<f64>().ceil() as usize
 }
 
+/// Tokens one attached picture is counted at, by Gemini at low media resolution: the relay's
+/// managed digests (relay `digest.ts`). Measured 2026-12-12 (plan 7.2): wikiHow's 10 pictures and
+/// GIMP's 16 came to 265-270 each.
+const PICTURE_TOKENS: usize = 280;
+
+/// Tokens of one character of a request, by class. Not [`weight`], which cuts parts and stays as
+/// measured on prose: a request also carries the tool's schema and every picture's machine-read
+/// lines, each with its box (`[6,273,42,284] Transform:`), and Gemini counts a digit as a token.
+/// Fitted 2026-12-12 on the 10 pages' requests sent without pictures (plan 7.2): within -4% to
+/// +31% of Gemini's count, high on prose, closest on the GIMP page's 45,000 characters of
+/// screenshot text (5,000 of [`weight`] put it at half).
+fn request_weight(c: char) -> f64 {
+    if c.is_ascii_alphabetic() {
+        0.3
+    } else if c.is_ascii_digit() {
+        1.0
+    } else if c.is_ascii_whitespace() {
+        0.0
+    } else if c.is_ascii() {
+        0.8
+    } else {
+        [0.0, 1.0, 0.5][usize::from(kind(c))]
+    }
+}
+
+/// Input tokens a digest request comes to, estimated before it is sent: its text by
+/// [`request_weight`], each attached picture at [`PICTURE_TOKENS`], the tool's schema once, and
+/// 5% over. It decides the size the app declares to the relay, which charges the smaller of the
+/// declared size and the counted one -- so it errs high.
+pub fn est_request_tokens(messages: &[Value], tool: &Value) -> usize {
+    let text = |s: &str| s.chars().map(request_weight).sum::<f64>();
+    let mut tokens = text(&tool.to_string());
+    for m in messages {
+        match &m["content"] {
+            Value::String(s) => tokens += text(s),
+            Value::Array(parts) => {
+                for p in parts {
+                    match p["type"].as_str() {
+                        Some("text") => tokens += text(p["text"].as_str().unwrap_or_default()),
+                        Some("image_url") => tokens += PICTURE_TOKENS as f64,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (tokens * 1.05).ceil() as usize
+}
+
+/// The size a digest request is declared at (relay `digest.ts`): small up to `edges.0` estimated
+/// tokens, medium up to `edges.1`, else large. The relay says the edges (`X-Digest-Prices`).
+pub fn size_of(tokens: usize, edges: (usize, usize)) -> &'static str {
+    if tokens <= edges.0 {
+        "small"
+    } else if tokens <= edges.1 {
+        "medium"
+    } else {
+        "large"
+    }
+}
+
+/// The edges until the relay has said its own.
+pub const SIZE_EDGES: (usize, usize) = (12_000, 24_000);
+
 /// The longest start of `text` within `max` estimated tokens, or None when all of it fits.
 pub fn cut_to_tokens(text: &str, max: usize) -> Option<&str> {
     let mut used = 0.0;
@@ -658,6 +723,22 @@ screen, and say which in one short clause; if none clearly fits, ask the user wh
 mod tests {
     use super::*;
     use crate::tutorial::{Block, ImageRef, Source};
+
+    /// A request's size: digits and punctuation weigh more than letters (screenshot text carries
+    /// boxes), each picture a fixed amount, and 5% over.
+    #[test]
+    fn a_request_is_sized_by_its_text_and_pictures() {
+        let tool = json!({});
+        let est = |content: Value| est_request_tokens(&[json!({"role": "user", "content": content})], &tool);
+        let base = est(json!(""));
+        assert!(est(json!("[6,273,42,284]")) > est(json!("Transform ab")), "digits cost more than letters");
+        assert!((2..=3).contains(&(est(json!("设置")) - base)), "two CJK characters, 5% over");
+        let one = est(json!([{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA"}}]));
+        assert!((293..=295).contains(&(one - base)), "a picture at low resolution, 5% over");
+        assert_eq!(size_of(12_000, SIZE_EDGES), "small");
+        assert_eq!(size_of(12_001, SIZE_EDGES), "medium");
+        assert_eq!(size_of(24_001, SIZE_EDGES), "large");
+    }
 
     #[test]
     fn a_later_part_is_numbered_on_from_the_steps_before() {

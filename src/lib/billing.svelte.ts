@@ -39,6 +39,11 @@ export const TIER_COINS: Record<string, number> = { free: 0, speed: 6, regular: 
  *  (`billing.digestPartCoins`), so a retune needs no release. */
 export const DIGEST_PART_COINS = 24;
 
+/** Coins a tutorial digest costs by its size, small, medium and large (relay `digest.ts`,
+ *  founder 2026-12-12): what the request sends, estimated before it goes. The relay's
+ *  `X-Digest-Prices` overrides them (`billing.digestSizeCoins`). */
+export const DIGEST_SIZE_COINS: [number, number, number] = [12, 18, 24];
+
 /** Coins a minute of tutorial video costs on managed, any tier, a started minute counted whole
  *  (relay `video.ts`, the founder's 6 of 2026-12-08, kept 2026-12-11). The relay's
  *  `X-Video-Minute-Price` overrides it (`billing.videoMinuteCoins`). */
@@ -62,6 +67,8 @@ class Billing {
   coinBalanceMicro = $state<number | null>(null);
   /** Coins a tutorial part costs, as the relay last said; null until it has. */
   digestPartCoins = $state<number | null>(null);
+  /** Coins a digest costs by size (small, medium, large), as the relay last said; null until it has. */
+  digestSizeCoins = $state<[number, number, number] | null>(null);
   /** Coins a minute of tutorial video costs, as the relay last said; null until it has. */
   videoMinuteCoins = $state<number | null>(null);
   /**

@@ -18,7 +18,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { prettyHotkey, acceleratorCombo, combosInText, comboLabel } from "./lib/hotkey";
   import { DEFAULT_THICKNESS, strokeScale } from "./lib/overlay-weight";
   import { providerName } from "./lib/providers";
-  import { billing, MICRO_PER_COIN, TIER_COINS, DIGEST_PART_COINS, VIDEO_MINUTE_COINS, requestsPerTier } from "./lib/billing.svelte";
+  import { billing, MICRO_PER_COIN, TIER_COINS, DIGEST_SIZE_COINS, VIDEO_MINUTE_COINS, requestsPerTier } from "./lib/billing.svelte";
   import { account } from "./lib/account.svelte";
   import { i18n, t, packStarter, fmtNum, fmtDate, localeFromTag, siteUrl, UI_LANGUAGE_CHOICES, UI_LANGUAGE_LABELS } from "./lib/i18n.svelte";
   import type { MessageKey } from "./locales/en";
@@ -428,6 +428,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     tutorial_youtube_mainland: "tut.noteYoutubeMainland",
     tutorial_video_mainland: "tut.noteVideoMainland",
     tutorial_video_needs_coins: "err.videoNeedsCoins",
+    tutorial_page_needs_coins: "tut.morePageNeedsCoins",
     video_unreadable: "err.videoUnreadable",
     video_cancelled: "tut.videoStopped",
   };
@@ -452,6 +453,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     tutorial_page_video_address: "tut.notePageVideoAddress",
     tutorial_video_mainland: "tut.noteVideoMainland",
     tutorial_video_needs_coins: "tut.noteVideoNeedsCoins",
+    tutorial_page_needs_coins: "tut.notePageNeedsCoins",
   };
   const TUTORIAL_RISKS: Record<TutorialRisk, MessageKey> = {
     install: "tut.riskInstall",
@@ -3606,15 +3608,31 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     return settingsForm.managed_tier !== "free" || billing.freeRemaining === 0;
   }
 
-  // What a part costs: the relay's word once it has given it, else the constant.
-  function digestCoins(): number {
-    return billing.digestPartCoins ?? DIGEST_PART_COINS;
+  // What reading costs, smallest to largest: priced by the size of what is sent (relay
+  // `digest.ts`, 2026-12-12), known only once the page is read, so a button names the range and
+  // the history says what it came to (`digest_charged`). The relay's word once it has given it.
+  function digestRange(): { lo: number; hi: number } {
+    const c = billing.digestSizeCoins ?? DIGEST_SIZE_COINS;
+    return { lo: c[0], hi: c[2] };
+  }
+
+  // Our own guides are read free (relay `digest.ts`; founder, 2026-12-12), so nothing is asked.
+  function ourGuide(host: string | null | undefined): boolean {
+    return !!host && /(^|\.)navisualguide\.com$/i.test(host);
+  }
+
+  function hostOf(url: string | null | undefined): string | null {
+    try {
+      return url ? new URL(url).hostname : null;
+    } catch {
+      return null;
+    }
   }
 
   // True when the reading may go ahead; else a note says why it did not.
   function digestAffordable(): boolean {
-    if (!digestCharged() || billing.coins == null || billing.coins >= digestCoins()) return true;
-    addToHistory("system", "📖 " + t("tut.notEnoughCoins", { n: digestCoins(), have: billing.coins }));
+    if (!digestCharged() || billing.coins == null || billing.coins >= digestRange().lo) return true;
+    addToHistory("system", "📖 " + t("tut.notEnoughCoins", { n: digestRange().lo, have: billing.coins }));
     return false;
   }
 
@@ -3683,7 +3701,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       : await invoke<{ entry: string; host: string; video_s: number | null } | null>("tutorial_entry", { task: taskText }).catch(() => null);
     // A YouTube video on managed is priced by its minutes (`video_s`), and asked like a page.
     const videoS = entry?.video_s ?? null;
-    const charged = videoS != null ? videoCharged() : digestCharged();
+    const charged = videoS != null ? videoCharged() : digestCharged() && !ourGuide(entry?.host);
     if (entry?.entry === "ask" || (entry?.entry === "read" && charged)) {
       tutorialAsk = { host: entry.host, task: taskText, isReply, userEntryId, prevPhase, videoS };
       return;
@@ -4660,6 +4678,16 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     listen<number>("digest_price_update", (event) => {
       billing.digestPartCoins = Math.round(event.payload / MICRO_PER_COIN);
     });
+    listen<[number, number, number]>("digest_prices_update", (event) => {
+      const c = event.payload.map((m) => Math.round(m / MICRO_PER_COIN));
+      billing.digestSizeCoins = [c[0], c[1], c[2]];
+    });
+    // What reading the tutorial just came to, by its size (relay `digest.ts`): the button said
+    // a range, so the history says the price.
+    listen<number>("digest_charged", (event) => {
+      const n = Math.round(event.payload / MICRO_PER_COIN);
+      addToHistory("system", "📖 " + (n === 0 ? t("tut.digestChargedFree") : t("tut.digestCharged", { n })));
+    });
     listen<number>("video_price_update", (event) => {
       billing.videoMinuteCoins = Math.round(event.payload / MICRO_PER_COIN);
     });
@@ -5155,7 +5183,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
           <div class="tut-more">
             <span class="tut-more-text">{t("tut.readParts", { k: tutorialCard.more_parts[0], of: tutorialCard.more_parts[1] })}</span>
             <button class="tut-drop" onclick={watchOn} disabled={watchingOn} title={t("tut.readTitle")}>
-              {watchingOn ? t("tut.readBusy") : digestCharged() ? t("tut.readButtonPrice", { n: digestCoins() }) : t("tut.readButton")}
+              {watchingOn ? t("tut.readBusy") : digestCharged() && !ourGuide(hostOf(tutorialCard.url)) ? t("tut.readButtonPrice", digestRange()) : t("tut.readButton")}
             </button>
           </div>
         {:else if tutorialCard.more_after_s != null}
@@ -5688,7 +5716,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
         <span class="stale-text">{t("tut.askText", { host: tutorialAsk.host })}</span>
         <div class="notarget-actions">
           <button class="stale-action" onclick={() => answerTutorialAsk("read")}>
-            {#if tutorialAsk.videoS != null && videoCharged()}{t("tut.askWatchPrice", { n: videoCoins(tutorialAsk.videoS) })}{:else if digestCharged()}{t("tut.askReadPrice", { n: digestCoins() })}{:else}{t("tut.askRead")}{/if}
+            {#if tutorialAsk.videoS != null && videoCharged()}{t("tut.askWatchPrice", { n: videoCoins(tutorialAsk.videoS) })}{:else if digestCharged() && !ourGuide(tutorialAsk.host)}{t("tut.askReadPrice", digestRange())}{:else}{t("tut.askRead")}{/if}
           </button>
           <button class="stale-action" onclick={() => answerTutorialAsk("skip")}>{t("tut.askSkip")}</button>
         </div>
@@ -5772,7 +5800,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
             {#if pastedPage.video_first_min != null}<span class="pasted-chip-meta"> · {t("tut.videoFirstPart", { n: pastedPage.video_first_min })}</span>{/if}
             {#if pastedPage.video_s != null && settingsForm.api_provider === "managed"}
               {#if videoCharged()}<span class="pasted-chip-meta"> · {t("tut.videoPrice", { n: videoCoins(pastedPage.video_s) })}</span>{/if}
-            {:else if digestCharged()}<span class="pasted-chip-meta"> · {t("tut.digestPrice", { n: digestCoins() })}</span>{/if}
+            {:else if digestCharged() && !ourGuide(pastedPage.host)}<span class="pasted-chip-meta"> · {t("tut.digestPrice", digestRange())}</span>{/if}
           </span>
           <button class="stale-dismiss" onclick={dropPastedPage} title={t("tut.pastedRemove")} aria-label={t("tut.pastedRemove")}>✕</button>
         </div>
