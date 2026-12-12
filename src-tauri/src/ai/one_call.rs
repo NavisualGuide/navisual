@@ -216,6 +216,10 @@ pub fn gemini_body(messages: &[Value], tool: &Value, thinking: Option<Value>) ->
         .iter()
         .flat_map(parts)
         .find_map(|p| p["file_data"]["resolution"].as_str().map(str::to_string));
+    // The digest cost test (`tutorial::eval`, NAVISUAL_DIGEST_MEDIA_RES) asks the same of a page's
+    // pictures: Gemini 4 bills a picture by this setting, not by its pixels (2026-12-12).
+    #[cfg(test)]
+    let resolution = resolution.or_else(|| std::env::var("NAVISUAL_DIGEST_MEDIA_RES").ok().filter(|r| !r.is_empty()));
     if let Some(r) = resolution {
         body["generationConfig"]["mediaResolution"] = json!(format!("MEDIA_RESOLUTION_{}", r.to_ascii_uppercase()));
     }

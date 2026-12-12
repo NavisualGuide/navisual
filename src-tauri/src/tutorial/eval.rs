@@ -18,6 +18,13 @@
 //!   NAVISUAL_DIGEST_ROUNDS   default 1
 //!   NAVISUAL_DIGEST_OUT      the results file (JSON lines, appended)
 //!   NAVISUAL_DIGEST_TEXT_ONLY=1  attach no pictures (their machine-read text still goes)
+//!   NAVISUAL_DIGEST_SIDE     pictures made smaller first, to at most this many pixels on the long
+//!                            side (the app sends `images::SEND_SIDE`, 1024)
+//!   NAVISUAL_DIGEST_EFFORT   the thinking level (`reasoning_effort`); the relay asks `low`
+//!   NAVISUAL_DIGEST_MEDIA_RES  low, medium or high: Gemini's media resolution for the pictures
+//!                            (BYOK Gemini entries only; read in `one_call::gemini_body`)
+//!
+//! A long page is digested as the app does it: its first part, with that part's pictures.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -35,6 +42,23 @@ use crate::ai::session::SessionManager;
 struct Item {
     id: String,
     url: String,
+}
+
+/// A picture the model sees, made smaller: at most `side` on the long side, JPEG quality 80 as
+/// the app sends (`images::send_jpeg`). Pictures already that small are left alone.
+fn shrink(jpeg: &[u8], side: u32) -> Vec<u8> {
+    let img = image::load_from_memory(jpeg).expect("decode picture").to_rgb8();
+    let (w, h) = img.dimensions();
+    if w.max(h) <= side {
+        return jpeg.to_vec();
+    }
+    let (sw, sh) = super::images::fit(w, h, side, 1.0);
+    let small = image::imageops::resize(&img, sw, sh, image::imageops::FilterType::Triangle);
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(small)
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80))
+        .expect("encode picture");
+    out
 }
 
 fn env(key: &str) -> String {
@@ -56,6 +80,8 @@ async fn digest_the_test_set() {
     let models: Vec<String> = env("NAVISUAL_DIGEST_MODELS").split(',').map(|s| s.trim().to_string()).collect();
     let rounds: usize = std::env::var("NAVISUAL_DIGEST_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let text_only = std::env::var("NAVISUAL_DIGEST_TEXT_ONLY").is_ok_and(|v| v == "1");
+    let side: Option<u32> = std::env::var("NAVISUAL_DIGEST_SIDE").ok().and_then(|s| s.parse().ok());
+    let effort = std::env::var("NAVISUAL_DIGEST_EFFORT").ok().filter(|s| !s.is_empty());
     let out_path = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
     let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&out_path).expect("results file");
 
@@ -119,18 +145,38 @@ async fn digest_the_test_set() {
                 config.managed_model = model.clone();
             }
         }
+        if let Some(effort) = &effort {
+            config.reasoning_effort = Some(effort.clone());
+        }
         let mut router = AiRouter::new(config, CostTracker::new(None), SessionManager::new(session_dir.clone()), None);
         for round in 1..=rounds {
             for (item, page, read_ms) in &pages {
-                let mut pictures = page.picture_inputs();
+                // As the app sends it (`first_turn_block`): a long page's first part, with that
+                // part's pictures.
+                let pieces = page.doc.parts(digest::MAX_PART_TOKENS);
+                let long = pieces.len() > 1;
+                let mut pictures = if long { page.picture_inputs_in(pieces[0].clone()) } else { page.picture_inputs() };
                 if text_only {
                     pictures.iter_mut().for_each(|p| p.jpeg = None);
                 }
+                let shrunk: Vec<Option<Vec<u8>>> = match side {
+                    Some(s) => pictures.iter().map(|p| p.jpeg.map(|j| shrink(j, s))).collect(),
+                    None => Vec::new(),
+                };
+                if side.is_some() {
+                    for (p, j) in pictures.iter_mut().zip(&shrunk) {
+                        p.jpeg = j.as_deref();
+                    }
+                }
                 let attached = pictures.iter().filter(|p| p.jpeg.is_some()).count();
+                let picture_bytes: usize = pictures.iter().filter_map(|p| p.jpeg.map(<[u8]>::len)).sum();
+                let messages = if long {
+                    digest::part_messages(&page.doc, &pictures, 0, &pieces)
+                } else {
+                    digest::messages(&page.doc, &pictures)
+                };
                 let started = Instant::now();
-                let sent = router
-                    .send_tool_request(digest::messages(&page.doc, &pictures), digest::tool(), digest::MAX_TOKENS, None)
-                    .await;
+                let sent = router.send_tool_request(messages, digest::tool(), digest::MAX_TOKENS, None).await;
                 let ms = started.elapsed().as_millis();
                 let row = match sent {
                     Ok((args, input, output)) => {
@@ -144,6 +190,7 @@ async fn digest_the_test_set() {
                         );
                         json!({
                             "run": run_id, "id": item.id, "model": model, "round": round,
+                            "side": side, "effort": effort, "media_res": std::env::var("NAVISUAL_DIGEST_MEDIA_RES").ok(), "parts": pieces.len(), "picture_bytes": picture_bytes,
                             "text_only": text_only, "attached": attached, "pictures": pictures.len(),
                             "read_ms": read_ms, "ms": ms, "in": input, "out": output,
                             "digest": d, "args": args,
