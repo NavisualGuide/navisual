@@ -8122,14 +8122,18 @@ const TUTORIAL_PICKER: u128 = 0x6e3b1c9a_4d2f_4b7e_9a51_2c8f0d7e1a43;
 /// The site of the page open in window `hwnd`, when it is a browser showing a web page: the
 /// panel then offers to follow that page (plan 3.4). `None` for any other window.
 #[tauri::command]
-async fn browser_page_offer(hwnd: u64) -> Result<Option<String>, String> {
+async fn browser_page_offer(hwnd: u64) -> Result<Option<serde_json::Value>, String> {
     #[cfg(windows)]
     {
         let address = tokio::task::spawn_blocking(move || tutorial::open_page::address_of(hwnd as usize))
             .await
             .ok()
             .flatten();
-        Ok(address.and_then(|a| Some(url::Url::parse(&a).ok()?.host_str()?.trim_start_matches("www.").to_string())))
+        // The address too, so the panel can leave out the page it is already following.
+        Ok(address.and_then(|a| {
+            let host = url::Url::parse(&a).ok()?.host_str()?.trim_start_matches("www.").to_string();
+            Some(serde_json::json!({ "host": host, "address": a }))
+        }))
     }
     #[cfg(not(windows))]
     {

@@ -765,7 +765,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "tut.noteNotTutorial": "这个网页不像要照着做的步骤，接下来按屏幕带。",
   "tut.noteNotDigested": "教程没能整理成步骤。第一步参考了网页原文，之后按屏幕带。",
   "tut.noteYoutubeNeedsGemini": "看 YouTube 视频要用你自己的 Gemini key，或者在中国大陆以外用托管模式（按分钟收金币），在设置里的「服务商」切换。接下来按屏幕带。",
-  "tut.noteRefused": "这个网站不让 Navisual 读取网页。请在浏览器里打开，全选、复制，把步骤粘贴到这里。如果图片要紧，也可以打印成 PDF（Ctrl+P，选“另存为 PDF”），再用 📎 附加。",
+  "tut.noteRefused": "这个网站不让 Navisual 下载网页。请在 Chrome 或 Edge 里打开它，Navisual 看着那个窗口时，输入框上方的 🌐 就能读。用别的浏览器的话，全选、复制，把步骤粘贴到这里。如果图片要紧，也可以打印成 PDF（Ctrl+P，选“另存为 PDF”），再用 📎 附加。",
   "tut.noteNotFound": "这个地址找不到网页。请检查链接，或把步骤粘贴到这里。",
   "tut.noteNotPage": "这个地址不是 Navisual 能读的网页。请把步骤粘贴到这里。",
   "tut.noteTooLarge": "网页太长了，读不完。请把需要的那一段粘贴到这里。",

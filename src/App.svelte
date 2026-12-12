@@ -382,7 +382,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   let pastedSending: typeof pastedPage = null;
   /// The site of the page open in the target window when it is a browser (plan 3.4): the panel
   /// offers to follow it. Checked when the target changes and when the panel takes focus.
-  let browserOffer = $state<string | null>(null);
+  let browserOffer = $state<{ host: string; address: string } | null>(null);
   // A file is being dragged over the panel: the drop hint shows.
   let dragActive = $state(false);
   /// The name of a file being read (a PDF takes about half a second a page), else null.
@@ -3302,6 +3302,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 
   function applyResponse(res: GuideResponse, idx: number, token: number) {
     if (token !== requestToken) return;
+    // The browser may show another page by now (a tab the step opened); ~30 ms (open_page.rs).
+    refreshBrowserOffer();
     // D1: a no-step, no-question reply while steps were in flight = the AI saying
     // the task looks complete — the prior guidance succeeded. Without this label
     // the FINAL step of every successful session goes unlabeled ('worked' only
@@ -3560,8 +3562,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       return;
     }
     try {
-      const host = await invoke<string | null>("browser_page_offer", { hwnd });
-      if (sharedApp?.hwnd === hwnd) browserOffer = host;
+      const offer = await invoke<{ host: string; address: string } | null>("browser_page_offer", { hwnd });
+      if (sharedApp?.hwnd === hwnd) browserOffer = offer;
     } catch {
       browserOffer = null;
     }
@@ -5717,10 +5719,12 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       {#if dragActive}
         <div class="drop-hint" role="status">{t("tut.dropHint")}</div>
       {/if}
-      {#if browserOffer && !pastedPage && !attaching && phase === "idle" && sharedApp}
-        <button class="open-page-offer" onclick={followOpenPage} title={browserOffer}>
+      <!-- Mid-task too (founder, 2026-12-11: Zhihu refused the download while it stood open in
+           the pinned Edge, and nothing offered to read it there); never the page already followed. -->
+      {#if browserOffer && !pastedPage && !attaching && phase !== "thinking" && sharedApp && browserOffer.address !== tutorialCard?.url}
+        <button class="open-page-offer" onclick={followOpenPage} title={browserOffer.address}>
           {t("tut.openPageOffer", { app: friendlyName(sharedApp.exe_name) || sharedApp.app_name })}
-          <span class="pasted-chip-meta"> · {browserOffer}</span>
+          <span class="pasted-chip-meta"> · {browserOffer.host}</span>
         </button>
       {/if}
       {#if omniAsk}
