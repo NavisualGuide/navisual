@@ -77,6 +77,50 @@ pub(crate) fn strip_trailing_ellipsis(target: &str) -> (String, bool) {
     }
 }
 
+/// The target without a bracket or quote pair around the whole of it: `【点击前往】` -> `点击前往`.
+///
+/// A web page often prints a link inside brackets that are plain text beside it, and the model
+/// copies them from the screenshot. The control's name has no brackets, so every pass missed it:
+/// freedidi.com, 2026-12-11 -- the A11y name search found nothing, the AI-box probe stood on the
+/// link "点击前往" and was refused by name on a screen-scope pin, OCR read the brackets as
+/// `（点击前往〕` and scored 0.5. The name patterns already allow punctuation around a name, so
+/// dropping the pair loosens nothing. Only a matching pair is removed, and only when the inside
+/// holds neither bracket (`(a) and (b)` stays) and still has a letter or digit (`[ ]` stays).
+#[cfg(windows)]
+pub(crate) fn strip_wrapping_pair(target: &str) -> String {
+    const PAIRS: &[(char, char)] = &[
+        ('【', '】'),
+        ('[', ']'),
+        ('「', '」'),
+        ('『', '』'),
+        ('《', '》'),
+        ('〈', '〉'),
+        ('〔', '〕'),
+        ('(', ')'),
+        ('（', '）'),
+        ('"', '"'),
+        ('“', '”'),
+        ('‘', '’'),
+        ('\'', '\''),
+    ];
+    let mut s = target.trim();
+    loop {
+        let mut chars = s.chars();
+        let (Some(first), Some(last)) = (chars.next(), chars.next_back()) else {
+            break;
+        };
+        let Some(&(open, close)) = PAIRS.iter().find(|(o, c)| *o == first && *c == last) else {
+            break;
+        };
+        let inner = s[first.len_utf8()..s.len() - last.len_utf8()].trim();
+        if inner.contains(open) || inner.contains(close) || !inner.chars().any(char::is_alphanumeric) {
+            break;
+        }
+        s = inner;
+    }
+    s.to_string()
+}
+
 /// S.1 (v0.7 Workstream S) — one entry of the Structured-Context element snapshot: an
 /// interactive, named, on-screen UIA element enumerated at AI-capture time. The list is
 /// sent to the AI (id | role | name | center) so it can *select* instead of grounding;
@@ -188,5 +232,23 @@ mod tests {
             strip_trailing_ellipsis("Playback"),
             ("Playback".to_string(), false)
         );
+    }
+
+    /// freedidi.com, 2026-12-11: the link is "点击前往", the page prints 【】 beside it.
+    #[test]
+    fn brackets_around_the_whole_target_are_dropped() {
+        use super::strip_wrapping_pair as s;
+        assert_eq!(s("【点击前往】"), "点击前往");
+        assert_eq!(s("[Save]"), "Save");
+        assert_eq!(s(" 「设置」 "), "设置");
+        assert_eq!(s("“OK”"), "OK");
+        assert_eq!(s("《【下载】》"), "下载");
+        // Not a pair around the whole of it, or nothing left to name: unchanged.
+        assert_eq!(s("(a) and (b)"), "(a) and (b)");
+        assert_eq!(s("[ ]"), "[ ]");
+        assert_eq!(s("()"), "()");
+        assert_eq!(s("C++"), "C++");
+        assert_eq!(s("Save (Ctrl+S)"), "Save (Ctrl+S)");
+        assert_eq!(s("【点击前往】 或 【网盘下载】"), "【点击前往】 或 【网盘下载】");
     }
 }

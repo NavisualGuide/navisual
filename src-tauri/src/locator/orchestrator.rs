@@ -136,6 +136,14 @@ pub fn locate(
     opts: &LocateOptions,
     pre_ocr: Option<(&[u8], Rect)>,
 ) -> Result<(Option<LocateResult>, LocateTrace)> {
+    // Brackets the model copied from around a link's text are not part of its name.
+    let unwrapped = super::strip_wrapping_pair(target_text);
+    let target_text = if unwrapped != target_text.trim() {
+        log::info!("[locate] {target_text:?}: looking for {unwrapped:?}, without the brackets around it");
+        unwrapped.as_str()
+    } else {
+        target_text
+    };
     // The target app's windows, read once: every pass is judged against the same picture.
     let filled;
     let opts = match opts.target_hwnd {

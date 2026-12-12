@@ -2497,11 +2497,18 @@ pub fn find_element(
                         .resolved_name
                         .as_deref()
                         .is_some_and(|n| name_re.is_match(&norm_dashes(n)));
-                    if !agrees {
+                    if !agrees && probe_hit.is_some() {
                         log::debug!(
                             "[a11y] bbox probe resolved {:?}, which does not match {target_text:?} \
                              on a shell surface — refusing it",
                             probe.resolved_name
+                        );
+                        // The trace said "accepted" here while the pointer fell back to the
+                        // model's box (freedidi.com, 2026-12-11).
+                        probe.accepted = false;
+                        probe.detail = format!(
+                            "refused: resolved {:?}, which does not match the target by name in a screen scope",
+                            probe.resolved_name.as_deref().unwrap_or("")
                         );
                     }
                     probe_hit.filter(|_| agrees)
