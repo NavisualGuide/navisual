@@ -319,6 +319,28 @@ fn label_apart_from_box(best: &LocateResult, desired_ct: Option<ControlType>, ai
     desired_ct.is_some_and(|ct| ct != ControlType::Text) && best.role == "Text" && apart
 }
 
+/// The static text `label` is the state word of the control `hit` ("Off" beside a switch): the
+/// control is named for the model's `nearby` label (equal once case, spaces and punctuation are
+/// dropped, or one inside the other), that name is not the target itself, and the two sit side by
+/// side on one line, no further apart than twice the label's height.
+fn state_label_of(label: &LocateResult, hit: &LocateResult, nearby: Option<&str>, target: &str) -> bool {
+    let squash = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let (Some(nearby), name) = (nearby.map(squash).filter(|n| n.chars().count() >= 3), squash(&hit.name)) else {
+        return false;
+    };
+    if name.chars().count() < 3 || nearby == squash(target) {
+        return false;
+    }
+    if !(name == nearby || name.contains(&nearby) || nearby.contains(&name)) {
+        return false;
+    }
+    let (a, b) = (label.bbox, hit.bbox);
+    let (acy, bcy) = (a.y + a.height as i32 / 2, b.y + b.height as i32 / 2);
+    let same_line = (acy - bcy).abs() <= a.height.max(b.height) as i32 / 2;
+    let gap = (a.x.max(b.x) - (a.x + a.width as i32).min(b.x + b.width as i32)).max(0);
+    same_line && gap <= 2 * a.height.max(10) as i32
+}
+
 /// Find a Button inside a composite item (the close X is a child of a browser TabItem, not
 /// reachable by walking up from a point on the tab body). Returns the first Button descendant,
 /// preferring one whose name mentions "close". Control-type id 50000 = Button.
@@ -492,8 +514,18 @@ fn ai_bbox_probe(
             ct,
             ControlType::TabItem | ControlType::ListItem | ControlType::TreeItem
         );
+    // A Windows switch (WinUI ToggleSwitch) is a Button that toggles, and models call it a
+    // checkbox: Settings > Night light, 2026-12-12, "role mismatch: Button ≠ CheckBox" on the
+    // Schedule night light switch the model had boxed. Only a Button that answers the toggle
+    // pattern counts, so a plain button beside a checkbox still does not.
+    let toggle_as_checkbox = desired_ct == Some(ControlType::CheckBox)
+        && ct == ControlType::Button
+        && el
+            .get_pattern::<uiautomation::patterns::UITogglePattern>()
+            .and_then(|p| p.get_toggle_state())
+            .is_ok();
     if let Some(want) = desired_ct {
-        if !ct_family_matches(ct, want) && !composite_as_button {
+        if !ct_family_matches(ct, want) && !composite_as_button && !toggle_as_checkbox {
             probe.detail = format!("role mismatch: {ct:?} ≠ {want:?}");
             return (None, probe);
         }
@@ -525,6 +557,8 @@ fn ai_bbox_probe(
         "accepted (descended item → close Button)".to_string()
     } else if composite_as_button {
         format!("accepted (composite {ct:?} as the button-role target)")
+    } else if toggle_as_checkbox {
+        "accepted (a Button that toggles, as the checkbox-role target)".to_string()
     } else {
         "accepted".to_string()
     };
@@ -2635,9 +2669,30 @@ pub fn find_element(
                     );
                 }
                 let (probe_hit, mut probe) = ai_bbox_probe(&automation, ai, desired_ct);
+                let probed = probe_hit.clone();
                 // A name match far away is not to be traded for a control that does not agree
                 // with the target at all (rule 14).
-                let probe_hit = probe_by_name(probe_hit, &mut probe, target_text);
+                let mut probe_hit = probe_by_name(probe_hit, &mut probe, target_text);
+                // ...unless the label is the control's own state word. Settings > Night light,
+                // 2026-12-12: target "Off", nearby "Schedule night light"; the regex found only
+                // the Text "Off" beside the switch, and the probe found the switch itself, named
+                // "Schedule night light", and refused it for sharing no word with "Off". A
+                // control named exactly what the model said is next to the target, touching the
+                // label the model named, is the target.
+                if probe_hit.is_none() && label_for_control {
+                    if let Some(hit) = probed.filter(|h| {
+                        state_label_of(&candidates[0], h, opts.nearby_text.as_deref(), target_text)
+                    }) {
+                        probe.accepted = true;
+                        probe.detail = format!(
+                            "accepted: {:?} is the control's state text; the control is named for \
+                             the nearby label {:?}",
+                            candidates[0].name, hit.name
+                        );
+                        log::info!("[a11y] bbox probe: {}", probe.detail);
+                        probe_hit = Some(hit);
+                    }
+                }
                 trace.bbox_probe = Some(probe);
                 let probe_hit = probe_hit.filter(|hit| probe_in_front(opts, hit, target_text));
                 if let Some(hit) = probe_hit {
@@ -3763,6 +3818,32 @@ mod label_tests {
         assert!(!label_apart_from_box(&found("Button", 395, 284, 851, 20), Some(ControlType::Button), ai));
         assert!(!label_apart_from_box(&heading, None, ai));
         assert!(!label_apart_from_box(&heading, Some(ControlType::Text), ai));
+    }
+
+    /// Settings > Night light, 2026-12-12: the Text "Off" at the regex, the switch at the box,
+    /// named for the row ("Schedule night light"), which is the model's nearby_text. On the
+    /// Display page the same switch measured 73x41 around its "Off".
+    #[test]
+    fn a_state_word_beside_a_switch_named_for_the_nearby_label_is_the_switch() {
+        let off = LocateResult { bbox: Rect { x: 1217, y: 338, width: 21, height: 20 }, name: "Off".into(), role: "Text".into(), confidence: 1.0 };
+        let switch = |name: &str, x: i32| LocateResult { bbox: Rect { x, y: 328, width: 73, height: 41 }, name: name.into(), role: "Button".into(), confidence: 1.0 };
+        let nearby = Some("Schedule night light");
+        // Around the label, or just right of it.
+        assert!(super::state_label_of(&off, &switch("Schedule night light", 1210), nearby, "Off"));
+        assert!(super::state_label_of(&off, &switch("Schedule night light", 1246), nearby, "Off"));
+        // Case and punctuation do not matter; a longer name holding the label still agrees.
+        assert!(super::state_label_of(&off, &switch("schedule night light", 1246), Some("Schedule night light:"), "Off"));
+        assert!(super::state_label_of(&off, &switch("Night light (off until 5:14 PM)", 1246), Some("Night light"), "Off"));
+        // A control named for something else, no nearby label, or one too short: refused.
+        assert!(!super::state_label_of(&off, &switch("Turn on now", 1246), nearby, "Off"));
+        assert!(!super::state_label_of(&off, &switch("Schedule night light", 1246), None, "Off"));
+        assert!(!super::state_label_of(&off, &switch("On", 1246), Some("On"), "Off"));
+        // A nearby label that is the target itself says nothing new.
+        assert!(!super::state_label_of(&off, &switch("Off", 1246), Some("Off"), "Off"));
+        // Far along the line, or on another line: not this label's control.
+        assert!(!super::state_label_of(&off, &switch("Schedule night light", 1300), nearby, "Off"));
+        let below = LocateResult { bbox: Rect { x: 1210, y: 400, width: 73, height: 41 }, ..switch("Schedule night light", 1210) };
+        assert!(!super::state_label_of(&off, &below, nearby, "Off"));
     }
 
     /// 2026-12-08: the primary screen shared, "Start" found on the other screen's taskbar.
