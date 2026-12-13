@@ -8139,10 +8139,23 @@ const TUTORIAL_PICKER: u128 = 0x6e3b1c9a_4d2f_4b7e_9a51_2c8f0d7e1a43;
 async fn browser_page_offer(hwnd: u64) -> Result<Option<serde_json::Value>, String> {
     #[cfg(windows)]
     {
-        let address = tokio::task::spawn_blocking(move || tutorial::open_page::address_of(hwnd as usize))
-            .await
-            .ok()
-            .flatten();
+        // Only a page that reads like a guide (founder, 2026-12-12: offered on every page, a web
+        // app's console included, it was a nuisance). One log line when a page's verdict changes:
+        // this runs after every answer.
+        static LAST: parking_lot::Mutex<Option<(String, bool)>> = parking_lot::Mutex::new(None);
+        let address = tokio::task::spawn_blocking(move || {
+            let a = tutorial::open_page::address_of(hwnd as usize)?;
+            let guide = tutorial::open_page::looks_like_guide(hwnd as usize, &a);
+            let mut last = LAST.lock();
+            if last.as_ref() != Some(&(a.clone(), guide)) {
+                log::info!("[tutorial] open page {}: {}", tutorial::for_log(&a), if guide { "reads like a guide, offered" } else { "not a guide, not offered" });
+                *last = Some((a.clone(), guide));
+            }
+            guide.then_some(a)
+        })
+        .await
+        .ok()
+        .flatten();
         // The address too, so the panel can leave out the page it is already following.
         Ok(address.and_then(|a| {
             let host = url::Url::parse(&a).ok()?.host_str()?.trim_start_matches("www.").to_string();

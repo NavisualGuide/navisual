@@ -87,6 +87,65 @@ fn page_address(automation: &UIAutomation, root: &UIElement) -> Documents {
     value_of(&doc).and_then(|v| page_url(&v)).map_or(Documents::NotWeb, Documents::Web)
 }
 
+/// Whether the page open in browser window `hwnd` reads like a guide, so the panel offers to
+/// follow it. Until 2026-12-12 every web page was offered, and the founder found the offer a
+/// nuisance on a web app's own console (CrashPlan's) while being guided through it. The page's
+/// title and text only, read as `read` does (a few ms once the tree is built). Blocking.
+pub fn looks_like_guide(hwnd: usize, address: &str) -> bool {
+    let Ok(automation) = UIAutomation::new() else { return false };
+    let Ok(root) = automation.element_from_handle(windows::Win32::Foundation::HWND(hwnd as *mut _).into()) else {
+        return false;
+    };
+    let Ok(doc_el) = automation
+        .create_matcher()
+        .from_ref(&root)
+        .depth(30)
+        .timeout(800)
+        .control_type(ControlType::Document)
+        .filter_fn(Box::new(|el: &UIElement| Ok(!el.get_name().unwrap_or_default().trim().is_empty())))
+        .find_first()
+    else {
+        return false;
+    };
+    let title = doc_el.get_name().unwrap_or_default();
+    let text = doc_el
+        .get_pattern::<uiautomation::patterns::UITextPattern>()
+        .and_then(|tp| tp.get_document_range())
+        .and_then(|r| r.get_text(-1))
+        .unwrap_or_default();
+    guide_like(&title, address, &text)
+}
+
+/// Words a how-to's title or address carries.
+const GUIDE_WORDS: &[&str] = &[
+    "how to", "how-to", "howto", "tutorial", "guide", "step by step", "step-by-step", "walkthrough",
+    "instructions", "教程", "如何", "怎么", "怎样", "步骤", "指南", "攻略", "教学", "手把手",
+];
+
+/// A guide has numbered steps (1, 2 and 3 all present), or names itself a how-to in its title or
+/// its address's path. A search results page names the query in its title, so a title or path
+/// counts only on a page whose address carries no search query.
+pub(crate) fn guide_like(title: &str, address: &str, text: &str) -> bool {
+    let mut seen = [false; 3];
+    for line in text.lines() {
+        if let Some((n @ 1..=3, _)) = numbered_line(line.trim()) {
+            seen[n as usize - 1] = true;
+        }
+    }
+    if seen.iter().all(|s| *s) {
+        return true;
+    }
+    let Ok(url) = url::Url::parse(address) else { return false };
+    let searched =
+        url.query_pairs().any(|(k, v)| ["q", "wd", "query", "search_query", "keyword"].contains(&k.as_ref()) && !v.is_empty());
+    if searched {
+        return false;
+    }
+    let path = url.path().to_lowercase().replace(['-', '_', '/'], " ");
+    let title = title.to_lowercase();
+    GUIDE_WORDS.iter().any(|w| title.contains(w) || path.contains(&w.replace('-', " ")))
+}
+
 fn value_of(el: &UIElement) -> Option<String> {
     el.get_pattern::<uiautomation::patterns::UIValuePattern>().and_then(|v| v.get_value()).ok()
 }
@@ -255,6 +314,26 @@ mod tests {
         assert_eq!(page_url("chrome://newtab/"), None);
         assert_eq!(page_url("file:///C:/a.html"), None);
         assert_eq!(page_url(""), None);
+    }
+
+    #[test]
+    fn only_a_page_that_reads_like_a_guide_is_offered() {
+        // Numbered steps, whatever the title.
+        let steps = "Before you start\n1. Open Settings.\n2. Click Display.\n3. Turn on Night light.\n";
+        assert!(guide_like("Display settings", "https://support.example.com/article/123", steps));
+        // A how-to by its title or its address, in either language.
+        assert!(guide_like("How to change the retention period", "https://example.com/a/1", "text"));
+        assert!(guide_like("如何更改保留期限？ - 知乎", "https://www.zhihu.com/question/1", "text"));
+        assert!(guide_like("Navisual", "https://navisualguide.com/guides/orcaslicer-connect-printer-wifi/", ""));
+        assert!(guide_like("x", "https://example.com/step-by-step/setup", ""));
+        // A web app's own console (the founder's case, 2026-12-12), and a page with only a 1 and a 2.
+        let console = "CrashPlan\nADMINISTRATION\nOrganizations\nFDEng\nUsers 1 Devices 1\n1. Backup\n2. Restore\n";
+        assert!(!guide_like("CrashPlan", "https://console.us2.crashplan.com/app/#/console/organization/1", console));
+        // A search for a how-to is not one.
+        assert!(!guide_like("how to change retention - Google Search", "https://www.google.com/search?q=how+to+change", ""));
+        assert!(!guide_like("如何 - 百度搜索", "https://www.baidu.com/s?wd=%E5%A6%82%E4%BD%95", ""));
+        // A date or a year is not a step.
+        assert!(!guide_like("News", "https://example.com/news", "2026. A year\n1. One\n2) Two\n"));
     }
 
     #[test]
