@@ -119,7 +119,8 @@ pub fn looks_like_guide(hwnd: usize, address: &str) -> bool {
 /// Words a how-to's title or address carries.
 const GUIDE_WORDS: &[&str] = &[
     "how to", "how-to", "howto", "tutorial", "guide", "step by step", "step-by-step", "walkthrough",
-    "instructions", "教程", "如何", "怎么", "怎样", "步骤", "指南", "攻略", "教学", "手把手",
+    "instructions", "ways to", "教程", "如何", "怎么", "怎样", "步骤", "指南", "攻略", "教学", "手把手",
+    "种方法",
 ];
 
 /// A guide has numbered steps (1, 2 and 3 all present), or names itself a how-to in its title or
@@ -132,7 +133,7 @@ pub(crate) fn guide_like(title: &str, address: &str, text: &str) -> bool {
             seen[n as usize - 1] = true;
         }
     }
-    if seen.iter().all(|s| *s) {
+    if seen.iter().all(|s| *s) || bare_numbered_steps(text) {
         return true;
     }
     let Ok(url) = url::Url::parse(address) else { return false };
@@ -144,6 +145,28 @@ pub(crate) fn guide_like(title: &str, address: &str, text: &str) -> bool {
     let path = url.path().to_lowercase().replace(['-', '_', '/'], " ");
     let title = title.to_lowercase();
     GUIDE_WORDS.iter().any(|w| title.contains(w) || path.contains(&w.replace('-', " ")))
+}
+
+/// Steps whose number stands on a line of its own, the step's text on the next (wikiHow's
+/// layout, the founder's case of 2026-12-13): a 1, a 2 and a 3 in that order, each followed by a
+/// sentence. In order and each with a sentence after it, so a table's counts are not steps.
+fn bare_numbered_steps(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut next = 1;
+    for (i, line) in lines.iter().enumerate() {
+        let sentence = lines.get(i + 1).is_some_and(|t| t.chars().count() >= 12 && t.chars().any(char::is_alphabetic));
+        match line.parse::<u32>() {
+            Ok(1) if sentence => next = 2,
+            Ok(n) if n == next && n > 1 && sentence => {
+                if n == 3 {
+                    return true;
+                }
+                next = n + 1;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn value_of(el: &UIElement) -> Option<String> {
@@ -332,6 +355,13 @@ mod tests {
         // A search for a how-to is not one.
         assert!(!guide_like("how to change retention - Google Search", "https://www.google.com/search?q=how+to+change", ""));
         assert!(!guide_like("如何 - 百度搜索", "https://www.baidu.com/s?wd=%E5%A6%82%E4%BD%95", ""));
+        // wikiHow (2026-12-13): "5 Ways to ..." in the title, each step's number on its own line.
+        let wikihow = "Method\n1\nChecking Windows 10\nDownload PDF\n1\nType in the \"Control Panel\" search box.\n2\nClick \"Control Panel\". Next, press \"System & Security\".\n3\nPress \"System\" and read the results.\nMethod\n2\nChecking Windows 11\n";
+        assert!(guide_like("5 Ways to Check if Your Computer Is 64 Bit - wikiHow", "https://www.wikihow.com/x", ""));
+        assert!(guide_like("x", "https://www.wikihow.com/x", wikihow));
+        assert!(guide_like("查看系统位数的3种方法", "https://example.com/a", ""));
+        // A table's counts, one per line, are not steps.
+        assert!(!guide_like("x", "https://example.com/a", "Users\n1\nDevices\n2\nRestores\n3\n"));
         // A date or a year is not a step.
         assert!(!guide_like("News", "https://example.com/news", "2026. A year\n1. One\n2) Two\n"));
     }
