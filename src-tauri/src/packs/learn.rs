@@ -1069,12 +1069,10 @@ fn document_part(title: &str, app: &AppKey) -> String {
 mod tests {
     use super::*;
 
+    // A random name, not the clock: on CI two parallel tests read the same tick,
+    // shared one folder and failed each other (2026-12-12, a65a29b).
     fn tmp() -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "navisual-learn-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        ));
+        let p = std::env::temp_dir().join(format!("navisual-learn-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
         p
     }
