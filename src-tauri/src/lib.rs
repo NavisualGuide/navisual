@@ -916,7 +916,7 @@ fn nameless_hint_allowed(
 
 /// Slightly enlarge the AI bbox so the hint pointer reads as a thin collar
 /// around the element, not a tight fit. The "approximate" feel is conveyed by
-/// the dashed bracket styling in `drawHint`, not by size — so this is just a
+/// the dashed bracket styling in `drawMark`, not by size — so this is just a
 /// small 1.1× collar with a 60 px minimum to ensure very small bboxes still
 /// have visible brackets. Result is clamped to `capture_rect`.
 fn inflate_hint_bbox(
@@ -1410,7 +1410,10 @@ fn execute_step(
                 Vec::new()
             },
         ) {
-            Ok(update) => {
+            Ok(mut update) => {
+                // A new pointing: the overlay flies from the panel's goldfish to it.
+                // The tracker's later emits for the same step leave this false.
+                update.arrive = true;
                 if let Err(e) = overlay::emit_update(app, update) {
                     log::warn!("overlay emit failed: {e}");
                 }
@@ -1709,7 +1712,7 @@ fn record_export_step(
 /// move to count as "changed" — ~24 ≈ 9%, above JPEG/caret shimmer, and it favors solid UI
 /// (a dialog fills a cell) over thin text (a small area-fill of a ~60×34px cell barely moves its
 /// average). `AUTOPILOT_MIN_CELLS` is how many cells must change to fire: 16/1024 ≈ 1.6% — a
-/// dropdown/dialog is dozens of cells; a blinking caret or the small animated pointer ripple is a
+/// dropdown/dialog is dozens of cells; a blinking caret or the pointer's breathing ring is a
 /// handful, under the bar. All three are TUNABLE — the false-positive axis (a whole paragraph of
 /// typing, a playing video) is what to watch live; the frontend runaway guard (AUTOPILOT_MAX_STALLS)
 /// backstops a window that changes forever.
@@ -2474,8 +2477,8 @@ mod pointer_mark_tests {
             .collect();
         assert!(!changed.is_empty(), "the pointer has to be drawn somewhere");
 
-        // Not a bounding-box test: the mark includes the ripples, which legitimately spread
-        // well past the rect (the exporter draws the same ones). What must hold is that the
+        // Not a bounding-box test: the mark is padded and floored, so it legitimately spreads
+        // past the rect (the exporter draws the same one). What must hold is that the
         // mark is CENTRED on the rect it was recorded against -- a wrong origin or a wrong
         // scale moves that centre, which is the failure §4.4 is about.
         let (x0, y0) = changed.iter().fold((u32::MAX, u32::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
@@ -6464,7 +6467,7 @@ async fn retry_locate(
 
     // Clear the rejected pointer before the locator's fresh OCR capture — unlike
     // next_step (whose old pointer sits at an unrelated spot), the retry's OCR
-    // would otherwise read our own ripple/brackets at exactly the region under
+    // would otherwise read our own brackets at exactly the region under
     // scrutiny. Same clear + DWM-composite wait as guide().
     state.tracker.clear();
     if let Ok(update) = overlay::make_update(overlay::OverlayKind::None, None, None) {
@@ -7503,6 +7506,22 @@ async fn clear_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<(),
         Ok(update) => overlay::emit_update(&app, update).map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The panel's goldfish, in CSS px of the panel's client area, measured by the panel
+/// itself whenever its layout can have moved it (mount, resize, collapse). `None`: no
+/// goldfish on screen. The pointer's flight starts there (`overlay::emit_update`).
+#[derive(serde::Deserialize)]
+struct PanelMarkRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[tauri::command]
+fn set_panel_mark(rect: Option<PanelMarkRect>) {
+    overlay::set_panel_mark(rect.map(|r| (r.x, r.y, r.width, r.height)));
 }
 
 #[tauri::command]
@@ -10614,6 +10633,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            set_panel_mark,
             list_learned_guides,
             open_learned_guide,
             delete_learned_guide,

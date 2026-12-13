@@ -89,14 +89,11 @@ $accent = [System.Drawing.Color]::FromArgb(255, 255, 107, 53)
 # Slider position -> stroke weight multiplier. Must stay in step with strokeScale in
 # src/lib/overlay-weight.ts and stroke_scale() in src-tauri/src/session_export.rs:
 # the exported pointer and the on-screen one are supposed to be the same picture.
-# Only STROKE WIDTHS scale. Geometry -- padding, arm length, ripple growth --
+# Only STROKE WIDTHS scale. Geometry -- padding, arm length, corner radius --
 # is layout and stays put.
 $k = if ($Thickness -le 4) { 0.6 + (($Thickness - 1) / 3.0) * 0.4 }
      else { 1.0 + ($Thickness - 4) / 6.0 }
 
-# The live overlay pulses on a timer; a still takes the value each pulse holds at
-# t=0, which for (sin(0)+1)/2 is the midpoint.
-$pulse = 0.5
 $written = 0
 $skipped = 0
 $flat = 0
@@ -122,16 +119,14 @@ foreach ($turn in $session.turns) {
     $g.TextRenderingHint = 'ClearTypeGridFit'
 
     if (-not $NoPointer -and $step.pointer.rect) {
-      # Same pointer the app draws (Overlay.svelte drawBox) and the same one the Rust
-      # exporter burns in: ripple rings, corner brackets, centre crosshair. This used
-      # to be three nested rectangles under a comment claiming it was "the same shape
-      # the app draws" -- it never was. Keep this in step with draw_pointer() in
+      # Same pointer the app draws (Overlay.svelte drawMark, the "Calm" mark of
+      # 2026-12-13) and the same one the Rust exporter burns in: rounded corner
+      # brackets over a faint accent tint. Keep this in step with draw_pointer() in
       # src-tauri/src/session_export.rs; they must produce the same picture, because
       # this script exists to redo exactly what the export already did.
       #
-      # Two deliberate departures from the live overlay, because a still cannot show
-      # motion: the ripples are frozen at the three phases they hold at t=0, and the
-      # sweeping scan line is dropped (frozen it is just a bar across the element).
+      # A still shows the mark at rest: the lock-on, the landing ring and the breath
+      # are motion, and a still cannot show motion.
       $r  = $step.pointer.rect
       $bx = [double]$r[0]; $by = [double]$r[1]
       $bw = [double]$r[2]; $bh = [double]$r[3]
@@ -140,9 +135,8 @@ foreach ($turn in $session.turns) {
 
       # The rect the MARK is built on: the located rect, padded, then floored so a
       # tiny target still gets something you can spot. Must match markRect in
-      # src/Overlay.svelte and the pad/MIN_MARK block in draw_pointer() in
-      # session_export.rs -- the three are supposed to produce the same picture.
-      # Geometry, so none of it scales with $k.
+      # src/Overlay.svelte and mark_rect() in session_export.rs -- the three are
+      # supposed to produce the same picture. Geometry, so none of it scales with $k.
       # Frame px per logical px. The overlay draws in logical pixels; this frame is
       # physical and may have been downscaled. The located rect was already converted
       # with the frame -- only the fixed constants below need it. Absent (a session
@@ -154,9 +148,9 @@ foreach ($turn in $session.turns) {
       }
 
       # A hint is the model's own bbox, drawn because both locator passes missed. The
-      # app marks that difference -- dashed brackets, no corner dots, no crosshair,
-      # softer alphas -- and an export that drew the confident mark instead would claim
-      # a precision the session never had.
+      # app marks that difference -- dashed, softer brackets and no tint -- and an
+      # export that drew the confident mark instead would claim a precision the
+      # session never had.
       $isHint = ($step.pointer.state -eq 'hint')
 
       $MIN_MARK = 36.0 * $markScale
@@ -165,47 +159,41 @@ foreach ($turn in $session.turns) {
       $ph = [Math]::Max($bh + $pad * 2.0, $MIN_MARK)
       $px = $cx - $pw / 2.0; $py = $cy - $ph / 2.0
 
-      # Ripple rings. Ellipse, not circle: a circle sized by the long axis balloons
-      # past a thin element's short axis. Growth is capped on the short axis of a
-      # wide row for the same reason.
-      $growth   = [Math]::Min($pw, $ph) * 0.7
-      $ryGrowth = if ($pw -gt $ph * 2.0) { [Math]::Min($growth, $ph * 0.4) } else { $growth }
-      foreach ($i in 0, 1, 2) {
-        $phase = $i / 3.0
-        $rx = $pw / 2.0 + 8.0 * $markScale + $phase * $growth
-        $ry = $ph / 2.0 + 8.0 * $markScale + $phase * $ryGrowth
-        $a  = [int]((1.0 - $phase) * $(if ($isHint) { 0.40 } else { 0.55 }) * 255)
-        $taper = if ($isHint) { 2.0 - $phase * 1.4 } else { 2.5 - $phase * 1.8 }
-        $wd = [Math]::Max(1.0, $taper * $k * $markScale)
-        $pen = New-Object System.Drawing.Pen(
-          [System.Drawing.Color]::FromArgb($a, $accent.R, $accent.G, $accent.B), $wd)
-        $g.DrawEllipse($pen, $cx - $rx, $cy - $ry, $rx * 2.0, $ry * 2.0)
-        $pen.Dispose()
+      # Tint: the accent at 20/255 over the whole mark, corners rounded.
+      if (-not $isHint) {
+        $tr = [Math]::Min(10.0 * $markScale, [Math]::Min($pw, $ph) * 0.25)
+        $tint = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $tint.AddArc([single]$px, [single]$py, [single]($tr * 2), [single]($tr * 2), 180, 90)
+        $tint.AddArc([single]($px + $pw - $tr * 2), [single]$py, [single]($tr * 2), [single]($tr * 2), 270, 90)
+        $tint.AddArc([single]($px + $pw - $tr * 2), [single]($py + $ph - $tr * 2), [single]($tr * 2), [single]($tr * 2), 0, 90)
+        $tint.AddArc([single]$px, [single]($py + $ph - $tr * 2), [single]($tr * 2), [single]($tr * 2), 90, 90)
+        $tint.CloseFigure()
+        $tb = New-Object System.Drawing.SolidBrush(
+          [System.Drawing.Color]::FromArgb(20, $accent.R, $accent.G, $accent.B))
+        $g.FillPath($tb, $tint)
+        $tb.Dispose(); $tint.Dispose()
       }
 
-      # Corner brackets: a dark stroke under the accent one, so the mark survives on
-      # any background.
-      $arm = [Math]::Min(26.0 * $markScale, [Math]::Max(14.0 * $markScale, [Math]::Min($pw * 0.38, $ph * 0.5)))
-      if ($isHint) {
-        $shadow = New-Object System.Drawing.Pen(
-          [System.Drawing.Color]::FromArgb(166, 0, 0, 0), [single](4.5 * $k * $markScale))
-        $bright = New-Object System.Drawing.Pen(
-          [System.Drawing.Color]::FromArgb([int]((0.72 + $pulse * 0.15) * 255),
-            $accent.R, $accent.G, $accent.B), [single](2.5 * $k * $markScale))
-        foreach ($pen in $shadow, $bright) {
+      # Corner brackets, each with a rounded corner: a dark stroke under the accent
+      # one, so the mark survives on any background.
+      $arm = [Math]::Min(24.0 * $markScale, [Math]::Max(12.0 * $markScale, [Math]::Min($pw * 0.3, $ph * 0.45)))
+      $cr = [Math]::Min(7.0 * $markScale, $arm * 0.45)
+      $shadow = New-Object System.Drawing.Pen(
+        [System.Drawing.Color]::FromArgb(128, 0, 0, 0), [single](6.5 * $k * $markScale))
+      $brightA = if ($isHint) { [int](0.85 * 255) } else { 255 }
+      $bright = New-Object System.Drawing.Pen(
+        [System.Drawing.Color]::FromArgb($brightA, $accent.R, $accent.G, $accent.B), [single](3.2 * $k * $markScale))
+      foreach ($pen in $shadow, $bright) {
+        $pen.LineJoin = 'Round'
+        if ($isHint) {
           $pen.DashStyle = 'Custom'
           # GDI+ dash lengths are multiples of the pen width; canvas setLineDash is in
           # pixels, so divide through to get the same 5-on/4-off pattern.
           $pen.DashPattern = @([single](5.0 * $markScale / $pen.Width), [single](4.0 * $markScale / $pen.Width))
+        } else {
+          $pen.StartCap = 'Round'; $pen.EndCap = 'Round'
         }
-      } else {
-        $shadow = New-Object System.Drawing.Pen(
-          [System.Drawing.Color]::FromArgb(191, 0, 0, 0), [single](5.5 * $k * $markScale))
-        $bright = New-Object System.Drawing.Pen(
-          [System.Drawing.Color]::FromArgb(255, $accent.R, $accent.G, $accent.B), [single](3.0 * $k * $markScale))
       }
-      $dot = New-Object System.Drawing.SolidBrush(
-        [System.Drawing.Color]::FromArgb(255, $accent.R, $accent.G, $accent.B))
       # Indices, not an array of arrays: PowerShell flattens nested arrays built with
       # @(), so $corner[0] came back as an array and the arithmetic below failed with
       # "does not contain a method named 'op_Addition'".
@@ -216,28 +204,21 @@ foreach ($turn in $session.turns) {
         $oy = if ($top)  { $py } else { $py + $ph }
         $dx = if ($left) { 1.0 } else { -1.0 }
         $dy = if ($top)  { 1.0 } else { -1.0 }
-        foreach ($pen in $shadow, $bright) {
-          $g.DrawLine($pen, $ox + $dx * $arm, $oy, $ox, $oy)
-          $g.DrawLine($pen, $ox, $oy, $ox, $oy + $dy * $arm)
-        }
-        if (-not $isHint) {
-          $dotR = 3.5 * $k * $markScale
-          $g.FillEllipse($dot, $ox - $dotR, $oy - $dotR, $dotR * 2.0, $dotR * 2.0)
-        }
+        # The arc runs from the horizontal arm's end of the corner to the vertical
+        # arm's. GDI+ angles are clockwise from +x with y down: top 270, bottom 90,
+        # left 180, right 0; the sweep is the shorter way between them.
+        $startA = if ($top) { 270.0 } else { 90.0 }
+        $endA   = if ($left) { 180.0 } else { 0.0 }
+        $sweep  = (($endA - $startA + 540.0) % 360.0) - 180.0
+        $acx = $ox + $dx * $cr; $acy = $oy + $dy * $cr
+        $bracket = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $bracket.AddLine([single]($ox + $dx * $arm), [single]$oy, [single]$acx, [single]$oy)
+        $bracket.AddArc([single]($acx - $cr), [single]($acy - $cr), [single]($cr * 2), [single]($cr * 2), [single]$startA, [single]$sweep)
+        $bracket.AddLine([single]$ox, [single]$acy, [single]$ox, [single]($oy + $dy * $arm))
+        foreach ($pen in $shadow, $bright) { $g.DrawPath($pen, $bracket) }
+        $bracket.Dispose()
       }
-      $shadow.Dispose(); $bright.Dispose(); $dot.Dispose()
-
-      # Centre crosshair. The app pulses this between 0.35 and 0.60 alpha; a still
-      # takes the midpoint.
-      if (-not $isHint) {
-        $cross = New-Object System.Drawing.Pen(
-          [System.Drawing.Color]::FromArgb([int](0.475 * 255), $accent.R, $accent.G, $accent.B),
-          [single](1.5 * $k * $markScale))
-        $cr = 5.0 * $markScale
-        $g.DrawLine($cross, $cx - $cr, $cy, $cx + $cr, $cy)
-        $g.DrawLine($cross, $cx, $cy - $cr, $cx, $cy + $cr)
-        $cross.Dispose()
-      }
+      $shadow.Dispose(); $bright.Dispose()
 
     }
 

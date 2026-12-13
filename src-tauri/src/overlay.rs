@@ -24,7 +24,8 @@ use crate::capture::Rect;
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayKind {
-    /// The pointer: ripple rings, corner brackets, crosshair, scan line.
+    /// The pointer: rounded corner brackets over a faint tint, with a lock-on as it
+    /// lands and a slow breath after (`drawMark` in src/Overlay.svelte).
     ///
     /// The only mark drawn for a located target. A second `Arrow` variant -- this
     /// plus a beacon on a drop-line above the element -- was retired on 2026-09-11
@@ -95,6 +96,50 @@ pub struct OverlayUpdate {
     /// Candidate boxes for `OverlayKind::Candidates` (virtual-desktop physical
     /// pixels, ranked strongest-first). Empty for every other kind.
     pub candidates: Vec<Rect>,
+    /// True only when this update is a NEW pointing (`execute_step`: a new answer,
+    /// Next, a retry, a correction): the overlay then flies a leader line from the
+    /// panel's goldfish to the mark and plays the lock-on. Every other emit -- the
+    /// window tracker following a move, `restore_overlay`, streaming captions -- is
+    /// false, so the mark follows quietly instead of re-flying on every drag. An
+    /// explicit flag rather than "did the caption text change": two steps in a row
+    /// can both say "Click Next".
+    pub arrive: bool,
+    /// Where the panel's goldfish is on screen (virtual-desktop physical pixels),
+    /// filled in by `emit_update` for an arriving update only. None when the panel is
+    /// hidden or minimised, or has not measured itself yet: then there is no flight,
+    /// only the lock-on.
+    pub origin: Option<Rect>,
+}
+
+/// The panel's goldfish in CSS px inside the panel's client area, as the panel last
+/// measured it (`set_panel_mark`, from App.svelte on mount, resize and collapse). Kept
+/// relative to the window so a drag of the panel needs no new report: the window's
+/// position is read at emit time.
+static PANEL_MARK: parking_lot::Mutex<Option<(f64, f64, f64, f64)>> = parking_lot::const_mutex(None);
+
+/// Store the panel's own measurement of its goldfish (`None`: no mark on screen).
+pub fn set_panel_mark(rect: Option<(f64, f64, f64, f64)>) {
+    let rect = rect.filter(|r| r.2 > 0.0 && r.3 > 0.0 && r.0.is_finite() && r.1.is_finite());
+    *PANEL_MARK.lock() = rect;
+}
+
+/// The goldfish on screen, in the overlay's space, or None when the panel cannot be
+/// seen. The panel may sit on a monitor with another DPI than the target's, so the
+/// CSS rect is scaled by the PANEL window's own factor.
+fn panel_mark_on_screen(app: &AppHandle) -> Option<Rect> {
+    let (x, y, w, h) = (*PANEL_MARK.lock())?;
+    let win = app.get_webview_window("panel")?;
+    if !win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let pos = win.inner_position().ok()?;
+    let s = win.scale_factor().ok()?;
+    Some(Rect {
+        x: pos.x + (x * s).round() as i32,
+        y: pos.y + (y * s).round() as i32,
+        width: (w * s).round().max(1.0) as u32,
+        height: (h * s).round().max(1.0) as u32,
+    })
 }
 
 /// Find which monitor contains the centre of `bbox`. When `bbox` is `None`
@@ -482,6 +527,17 @@ pub fn emit_update(app: &AppHandle, mut update: OverlayUpdate) -> Result<()> {
         update.virtual_origin = (vd.x, vd.y);
         update.virtual_size = (vd.width, vd.height);
     }
+    if update.arrive {
+        update.origin = panel_mark_on_screen(app);
+        // One line per pointing, never per streamed chunk: whether the flight had a
+        // place to start from is otherwise invisible outside the overlay webview.
+        log::info!(
+            "[overlay] arrive kind={:?} bbox={:?} origin={:?}",
+            update.kind,
+            update.bbox,
+            update.origin
+        );
+    }
     // EDGE-TRIGGERED so streaming (one emit per chunk) cannot flood the log: report
     // only when what is on screen actually changes shape. Every draw path funnels
     // through here, so this is the whole picture of what the overlay was told to
@@ -591,5 +647,7 @@ pub fn make_update_full(
         work_area,
         ai_bbox,
         candidates,
+        arrive: false,
+        origin: None,
     })
 }

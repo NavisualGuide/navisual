@@ -602,7 +602,7 @@ pub struct ExportOptions {
     /// The user's Pointer thickness, already mapped to a multiplier by
     /// `stroke_scale()`. The live overlay scales every stroke by this; the exporter
     /// used to hardcode 1.0, so any setting other than the default produced a mark
-    /// of the wrong weight. Geometry (padding, arm length, ripple growth) is layout
+    /// of the wrong weight. Geometry (padding, arm length, corner radius) is layout
     /// and deliberately does not scale -- see src/lib/overlay-weight.ts.
     pub stroke_scale: f32,
 }
@@ -1191,133 +1191,79 @@ pub(crate) fn mark_rect(x: i32, y: i32, w: i32, h: i32, scale: f32) -> (f32, f32
     (cx - pw / 2.0, cy - ph / 2.0, pw, ph)
 }
 
-/// Bracket arm length for a mark of this size. Shared for the same reason.
+/// Bracket arm length for a mark of this size. Shared for the same reason:
+/// `drawMark` in `src/Overlay.svelte` computes `clamp(min(W*0.3, H*0.45), 12, 24)` in
+/// logical px, and the script's `$arm` the same.
 pub(crate) fn mark_arm(pw: f32, ph: f32, scale: f32) -> f32 {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    (26.0 * s).min((14.0 * s).max((pw * 0.38).min(ph * 0.5)))
+    (24.0 * s).min((12.0 * s).max((pw * 0.3).min(ph * 0.45)))
 }
 
-/// Draw the pointer annotation, matching what the app actually puts on screen:
-/// ripple rings, corner brackets, centre crosshair.
+/// Draw the pointer annotation, matching what the app puts on screen: the "Calm" mark
+/// (2026-12-13) at rest -- rounded corner brackets over a faint accent tint.
 ///
-/// It used to be three nested rectangles, "kept simple on purpose" — and a comment
-/// in `tools/annotate-session.ps1` claimed that was "the same shape the app draws",
-/// which it never was. The exporter's own rule, stated beside the caption code, is
-/// that someone comparing an exported figure with their own screen should see the
-/// same thing; the caption honoured it and the pointer did not.
+/// The geometry below is `Overlay.svelte`'s `drawMark`, frozen once it has settled. A
+/// still cannot show motion, so the lock-on, the landing ring and the breath are not
+/// drawn: the resting mark is the picture the user looked at for longest. (The old
+/// pointer's export dropped its scan line for the same reason.)
 ///
-/// The geometry below is `Overlay.svelte`'s `drawBox`, frozen. Two deliberate
-/// departures, because a still cannot lie about motion:
-///   - the ripples are drawn at the three phases they occupy at t=0 (0, 1/3, 2/3),
-///     which is one real frame of the animation rather than an invented one;
-///   - the sweeping scan line is omitted entirely. It reads as a highlight only
-///     because it moves; frozen it is just a bar across the element.
+/// A hint keeps the app's difference: dashed, slightly softer brackets and no tint,
+/// because the tint says "exactly this element" and a hint cannot claim that.
 pub(crate) fn draw_pointer(img: &mut image::RgbaImage, rect: [i32; 4], k: f32, mark_scale: f32, hint: bool) {
     let [x, y, w, h] = rect;
     const ACCENT: [u8; 3] = [255, 107, 53];
-    let (cx, cy) = (x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0);
-    // The live overlay pulses on a timer; a still takes the value each pulse holds at
-    // t=0, which for `(sin(0)+1)/2` is the midpoint.
-    const PULSE: f32 = 0.5;
     let (px, py, pw, ph) = mark_rect(x, y, w, h, mark_scale);
-    // Every fixed length below is a LOGICAL-pixel constant lifted from `drawBox`, so
+    // Every fixed length below is a LOGICAL-pixel constant lifted from `drawMark`, so
     // each one needs converting into this frame's pixels. Stroke widths carry the
     // user's thickness on top; `g` is the geometry-only multiplier.
     let g = if mark_scale.is_finite() && mark_scale > 0.0 { mark_scale } else { 1.0 };
     let k = k * g;
 
-    // ── Ripple rings ────────────────────────────────────────────────────────
-    // Ellipse, not circle: a circle sized by max(bw,bh) balloons past a long thin
-    // element's short axis. Growth is capped on the short axis of a wide row for
-    // the same reason (drawBox carries the same two fixes).
-    let base_rx = pw / 2.0 + 8.0 * g;
-    let base_ry = ph / 2.0 + 8.0 * g;
-    let growth = pw.min(ph) * 0.7;
-    let ry_growth = if pw > ph * 2.0 { growth.min(ph * 0.4) } else { growth };
-    for i in 0..3 {
-        let phase = i as f32 / 3.0;
-        let rx = base_rx + phase * growth;
-        let ry = base_ry + phase * ry_growth;
-        let alpha = ((1.0 - phase) * if hint { 0.40 } else { 0.55 } * 255.0) as u8;
-        let thickness = (if hint { 2.0 - phase * 1.4 } else { 2.5 - phase * 1.8 } * k).max(1.0);
-        stroke_ellipse(img, cx, cy, rx, ry, [ACCENT[0], ACCENT[1], ACCENT[2], alpha], thickness);
+    // ── Tint ────────────────────────────────────────────────────────────────
+    if !hint {
+        let radius = (10.0 * g).min(pw.min(ph) * 0.25);
+        tint_round_rect(img, px, py, pw, ph, radius, [ACCENT[0], ACCENT[1], ACCENT[2], 20]);
     }
 
-    // ── Corner brackets ─────────────────────────────────────────────────────
+    // ── Corner brackets, each with a rounded corner ─────────────────────────
     // A dark stroke under the accent one, so the mark survives on any background.
     let arm = mark_arm(pw, ph, g);
+    let cr = (7.0 * g).min(arm * 0.45);
+    let dash = if hint { Some((5.0 * g, 4.0 * g)) } else { None };
+    let accent_a = if hint { (0.85f32 * 255.0) as u8 } else { 255 };
     for &(ox, oy, dx, dy) in &[
-        (px, py, 1.0, 1.0),
+        (px, py, 1.0f32, 1.0f32),
         (px + pw, py, -1.0, 1.0),
         (px, py + ph, 1.0, -1.0),
         (px + pw, py + ph, -1.0, -1.0),
     ] {
-        let layers = if hint {
-            // Looser and more tentative: thinner, softer, and dashed.
-            [
-                ([0u8, 0, 0, 166], 4.5 * k),
-                ([ACCENT[0], ACCENT[1], ACCENT[2], ((0.72 + PULSE * 0.15) * 255.0) as u8], 2.5 * k),
-            ]
-        } else {
-            [
-                ([0u8, 0, 0, 191], 5.5 * k),
-                ([ACCENT[0], ACCENT[1], ACCENT[2], 255], 3.0 * k),
-            ]
-        };
-        for (colour, t) in layers {
-            if hint {
-                dashed_line(img, ox + dx * arm, oy, ox, oy, colour, t, 5.0 * g, 4.0 * g);
-                dashed_line(img, ox, oy, ox, oy + dy * arm, colour, t, 5.0 * g, 4.0 * g);
-            } else {
-                stroke_line(img, ox + dx * arm, oy, ox, oy, colour, t);
-                stroke_line(img, ox, oy, ox, oy + dy * arm, colour, t);
-            }
-        }
-        // No corner dot on a hint -- it is an exact-centre cue, and a hint has no
-        // exact centre to claim.
-        if !hint {
-            fill_disc(img, ox, oy, 3.5 * k, [ACCENT[0], ACCENT[1], ACCENT[2], 255]);
-        }
-    }
-
-    // ── Centre crosshair ────────────────────────────────────────────────────
-    // The app pulses this between 0.35 and 0.60 alpha; a still takes the midpoint.
-    // A hint draws no crosshair for the same reason it draws no corner dots: both are
-    // exact-centre cues, and the whole point of the dashed mark is that the centre is
-    // the model's estimate, not a located element.
-    if !hint {
-        let cr = 5.0 * g;
-        let cross = [ACCENT[0], ACCENT[1], ACCENT[2], (0.475 * 255.0) as u8];
-        stroke_line(img, cx - cr, cy, cx + cr, cy, cross, 1.5 * k);
-        stroke_line(img, cx, cy - cr, cx, cy + cr, cross, 1.5 * k);
+        let path = bracket_path(ox, oy, dx, dy, arm, cr);
+        stroke_path(img, &path, [0, 0, 0, 128], 6.5 * k, dash);
+        stroke_path(img, &path, [ACCENT[0], ACCENT[1], ACCENT[2], accent_a], 3.2 * k, dash);
     }
 }
 
-/// Stroke a segment as a dash pattern, matching canvas `setLineDash([on, off])`.
-#[allow(clippy::too_many_arguments)]
-fn dashed_line(
-    img: &mut image::RgbaImage,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    c: [u8; 4],
-    t: f32,
-    on: f32,
-    off: f32,
-) {
-    let (dx, dy) = (x1 - x0, y1 - y0);
-    let len = (dx * dx + dy * dy).sqrt();
-    if len <= 0.0 || on <= 0.0 {
-        return;
+/// One corner bracket as a polyline: along the horizontal arm to the corner, a
+/// quarter circle of radius `cr`, then down (or up) the vertical arm. The same path
+/// canvas `arcTo` draws in `drawMark`, so the dash pattern starts at the same end.
+fn bracket_path(ox: f32, oy: f32, dx: f32, dy: f32, arm: f32, cr: f32) -> Vec<(f32, f32)> {
+    let mut pts = vec![(ox + dx * arm, oy)];
+    let (cx, cy) = (ox + dx * cr, oy + dy * cr);
+    let start = (-dy).atan2(0.0);
+    let end = 0.0f32.atan2(-dx);
+    let mut sweep = end - start;
+    if sweep > std::f32::consts::PI {
+        sweep -= std::f32::consts::TAU;
+    } else if sweep < -std::f32::consts::PI {
+        sweep += std::f32::consts::TAU;
     }
-    let (ux, uy) = (dx / len, dy / len);
-    let mut at = 0.0;
-    while at < len {
-        let end = (at + on).min(len);
-        stroke_line(img, x0 + ux * at, y0 + uy * at, x0 + ux * end, y0 + uy * end, c, t);
-        at += on + off;
+    const N: usize = 8;
+    for i in 0..=N {
+        let a = start + sweep * i as f32 / N as f32;
+        pts.push((cx + cr * a.cos(), cy + cr * a.sin()));
     }
+    pts.push((ox, oy + dy * arm));
+    pts
 }
 
 /// Alpha-blend one pixel, clipped to the image.
@@ -1332,78 +1278,76 @@ fn blend_px(img: &mut image::RgbaImage, x: i32, y: i32, c: [u8; 4], coverage: f3
     }
 }
 
-/// Stroke an axis-aligned ellipse of the given thickness, anti-aliased by distance
-/// to the ideal curve. Scanning the bounding box keeps it simple and the boxes here
-/// are small; the normalised-radius trick avoids a per-pixel ellipse solve.
-fn stroke_ellipse(
-    img: &mut image::RgbaImage,
-    cx: f32,
-    cy: f32,
-    rx: f32,
-    ry: f32,
-    c: [u8; 4],
-    thickness: f32,
-) {
-    if rx <= 0.5 || ry <= 0.5 {
+/// Stroke a polyline with round caps and joins (flat caps when dashed), anti-aliased
+/// across its width, and optionally dashed (`(on, off)` in px along the path, from its first point, like
+/// canvas `setLineDash`).
+///
+/// Each pixel is blended ONCE, at its distance to the nearest segment. Stroking the
+/// segments one by one would blend twice wherever two overlap -- at every joint of the
+/// rounded corner -- and leave a darker bead there in any colour that is not opaque.
+fn stroke_path(img: &mut image::RgbaImage, pts: &[(f32, f32)], c: [u8; 4], t: f32, dash: Option<(f32, f32)>) {
+    if pts.len() < 2 {
         return;
     }
-    let half = thickness / 2.0;
-    let (x0, x1) = ((cx - rx - half - 1.0) as i32, (cx + rx + half + 1.0) as i32);
-    let (y0, y1) = ((cy - ry - half - 1.0) as i32, (cy + ry + half + 1.0) as i32);
-    for py in y0..=y1 {
-        for px in x0..=x1 {
-            let dx = (px as f32 + 0.5 - cx) / rx;
-            let dy = (py as f32 + 0.5 - cy) / ry;
-            // First-order distance to the implicit ellipse: |f| / |grad f|, where
-            // f = (dx^2 + dy^2 - 1) and grad f = (2dx/rx, 2dy/ry).
-            //
-            // This used to scale the normalised distance by rx.min(ry), which is only
-            // right where the curve runs along the LONG axis. On a wide row -- the
-            // commonest target shape here -- the ends came out ~rx/ry times too thick,
-            // so the exporter laid down half again as much ink as the re-annotator for
-            // the same ripple. Caught by `exporter_and_annotator_draw_the_same_pointer`
-            // on a 260x22 rect; invisible on anything near-square, which is why the
-            // earlier by-eye comparison never showed it.
-            let f = dx * dx + dy * dy - 1.0;
-            let (gx, gy) = (dx / rx, dy / ry);
-            let grad = 2.0 * (gx * gx + gy * gy).sqrt();
-            let dist = if grad > 1e-6 { f.abs() / grad } else { f.abs() * rx.min(ry) };
-            let coverage = (half + 0.5 - dist).clamp(0.0, 1.0);
-            blend_px(img, px, py, c, coverage);
-        }
-    }
-}
-
-/// Stroke a straight segment with square caps, anti-aliased across its width.
-fn stroke_line(img: &mut image::RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32, c: [u8; 4], t: f32) {
     let half = t / 2.0;
-    let (minx, maxx) = (x0.min(x1) - half - 1.0, x0.max(x1) + half + 1.0);
-    let (miny, maxy) = (y0.min(y1) - half - 1.0, y0.max(y1) + half + 1.0);
-    let (vx, vy) = (x1 - x0, y1 - y0);
-    let len2 = vx * vx + vy * vy;
-    for py in miny as i32..=maxy as i32 {
-        for px in minx as i32..=maxx as i32 {
+    let (mut minx, mut miny, mut maxx, mut maxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in pts {
+        minx = minx.min(x);
+        miny = miny.min(y);
+        maxx = maxx.max(x);
+        maxy = maxy.max(y);
+    }
+    // Where each segment starts along the path, for the dash pattern.
+    let mut starts = Vec::with_capacity(pts.len());
+    let mut acc = 0.0f32;
+    for s in pts.windows(2) {
+        starts.push(acc);
+        acc += ((s[1].0 - s[0].0).powi(2) + (s[1].1 - s[0].1).powi(2)).sqrt();
+    }
+    for py in (miny - half - 1.0) as i32..=(maxy + half + 1.0) as i32 {
+        for px in (minx - half - 1.0) as i32..=(maxx + half + 1.0) as i32 {
             let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
-            // Distance to the segment, clamped to its ends.
-            let tpar = if len2 > 0.0 {
-                (((fx - x0) * vx + (fy - y0) * vy) / len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let (nx, ny) = (x0 + tpar * vx, y0 + tpar * vy);
-            let dist = ((fx - nx).powi(2) + (fy - ny).powi(2)).sqrt();
-            let coverage = (half + 0.5 - dist).clamp(0.0, 1.0);
-            blend_px(img, px, py, c, coverage);
+            // (distance, position along the path, past either END of the path?)
+            let mut best = (f32::MAX, 0.0f32, false);
+            let last = pts.len() - 2;
+            for (i, s) in pts.windows(2).enumerate() {
+                let ((x0, y0), (x1, y1)) = (s[0], s[1]);
+                let (vx, vy) = (x1 - x0, y1 - y0);
+                let len2 = vx * vx + vy * vy;
+                let raw = if len2 > 0.0 { ((fx - x0) * vx + (fy - y0) * vy) / len2 } else { 0.0 };
+                let tpar = raw.clamp(0.0, 1.0);
+                let (nx, ny) = (x0 + tpar * vx, y0 + tpar * vy);
+                let d = ((fx - nx).powi(2) + (fy - ny).powi(2)).sqrt();
+                if d < best.0 {
+                    let beyond = (i == 0 && raw < 0.0) || (i == last && raw > 1.0);
+                    best = (d, starts[i] + tpar * len2.sqrt(), beyond);
+                }
+            }
+            if let Some((on, off)) = dash {
+                // Dashes end flat, like canvas `lineCap = "butt"` on the hint: no round
+                // cap past the path's ends, and a hard edge where each dash stops.
+                if best.2 || (on > 0.0 && best.1 % (on + off) > on) {
+                    continue;
+                }
+            }
+            blend_px(img, px, py, c, (half + 0.5 - best.0).clamp(0.0, 1.0));
         }
     }
 }
 
-/// Filled anti-aliased disc — the bracket's corner dot.
-fn fill_disc(img: &mut image::RgbaImage, cx: f32, cy: f32, r: f32, c: [u8; 4]) {
-    for py in (cy - r - 1.0) as i32..=(cy + r + 1.0) as i32 {
-        for px in (cx - r - 1.0) as i32..=(cx + r + 1.0) as i32 {
-            let d = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
-            blend_px(img, px, py, c, (r + 0.5 - d).clamp(0.0, 1.0));
+/// Fill a rounded rectangle with a colour at its alpha -- the mark's tint. Corners
+/// anti-aliased by distance to the corner circle.
+fn tint_round_rect(img: &mut image::RgbaImage, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 4]) {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    for py in y.floor() as i32..=(y + h).ceil() as i32 {
+        for px in x.floor() as i32..=(x + w).ceil() as i32 {
+            let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+            // Signed distance to the rounded rect (negative inside).
+            let qx = (fx - (x + w / 2.0)).abs() - (w / 2.0 - r);
+            let qy = (fy - (y + h / 2.0)).abs() - (h / 2.0 - r);
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let d = outside + qx.max(qy).min(0.0) - r;
+            blend_px(img, px, py, c, (0.5 - d).clamp(0.0, 1.0));
         }
     }
 }
@@ -2100,7 +2044,22 @@ mod tests {
                 p.0 = [38, 41, 50, 255];
             }
         }
-        draw_pointer(&mut img, [700, 300, 120, 40], 1.0, 1.0, false);
+        // A light panel too: the mark has to read on a white dialog as well as a dark one.
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            if (1100..1800).contains(&x) && (150..700).contains(&y) {
+                p.0 = [246, 246, 248, 255];
+            }
+        }
+        // A hit and a hint, a small glyph and a wide row, on each background.
+        for (dx, rects) in [(0, [[300, 220, 120, 40], [300, 420, 17, 17], [260, 560, 260, 22]]),
+                            (1000, [[300, 220, 120, 40], [300, 420, 17, 17], [260, 560, 260, 22]])] {
+            for (i, r) in rects.iter().enumerate() {
+                draw_pointer(&mut img, [r[0] + dx, r[1], r[2], r[3]], 1.0, 1.0, false);
+                if i == 0 {
+                    draw_pointer(&mut img, [r[0] + dx + 260, r[1], r[2], r[3]], 1.0, 1.0, true);
+                }
+            }
+        }
         draw_caption(
             &mut img,
             "You are now on the customization page! You can adjust the font size using \
@@ -2363,7 +2322,7 @@ mod pointer_parity {
                 );
             }
             // And they must lay down a comparable amount of ink, so neither can quietly
-            // drop a whole element (the scan line, the crosshair) inside the same extent.
+            // drop a whole element (a bracket, the dashes) inside the same extent.
             let (lo, hi) = (an.min(bn) as f64, an.max(bn) as f64);
             assert!(
                 lo / hi > 0.70,
@@ -2375,7 +2334,7 @@ mod pointer_parity {
 
     /// A hint must not look like a located hit. Both renderers agreeing is only worth
     /// something if they agree on a mark that still says "approximately here" --
-    /// dashed brackets, no corner dots, no crosshair. Reported live on 2026-09-11:
+    /// dashed brackets and no tint over the element. Reported live on 2026-09-11:
     /// "step 12 is an AI estimate pointer. I see a solid one."
     #[test]
     fn a_hint_is_visibly_softer_than_a_hit() {
@@ -2391,27 +2350,17 @@ mod pointer_parity {
         for (av, bv) in [(hx0, nx0), (hy0, ny0), (hx1, nx1), (hy1, ny1)] {
             assert!((av - bv).abs() <= 3, "hint should occupy the same area as a hit");
         }
-        // But visibly less ink: dashes, no dots, no crosshair, thinner strokes.
+        // But visibly less ink: dashed brackets.
         assert!(
             (hint_n as f64) < (hit_n as f64) * 0.85,
             "hint drew {hint_n}px against a hit's {hit_n}px -- not distinguishable"
         );
-        // The centre must be empty on a hint: no crosshair claiming an exact spot.
+        // The element itself: a hit tints it (the mark claims exactly this element), a
+        // hint leaves it untouched.
         let (cx, cy) = (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2);
-        let centre_ink = |img: &image::RgbaImage| {
-            let mut n = 0;
-            for dy in -6i32..=6 {
-                for dx in -6i32..=6 {
-                    let p = img.get_pixel((cx + dx) as u32, (cy + dy) as u32);
-                    if (p.0[0] as i32 - 20).abs() > 24 {
-                        n += 1;
-                    }
-                }
-            }
-            n
-        };
-        assert!(centre_ink(&hit) > 0, "a hit draws a crosshair");
-        assert_eq!(centre_ink(&hint), 0, "a hint must not draw a crosshair");
+        let centre = |img: &image::RgbaImage| img.get_pixel(cx as u32, cy as u32).0;
+        assert!(centre(&hit)[0] > 30, "a hit tints the element: {:?}", centre(&hit));
+        assert_eq!(centre(&hint)[..3], [20, 20, 20], "a hint must not tint the element");
     }
 
     /// The geometry every renderer has to agree on, pinned against hand-checked
@@ -2475,11 +2424,11 @@ mod pointer_parity {
 
         // Bracket arms: both BOUNDS scale, while the ratio between them does not --
         // it is a fraction of a mark already measured in frame pixels.
-        assert!((super::mark_arm(400.0, 300.0, 1.0) - 26.0).abs() < 0.01); // ceiling
-        assert!((super::mark_arm(400.0, 300.0, 2.0) - 52.0).abs() < 0.01); // ceiling, doubled
-        assert!((super::mark_arm(20.0, 20.0, 1.0) - 14.0).abs() < 0.01); // floor
-        assert!((super::mark_arm(20.0, 20.0, 2.0) - 28.0).abs() < 0.01); // floor, doubled
-        assert!((super::mark_arm(200.0, 100.0, 2.0) - 50.0).abs() < 0.01); // ratio binds
+        assert!((super::mark_arm(400.0, 300.0, 1.0) - 24.0).abs() < 0.01); // ceiling
+        assert!((super::mark_arm(400.0, 300.0, 2.0) - 48.0).abs() < 0.01); // ceiling, doubled
+        assert!((super::mark_arm(20.0, 20.0, 1.0) - 12.0).abs() < 0.01); // floor
+        assert!((super::mark_arm(20.0, 20.0, 2.0) - 24.0).abs() < 0.01); // floor, doubled
+        assert!((super::mark_arm(200.0, 100.0, 2.0) - 45.0).abs() < 0.01); // ratio binds (ph * 0.45)
 
         // A nonsense scale is ignored rather than collapsing or exploding the mark.
         assert_eq!(super::mark_rect(0, 0, 40, 40, f32::NAN), super::mark_rect(0, 0, 40, 40, 1.0));

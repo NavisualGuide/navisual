@@ -16,7 +16,14 @@
     ai_bbox: Rect | null;
     // Flow A: ranked candidate boxes (strongest first) for kind === "candidates".
     candidates: Rect[];
+    // A NEW pointing (a step shown, not the tracker following a window): fly and lock on.
+    arrive?: boolean;
+    // The panel's goldfish on screen, the flight's start; null when the panel is hidden.
+    origin?: Rect | null;
   };
+  /** A flight in progress, in canvas (physical) px: the goldfish's rect (o*) and centre
+   *  (f*), when it began, and how long the line takes to reach the mark. */
+  type Flight = { ox: number; oy: number; ow: number; oh: number; fx: number; fy: number; start: number; dur: number };
   type OverlayTheme = {
     color: string;
     thickness: number;
@@ -31,6 +38,46 @@
   let animFrame: number | null = null;
   let animStart = 0;
 
+  // When the current mark landed (performance.now ms), or null with no mark up. Set only
+  // by an ARRIVING update; the tracker's re-emits for the same step keep it, so a window
+  // drag never replays the lock-on. A mark that shows without arriving (a restore, the
+  // target uncovered again) is backdated by SETTLED_MS and drawn at rest.
+  let markLandAt: number | null = null;
+  let flight: Flight | null = null;
+  const SETTLED_MS = 10_000;
+  const LEADER_RETRACT_MS = 480;
+  /** Shorter than this (logical px) from the goldfish, and the mark just locks on. */
+  const MIN_FLIGHT = 80;
+  // Windows' "Animation effects" off reaches WebView2 as prefers-reduced-motion: then no
+  // flight, no lock-on and no breath -- the mark simply appears.
+  const motionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  let reducedMotion = motionQuery?.matches ?? false;
+  motionQuery?.addEventListener?.("change", (e) => { reducedMotion = e.matches; });
+
+  const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
+  const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+  const easeOutBack = (t: number) => {
+    const c1 = 1.70158, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  };
+
+  /** Plan the flight for an arriving mark, or null when there is none to fly: no
+   *  goldfish on screen, the mark too close to it, or reduced motion. 0.5-0.8 s, longer
+   *  for a longer way, so the eye can follow across a wide desktop without a near target
+   *  feeling slow. Everything here is physical px; the distance test is in logical px. */
+  function planFlight(u: OverlayUpdate, now: number): Flight | null {
+    if (reducedMotion || !u.origin || !u.bbox) return null;
+    const [ox, oy] = u.virtual_origin;
+    const o = { x: u.origin.x - ox, y: u.origin.y - oy, w: u.origin.width, h: u.origin.height };
+    const fx = o.x + o.w / 2, fy = o.y + o.h / 2;
+    const tx = u.bbox.x - ox + u.bbox.width / 2, ty = u.bbox.y - oy + u.bbox.height / 2;
+    const dpr = canvas?.clientWidth ? canvas.width / canvas.clientWidth : (window.devicePixelRatio || 1);
+    const d = Math.hypot(tx - fx, ty - fy) / dpr;
+    if (d < MIN_FLIGHT) return null;
+    const dur = Math.min(820, Math.max(480, 460 + d * 0.22));
+    return { ox: o.x, oy: o.y, ow: o.w, oh: o.h, fx, fy, start: now, dur };
+  }
+
   // Phase 0.2: brief animated outline of the captured app's window. Lives
   // alongside the main overlay so it doesn't replace the locator highlight.
   let appBoundary: OverlayUpdate | null = null;
@@ -38,7 +85,7 @@
   // Must match lib.rs's APP_BOUNDARY_DURATION_MS (no shared constant across
   // the Rust/Svelte boundary — keep both in sync by hand if this changes).
   const APP_BOUNDARY_DURATION_MS = 2_200; // 200ms flash + 1.3s calm hold + 700ms fade
-  // Plain object — NOT $state. drawBox/drawHint read this in rAF callbacks where
+  // Plain object — NOT $state. drawMark/drawFlight read this in rAF callbacks where
   // Svelte's reactive getters don't fire; mutating fields in-place ensures every
   // frame sees the latest values without any signal overhead.
   let theme: OverlayTheme = {
@@ -65,13 +112,13 @@
 
   /** The rect the MARK is built on: the located rect, padded, then floored.
    *
-   *  The brackets used to sit exactly on the located rect and the ripples only 8 px
-   *  past it, which reads as tracing the control rather than pointing at it -- and a
+   *  The brackets used to sit exactly on the located rect (and the old pointer's ripples
+   *  only 8 px past it), which reads as tracing the control rather than pointing at it -- and a
    *  locator that returns a tight text rect (an OCR word, a label without its button)
    *  made it look cramped. Measured against a live pointer on OrcaSlicer's "New
    *  Project": the on-screen mark ran ~102x39 around an ~87x22 element, which this
-   *  reproduces. The located rect itself is never modified, so the crosshair and the
-   *  reported position still name the real element.
+   *  reproduces. The located rect itself is never modified, so the reported
+   *  position still names the real element.
    *
    *  THREE RENDERERS MUST AGREE. This, `mark_rect` in src-tauri/src/session_export.rs
    *  (the export) and the $pad/$MIN_MARK block in tools/annotate-session.ps1 (the
@@ -112,120 +159,173 @@
       : window.devicePixelRatio || 1;
   }
 
-  // Combined A+B pointer: ripple rings from center (A) + bold corner brackets (B)
-  // + animated scan line (B) + subtle crosshair center dot.
-  function drawBox(
+  // The pointer, "Calm" (2026-12-13, chosen from a prototype over the old one): rounded
+  // corner brackets over a faint tint. It LOCKS ON as it arrives -- the brackets close in
+  // from ~1.6x with a slight overshoot and one ring leaves the mark -- and afterwards only
+  // breathes, one soft ring every 2.6 s. The old pointer ran six things at once (three
+  // ripples, a pulsing glow, a scan line, a crosshair); attention comes from the arrival,
+  // so the resting mark can be quiet. The rings are rounded RECTANGLES shaped like the
+  // mark, so a wide row stays a flat row without the old short-axis growth cap.
+  //
+  // `land` is ms since the mark arrived (see `markLandAt`); a mark that did not arrive
+  // (the tracker following a window, a restore) is drawn as long settled.
+  //
+  // A hint -- the AI's estimate when the locator found nothing -- is the same mark with
+  // less claim: dashed brackets, no tint, fainter rings.
+  function drawMark(
     ctx: CanvasRenderingContext2D,
     bx: number, by: number, bw: number, bh: number,
-    t: number,
+    land: number,
+    hint: boolean,
   ) {
-    // High-DPI: draw in logical coordinates (divide the physical bbox by the DPR,
-    // then ctx.scale back up) so every fixed-pixel decoration — bracket arms, line
-    // widths, ring gaps, crosshair, corner dots — is a constant perceived size.
-    // Element-proportional terms (bw*0.38, max(bw,bh)*0.7) and the bbox position are
-    // unchanged, and scale=1 on a 100% display makes this an exact no-op.
+    // High-DPI: draw in logical coordinates (divide the physical bbox by the DPR, then
+    // ctx.scale back up) so every fixed-pixel decoration is a constant perceived size.
     const scale = dprOf(ctx);
     ctx.save();
     ctx.scale(scale, scale);
     bx /= scale; by /= scale; bw /= scale; bh /= scale;
     const [r, g, b] = hexToRgb(theme.color);
+    const rgba = (a: number) => `rgba(${r}, ${g}, ${b}, ${a})`;
     const k = strokeScale();
-    const pulse = (Math.sin(t / 700) + 1) / 2;
-    const cx = bx + bw / 2;
-    const cy = by + bh / 2;
     const { px, py, pw, ph } = markRect(bx, by, bw, bh);
 
-    // ── 1. RIPPLE RINGS from element center ──────────────────────────────
-    // Ellipse, not circle: a circle sized by max(bw,bh) balloons hugely past a
-    // long, thin element's short axis (e.g. a full-width row) — the ring's base
-    // shape now follows the element's own aspect ratio, and the outward growth
-    // is capped by the SHORTER axis so it stays a modest puff on any shape
-    // instead of an extreme one on long/thin targets.
-    const baseRx = pw / 2 + 8;
-    const baseRy = ph / 2 + 8;
-    const growth = Math.min(pw, ph) * 0.7;
-    // On a wide, thin row (a sidebar/list item — bw ≫ bh) cap how far the ring grows on its
-    // SHORT axis so it stays a flat puff hugging the row instead of a tall oval that swallows
-    // the items above and below (live 2026-07-24: the Settings sidebar ring overshot its
-    // neighbours). Square/tall targets keep the full, circular growth.
-    const ryGrowth = pw > ph * 2 ? Math.min(growth, ph * 0.4) : growth;
-    for (let i = 0; i < 3; i++) {
-      const phase = ((t / 1500 + i / 3) % 1);
-      const rx = baseRx + phase * growth;
-      const ry = baseRy + phase * ryGrowth;
-      const alpha  = (1 - phase) * 0.55;
+    // Lock-on: 340 ms from 1.6x to the mark, easeOutBack so it settles with a small
+    // overshoot; fully opaque after 140 ms.
+    const lock = Math.min(1, Math.max(0, land / 340));
+    const grow = 1 + (1 - easeOutBack(lock)) * 0.6;
+    const alpha = Math.min(1, Math.max(0, land / 140));
+    const cx = px + pw / 2, cy = py + ph / 2;
+    const W = pw * grow, H = ph * grow;
+    const x0 = cx - W / 2, y0 = cy - H / 2;
+    const radius = Math.min(10, Math.min(W, H) * 0.25);
+
+    if (!hint) {
       ctx.beginPath();
-      ctx.ellipse(cx, cy, Math.max(rx, 0.1), Math.max(ry, 0.1), 0, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha})`;
-      ctx.lineWidth = (2.5 - phase * 1.8) * k;
-      ctx.shadowColor = theme.color;
-      ctx.shadowBlur = 6;
+      ctx.roundRect(x0, y0, W, H, radius);
+      ctx.fillStyle = rgba(0.08 * alpha);
+      ctx.fill();
+    }
+
+    // One impact ring, the moment it lands.
+    if (land < 700) {
+      const p = land / 700, ex = easeOutCubic(p) * 26;
+      ctx.beginPath();
+      ctx.roundRect(px - ex, py - ex, pw + 2 * ex, ph + 2 * ex, radius + ex);
+      ctx.strokeStyle = rgba((1 - p) * (hint ? 0.4 : 0.65));
+      ctx.lineWidth = (0.8 + 2.4 * (1 - p)) * k;
+      ctx.stroke();
+    }
+
+    // The breath: one ring every 2.6 s, starting a second after landing.
+    if (!reducedMotion && land > 1000) {
+      const q = ((land - 1000) % 2600) / 1600;
+      if (q < 1) {
+        const ex = easeOutCubic(q) * Math.min(16, Math.min(pw, ph) * 0.5);
+        ctx.beginPath();
+        ctx.roundRect(px - ex, py - ex, pw + 2 * ex, ph + 2 * ex, radius + ex);
+        ctx.strokeStyle = rgba(Math.pow(1 - q, 2) * (hint ? 0.3 : 0.45));
+        ctx.lineWidth = 2 * k;
+        ctx.stroke();
+      }
+    }
+
+    // Corner brackets, each with a rounded corner. A dark stroke under the accent one so
+    // the mark survives on any background.
+    const arm = Math.min(24, Math.max(12, Math.min(W * 0.3, H * 0.45)));
+    const cr = Math.min(7, arm * 0.45);
+    ctx.lineJoin = "round";
+    ctx.lineCap = hint ? "butt" : "round";
+    ctx.setLineDash(hint ? [5, 4] : []);
+    const corners: [number, number, number, number][] = [
+      [x0, y0, 1, 1], [x0 + W, y0, -1, 1], [x0, y0 + H, 1, -1], [x0 + W, y0 + H, -1, -1],
+    ];
+    for (const [ox, oy, dx, dy] of corners) {
+      ctx.beginPath();
+      ctx.moveTo(ox + dx * arm, oy);
+      ctx.arcTo(ox, oy, ox, oy + dy * arm, cr);
+      ctx.lineTo(ox, oy + dy * arm);
+      ctx.strokeStyle = `rgba(0,0,0,${0.5 * alpha})`;
+      ctx.lineWidth = 6.5 * k;
+      ctx.stroke();
+      ctx.strokeStyle = rgba(alpha * (hint ? 0.85 : 1));
+      ctx.lineWidth = 3.2 * k;
+      ctx.shadowColor = rgba(0.6);
+      ctx.shadowBlur = 10;
       ctx.stroke();
       ctx.shadowBlur = 0;
     }
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
 
-    // ── 2. CORNER BRACKETS (no full border) ──────────────────────────────
-    const arm = Math.min(26, Math.max(14, Math.min(pw * 0.38, ph * 0.5)));
-    ctx.lineCap = "square";
-    ctx.lineJoin = "miter";
+  /** The flight: a leader line drawn out of the panel's goldfish to the mark, which then
+   *  lands; the line retracts into the mark behind it. It exists so the user's eye goes
+   *  from where it already is -- the panel they just pressed Next in -- to the target,
+   *  wherever on the desktop that is. A gentle upward arc, eased in and out; its length
+   *  sets its time (see `planFlight`). `e` is ms since the flight began. */
+  function drawFlight(
+    ctx: CanvasRenderingContext2D,
+    f: Flight,
+    tx: number, ty: number,
+    e: number,
+  ) {
+    const scale = dprOf(ctx);
+    ctx.save();
+    ctx.scale(scale, scale);
+    const P0 = { x: f.fx / scale, y: f.fy / scale };
+    const P2 = { x: tx / scale, y: ty / scale };
+    const dx = P2.x - P0.x, dy = P2.y - P0.y;
+    const d = Math.hypot(dx, dy) || 1;
+    let nx = -dy / d, ny = dx / d;
+    if (ny > 0) { nx = -nx; ny = -ny; }
+    const bend = Math.min(160, d * 0.1);
+    const P1 = { x: (P0.x + P2.x) / 2 + nx * bend, y: (P0.y + P2.y) / 2 + ny * bend };
+    const at = (u: number) => {
+      const v = 1 - u;
+      return { x: v * v * P0.x + 2 * v * u * P1.x + u * u * P2.x, y: v * v * P0.y + 2 * v * u * P1.y + u * u * P2.y };
+    };
+    const [r, g, b] = hexToRgb(theme.color);
+    const k = strokeScale();
 
-    function bracket(ox: number, oy: number, dx: number, dy: number) {
-      // Shadow layer
-      ctx.strokeStyle = "rgba(0,0,0,0.75)";
-      ctx.lineWidth = 5.5 * k;
+    // Launch: a ring leaves the goldfish, so the eye starts where it already is.
+    if (e < 500) {
+      const p = e / 500, ex = easeOutCubic(p) * 16;
+      const fx = f.ox / scale, fy = f.oy / scale, fw = f.ow / scale, fh = f.oh / scale;
       ctx.beginPath();
-      ctx.moveTo(ox + dx * arm, oy); ctx.lineTo(ox, oy); ctx.lineTo(ox, oy + dy * arm);
+      ctx.roundRect(fx - ex, fy - ex, fw + 2 * ex, fh + 2 * ex, 6 + ex);
+      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${(1 - p) * 0.8})`;
+      ctx.lineWidth = (2.5 * (1 - p) + 0.5) * k;
       ctx.stroke();
-      // Accent layer
-      ctx.strokeStyle = theme.color;
-      ctx.lineWidth = 3 * k;
-      ctx.shadowColor = theme.color;
-      ctx.shadowBlur = 8 + pulse * 16;
+    }
+
+    const head = easeInOutCubic(Math.min(1, e / f.dur));
+    const tail = e > f.dur ? easeInOutCubic(Math.min(1, (e - f.dur) / LEADER_RETRACT_MS)) : 0;
+    if (head - tail > 0.001) {
+      const N = 40;
+      ctx.beginPath();
+      for (let i = 0; i <= N; i++) {
+        const p = at(tail + (head - tail) * (i / N));
+        if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+      }
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = "rgba(0,0,0,0.35)";
+      ctx.lineWidth = 5 * k;
       ctx.stroke();
-      ctx.shadowBlur = 0;
-      // Corner dot — a stroke-weight sibling of the bracket, not layout, so it scales
-      // with it; a fixed dot under a 2x bracket reads as a nick in the corner.
+      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, 0.95)`;
+      ctx.lineWidth = 2.2 * k;
+      ctx.stroke();
+    }
+    if (e < f.dur) {
+      const h = at(head);
       ctx.fillStyle = theme.color;
       ctx.shadowColor = theme.color;
-      ctx.shadowBlur = 10 + pulse * 8;
-      ctx.beginPath(); ctx.arc(ox, oy, 3.5 * k, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.arc(h.x, h.y, 4.5 * k, 0, Math.PI * 2);
+      ctx.fill();
       ctx.shadowBlur = 0;
     }
-
-    bracket(px,      py,      1, 1);
-    bracket(px + pw, py,     -1, 1);
-    bracket(px,      py + ph, 1, -1);
-    bracket(px + pw, py + ph,-1, -1);
-
-    // ── 3. SCAN LINE sweeping top→bottom ─────────────────────────────────
-    const scanPhase = (t / 1500) % 1;
-    const scanY     = py + scanPhase * ph;
-    const scanAlpha = Math.sin(scanPhase * Math.PI) * 0.7;
-    const grad = ctx.createLinearGradient(px, 0, px + pw, 0);
-    grad.addColorStop(0,    `rgba(${r},${g},${b},0)`);
-    grad.addColorStop(0.15, `rgba(${r},${g},${b},${scanAlpha})`);
-    grad.addColorStop(0.5,  `rgba(255, 210, 140, ${scanAlpha})`);
-    grad.addColorStop(0.85, `rgba(${r},${g},${b},${scanAlpha})`);
-    grad.addColorStop(1,    `rgba(${r},${g},${b},0)`);
-    ctx.fillStyle = grad;
-    ctx.fillRect(px, scanY - 1.5 * k, pw, 3 * k);
-    // Bright core of the scan line
-    ctx.strokeStyle = `rgba(255, 230, 170, ${scanAlpha * 0.9})`;
-    ctx.lineWidth = 1 * k;
-    ctx.shadowColor = "rgba(255, 180, 80, 0.9)";
-    ctx.shadowBlur = 8;
-    ctx.beginPath(); ctx.moveTo(px, scanY); ctx.lineTo(px + pw, scanY); ctx.stroke();
-    ctx.shadowBlur = 0;
-
-    // ── 4. CROSSHAIR dot at center (subtle) ──────────────────────────────
-    const cr = 5;
-    ctx.strokeStyle = `rgba(${r},${g},${b},${0.35 + pulse * 0.25})`;
-    ctx.lineWidth = 1.5 * k;
-    ctx.lineCap = "round";
-    ctx.shadowColor = theme.color; ctx.shadowBlur = 5;
-    ctx.beginPath(); ctx.moveTo(cx - cr, cy); ctx.lineTo(cx + cr, cy); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(cx, cy - cr); ctx.lineTo(cx, cy + cr); ctx.stroke();
-    ctx.shadowBlur = 0;
     ctx.restore();
   }
 
@@ -507,18 +607,6 @@
     return true;
   }
 
-  /**
-   * Hint pointer — drawn when A11y and OCR both miss but the AI returned a
-   * `target_bbox`. Same family as `drawBox` (ripple rings + corner brackets,
-   * same pulse cadence + accent colour) so it feels like the main pointer.
-   * Differences signal "approximate, not pinpointed":
-   *   - Dashed brackets (instead of solid)
-   *   - No scan line (no active confirmed-target sweep)
-   *   - No crosshair, no corner dots (no exact-centre cues)
-   *   - Slightly softer alphas
-   * No label/tag — the user shouldn't need to know whether the pointer came
-   * from the local locator or from the AI fallback.
-   */
   // Flow A — ranked candidate boxes (kind "candidates"). Deliberately NOT the
   // confident-pointer language: no ripple rings, dashed outlines, a number chip
   // per box, opacity fading with rank (① strongest). The user is never asked to
@@ -586,79 +674,6 @@
     ctx.arcTo(x, y + h, x, y, rr);
     ctx.arcTo(x, y, x + w, y, rr);
     ctx.closePath();
-  }
-
-  function drawHint(
-    ctx: CanvasRenderingContext2D,
-    bx: number, by: number, bw: number, bh: number,
-    t: number,
-  ) {
-    // High-DPI: draw in logical coordinates (see drawBox). Paired ctx.restore() below.
-    const scale = dprOf(ctx);
-    ctx.save();
-    ctx.scale(scale, scale);
-    bx /= scale; by /= scale; bw /= scale; bh /= scale;
-    const [r, g, b] = hexToRgb(theme.color);
-    const k = strokeScale();
-    const pulse = (Math.sin(t / 700) + 1) / 2;
-    const cx = bx + bw / 2;
-    const cy = by + bh / 2;
-    const { px, py, pw, ph } = markRect(bx, by, bw, bh);
-
-    // ── RIPPLE RINGS — same animation as drawBox, slightly fainter ──
-    // Ellipse, not circle — see drawBox's identical fix for why.
-    const baseRx = pw / 2 + 8;
-    const baseRy = ph / 2 + 8;
-    const growth = Math.min(pw, ph) * 0.7;
-    // On a wide, thin row (a sidebar/list item — bw ≫ bh) cap how far the ring grows on its
-    // SHORT axis so it stays a flat puff hugging the row instead of a tall oval that swallows
-    // the items above and below (live 2026-07-24: the Settings sidebar ring overshot its
-    // neighbours). Square/tall targets keep the full, circular growth.
-    const ryGrowth = pw > ph * 2 ? Math.min(growth, ph * 0.4) : growth;
-    for (let i = 0; i < 3; i++) {
-      const phase = ((t / 1500 + i / 3) % 1);
-      const rx = baseRx + phase * growth;
-      const ry = baseRy + phase * ryGrowth;
-      const alpha  = (1 - phase) * 0.40;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, Math.max(rx, 0.1), Math.max(ry, 0.1), 0, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha})`;
-      ctx.lineWidth = (2 - phase * 1.4) * k;
-      ctx.shadowColor = theme.color;
-      ctx.shadowBlur = 6;
-      ctx.stroke();
-      ctx.shadowBlur = 0;
-    }
-
-    // ── DASHED CORNER BRACKETS — looser, more tentative than drawBox ──
-    const arm = Math.min(26, Math.max(14, Math.min(pw * 0.38, ph * 0.5)));
-    ctx.save();
-    ctx.lineCap = "butt";
-    ctx.lineJoin = "miter";
-    ctx.setLineDash([5, 4]);
-
-    function bracket(ox: number, oy: number, dx: number, dy: number) {
-      // Shadow layer for contrast on any background
-      ctx.strokeStyle = "rgba(0,0,0,0.65)";
-      ctx.lineWidth = 4.5 * k;
-      ctx.beginPath();
-      ctx.moveTo(ox + dx * arm, oy); ctx.lineTo(ox, oy); ctx.lineTo(ox, oy + dy * arm);
-      ctx.stroke();
-      // Accent layer
-      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${0.72 + pulse * 0.15})`;
-      ctx.lineWidth = 2.5 * k;
-      ctx.shadowColor = theme.color;
-      ctx.shadowBlur = 6 + pulse * 8;
-      ctx.stroke();
-      ctx.shadowBlur = 0;
-    }
-
-    bracket(px,      py,      1, 1);
-    bracket(px + pw, py,     -1, 1);
-    bracket(px,      py + ph, 1, -1);
-    bracket(px + pw, py + ph,-1, -1);
-    ctx.restore();   // inner: dash settings
-    ctx.restore();   // outer: high-DPI transform
   }
 
   /**
@@ -729,15 +744,15 @@
     ctx.restore();
   }
 
-  /** The marks this update draws, in canvas coordinates, each grown by the room its ripple
-   *  rings take (they grow to ~0.7 x the short side, plus a fixed margin): what the caption
-   *  must not cover. Empty for a caption-only step. */
+  /** The marks this update draws, in canvas coordinates, each grown by the room its rings
+   *  take (the landing ring reaches 26 logical px past the mark's own padding, 20 at
+   *  most): what the caption must not cover. Empty for a caption-only step. */
   function marksRoom(ctx: CanvasRenderingContext2D, u: OverlayUpdate, ox: number, oy: number): Rect[] {
     const rects = u.kind === "candidates" ? u.candidates
       : (u.kind === "box" || u.kind === "hint") && u.bbox ? [u.bbox] : [];
     const scale = dprOf(ctx);
     return rects.map((r) => {
-      const pad = 24 * scale + 0.7 * Math.min(r.width, r.height);
+      const pad = 48 * scale;
       return { x: r.x - ox - pad, y: r.y - oy - pad, width: r.width + 2 * pad, height: r.height + 2 * pad };
     });
   }
@@ -853,8 +868,16 @@
         const bw = u.bbox.width;
         const bh = u.bbox.height;
 
-        if (u.kind === "hint") drawHint(ctx, bx, by, bw, bh, t);
-        else if (u.kind !== "app_boundary") drawBox(ctx, bx, by, bw, bh, t);
+        if (u.kind === "hint" || u.kind === "box") {
+          const land = markLandAt === null ? SETTLED_MS : timestamp - markLandAt;
+          if (flight) {
+            const e = timestamp - flight.start;
+            drawFlight(ctx, flight, bx + bw / 2, by + bh / 2, e);
+            if (e > flight.dur + LEADER_RETRACT_MS) flight = null;
+          }
+          // Before it lands there is only the line; the mark appears where it ends.
+          if (land >= 0) drawMark(ctx, bx, by, bw, bh, land, u.kind === "hint");
+        }
       }
 
       // Developer: AI-returned bbox in cyan dashed alongside the production pointer.
@@ -895,6 +918,17 @@
     }
 
     animStart = performance.now();
+    // The mark's own clock: restarted only by an arriving update (see markLandAt).
+    const hasMark = (update.kind === "box" || update.kind === "hint") && !!update.bbox;
+    if (!hasMark) {
+      markLandAt = null;
+      flight = null;
+    } else if (update.arrive) {
+      flight = planFlight(update, animStart);
+      markLandAt = reducedMotion ? animStart - SETTLED_MS : animStart + (flight ? flight.dur : 0);
+    } else if (markLandAt === null) {
+      markLandAt = animStart - SETTLED_MS;
+    }
     animFrame = requestAnimationFrame(renderFrame);
   }
 

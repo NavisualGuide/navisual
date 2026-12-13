@@ -1230,6 +1230,33 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 
   // UI state
   let iconMode = $state(false);
+
+  // Where the pointer's flight starts. The overlay flies each new pointer out of our
+  // goldfish, so the eye goes from where it already is (the panel) to the target -- but
+  // the overlay is another window and cannot see this one. So the panel measures its own
+  // mark and tells Rust, in CSS px of this window; Rust adds the window's position when
+  // it emits, which is why a drag of the panel needs no new report. Measured again
+  // whenever the layout can have moved it: mount, any resize, collapse and expand (the
+  // collapsed fish is a different element from the header's).
+  let panelMarkFrame = 0;
+  function reportPanelMark() {
+    const el = document.querySelector<HTMLElement>(".icon-fish")
+      ?? document.querySelector<HTMLElement>(".header-mark");
+    const r = el?.getBoundingClientRect();
+    const rect = r && r.width > 0 && r.height > 0
+      ? { x: r.left, y: r.top, width: r.width, height: r.height }
+      : null;
+    invoke("set_panel_mark", { rect }).catch(() => {});
+  }
+  function schedulePanelMark() {
+    cancelAnimationFrame(panelMarkFrame);
+    panelMarkFrame = requestAnimationFrame(reportPanelMark);
+  }
+  $effect(() => {
+    void iconMode;
+    schedulePanelMark();
+  });
+
   let showSettings = $state(false);
   let showAbout = $state(false);
   // Info (About) dialog tab — "about" (version/links/update) or "usage" (token usage).
@@ -4565,6 +4592,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       verifyDockSoon();
     }).catch(() => {});
 
+    window.addEventListener("resize", schedulePanelMark);
     getCurrentWindow().onResized(async ({ payload }) => {
       if (iconMode || lightboxHoldsWindow) return;
       try {

@@ -7,9 +7,9 @@
  * retired by deleting one file and its two call sites, once a good fixed value is known.
  *
  * WHY A MULTIPLIER, NOT A WIDTH. The stroke widths in Overlay.svelte are hand-tuned
- * RATIOS, not free numbers: a bracket's 5.5 shadow reads as a dark edge under its 3.0
- * accent, ripples taper 2.5 -> 0.7 as they fade, the crosshair stays hairline against
- * both. Scaling everything by one factor preserves those relationships; letting a setting
+ * RATIOS, not free numbers: a bracket's 6.5 shadow reads as a dark edge under its 3.2
+ * accent, the landing ring tapers 3.2 -> 0.8 as it fades, the leader line's 5 shadow
+ * frames its 2.2 line. Scaling everything by one factor preserves those relationships; letting a setting
  * name a literal width would flatten them.
  *
  * WHY PIECEWISE. A plain thickness / 4 spans 0.25x-2.5x, and 0.25x puts the brackets at
@@ -18,8 +18,8 @@
  *
  *     1 -> 0.60x     4 -> 1.00x (default)     7 -> 1.50x     10 -> 2.00x
  *
- * Only STROKE WIDTHS scale. Geometry — bracket arm length, beacon radius, ripple growth,
- * crosshair reach — is layout, not weight, and stays put.
+ * Only STROKE WIDTHS scale. Geometry — bracket arm length, corner radius, ring growth,
+ * the flight's path — is layout, not weight, and stays put.
  *
  * NOTE ON HIGH-DPI. This is independent of display scaling. Every pointer draw function
  * already divides by the canvas DPR and scales back (see `dprOf` in Overlay.svelte), so a
