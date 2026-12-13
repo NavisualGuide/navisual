@@ -450,6 +450,173 @@ async fn video_watch_live() {
     }
 }
 
+/// The narration written down two ways, on the same pieces of sound the app makes (16 kHz mono
+/// MP3, ten minutes each): the app's way (`transcribe::run`, the model in NAVISUAL_DIGEST_MODELS,
+/// gemini:<model>) and Google's speech-to-text model (NAVISUAL_TRANSCRIBE_MODEL, default
+/// gemini-transcribe-1) through the Interactions API with word timestamps, each piece uploaded
+/// and deleted after. BYOK key, read-only. Writes `<video>.now.txt`, `<video>.t1.txt` (words
+/// grouped into lines at a pause or a sentence end) and `<video>.t1.json` to NAVISUAL_DIGEST_OUT;
+/// prints times, tokens and usage.
+#[tokio::test]
+#[ignore]
+async fn transcribe_compare_live() {
+    let out = PathBuf::from(env("NAVISUAL_DIGEST_OUT"));
+    std::fs::create_dir_all(&out).expect("out dir");
+    let model = env("NAVISUAL_DIGEST_MODELS");
+    let (provider, name) = model.split_once(':').expect("provider:model");
+    assert_eq!(provider, "gemini", "the comparison is on a BYOK Gemini key");
+    let t1_model = std::env::var("NAVISUAL_TRANSCRIBE_MODEL").unwrap_or_else(|_| "gemini-transcribe-1".into());
+    let env_path = PathBuf::from(env("LOCALAPPDATA")).join("com.navisual.app").join(".env");
+    let mut config = Config::load(Some(&env_path));
+    config.api_provider = "gemini".into();
+    config.gemini_model = name.into();
+    let key = config.gemini_api_key.clone().expect("a BYOK Gemini key");
+    let session_dir = std::env::temp_dir().join(format!("navisual-hear-{}", std::process::id()));
+    let mut router = AiRouter::new(config, CostTracker::new(None), SessionManager::new(session_dir), None);
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(900)).build().unwrap();
+    for path in env("NAVISUAL_VIDEO").split(';') {
+        let path = PathBuf::from(path);
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        let p = path.clone();
+        let read = tokio::task::spawn_blocking(move || super::read_video(&p, 0, 1, &|_| true)).await.expect("join").expect("read video");
+        let (secs, _, _, n_pieces) = read.summary();
+        let sound_ms: u64 = read.pieces.iter().map(|(_, ms, _)| ms).sum();
+
+        // The app's way.
+        let t0 = Instant::now();
+        let before = tokens(&mut router);
+        let locked = tokio::sync::Mutex::new(router);
+        let heard = super::hear_video(&locked, &read).await;
+        router = locked.into_inner();
+        let t_now = t0.elapsed().as_millis();
+        let after = tokens(&mut router);
+        let now_text = match &heard {
+            super::transcribe::Heard::Said { segments, .. } => {
+                segments.iter().map(|s| format!("{} {}", super::transcribe::clock(s.at_ms), s.text)).collect::<Vec<_>>().join("\n")
+            }
+            other => format!("{other:?}"),
+        };
+        std::fs::write(out.join(format!("{file}.now.txt")), &now_text).expect("write");
+
+        // Google's speech-to-text model, piece by piece.
+        let gemini = router.gemini().expect("gemini client");
+        let files = gemini.files();
+        let t1 = Instant::now();
+        let mut lines = Vec::new();
+        let mut raw = Vec::new();
+        let mut words_n = 0;
+        let mut failed = None;
+        for (offset, _ms, mp3) in &read.pieces {
+            let up = match files.upload_file(mp3.clone(), "audio/mpeg", &format!("{file}-{offset}.mp3")).await {
+                Ok(u) => u,
+                Err(e) => {
+                    failed = Some(format!("upload: {e:#}"));
+                    break;
+                }
+            };
+            let _ = files.wait_file(&up, std::time::Duration::from_secs(300)).await;
+            let body = json!({
+                "model": t1_model,
+                "input": [{"type": "audio", "uri": up.uri, "mime_type": "audio/mpeg"}],
+                "generation_config": {"transcription_config": {"mode": {"type": "verbatim", "timestamp_granularities": ["word"]}}}
+            });
+            let sent = http
+                .post("https://generativelanguage.googleapis.com/v1beta/interactions")
+                .header("x-goog-api-key", &key)
+                .json(&body)
+                .send()
+                .await;
+            let mut resp: serde_json::Value = match sent {
+                Ok(r) => {
+                    let status = r.status();
+                    let v: serde_json::Value = r.json().await.unwrap_or_default();
+                    if !status.is_success() {
+                        failed = Some(format!("{status}: {}", v.to_string().chars().take(600).collect::<String>()));
+                    }
+                    v
+                }
+                Err(e) => {
+                    failed = Some(format!("send: {}", e.without_url()));
+                    serde_json::Value::Null
+                }
+            };
+            // A long piece may come back running; ask again until it is done.
+            let started = Instant::now();
+            while failed.is_none()
+                && resp["status"].as_str().is_some_and(|s| s != "completed" && s != "failed")
+                && started.elapsed() < std::time::Duration::from_secs(600)
+            {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let id = resp["id"].as_str().unwrap_or_default().to_string();
+                resp = http
+                    .get(format!("https://generativelanguage.googleapis.com/v1beta/{id}"))
+                    .header("x-goog-api-key", &key)
+                    .send()
+                    .await
+                    .expect("poll")
+                    .json()
+                    .await
+                    .unwrap_or_default();
+            }
+            let _ = files.delete_file(&up).await;
+            if failed.is_some() {
+                break;
+            }
+            let secs_of = |v: &serde_json::Value| v.as_str().and_then(|s| s.trim_end_matches('s').parse::<f64>().ok());
+            let mut cur: Option<(f64, f64, String)> = None;
+            for step in resp["steps"].as_array().cloned().unwrap_or_default() {
+                for content in step["content"].as_array().cloned().unwrap_or_default() {
+                    for w in content["annotations"].as_array().cloned().unwrap_or_default() {
+                        if w["type"] != "word_info" {
+                            continue;
+                        }
+                        let text = w["text"].as_str().unwrap_or("").to_string();
+                        let (Some(start), Some(end)) = (secs_of(&w["start_offset"]), secs_of(&w["end_offset"])) else { continue };
+                        words_n += 1;
+                        let at = *offset as f64 / 1000.0 + start;
+                        let to = *offset as f64 / 1000.0 + end;
+                        let new_line = match &cur {
+                            None => true,
+                            Some((s0, e0, t)) => at - e0 > 0.7 || to - s0 > 20.0 || t.ends_with(['.', '?', '!', '。', '？', '！']),
+                        };
+                        if new_line {
+                            if let Some((s0, _, t)) = cur.take() {
+                                lines.push(format!("{} {}", super::transcribe::clock((s0 * 1000.0) as u64), t));
+                            }
+                            cur = Some((at, to, text));
+                        } else if let Some((_, e0, t)) = cur.as_mut() {
+                            let cjk = text.chars().next().is_some_and(|c| crate::locator::contains_cjk(&c.to_string()));
+                            if !cjk {
+                                t.push(' ');
+                            }
+                            t.push_str(&text);
+                            *e0 = to;
+                        }
+                    }
+                }
+            }
+            if let Some((s0, _, t)) = cur.take() {
+                lines.push(format!("{} {}", super::transcribe::clock((s0 * 1000.0) as u64), t));
+            }
+            raw.push(resp);
+        }
+        let t_t1 = t1.elapsed().as_millis();
+        std::fs::write(out.join(format!("{file}.t1.txt")), lines.join("\n")).expect("write");
+        std::fs::write(out.join(format!("{file}.t1.json")), serde_json::to_string_pretty(&raw).unwrap()).expect("write");
+        let usage: Vec<String> = raw.iter().map(|r| r["usage"].to_string()).collect();
+        println!(
+            "[hear] {file}: {secs} s video, {} s of sound in {n_pieces} pieces\n  now ({name}): {t_now} ms, {} in / {} out, {} lines\n  {t1_model}: {t_t1} ms, {words_n} words, {} lines, usage {}{}",
+            sound_ms / 1000,
+            after.0 - before.0,
+            after.1 - before.1,
+            now_text.lines().count(),
+            lines.len(),
+            usage.join(" | "),
+            failed.map(|f| format!("\n  FAILED: {f}")).unwrap_or_default()
+        );
+    }
+}
+
 /// A YouTube video through the app's own path: `read_page` (its title only) and
 /// `first_turn_block` (Gemini watching it; a page that plays one is read and watched together), on BYOK Gemini (NAVISUAL_DIGEST_MODELS=gemini:<model>)
 /// or any other provider to see the note. NAVISUAL_YOUTUBE: addresses, `;`-separated. Prints the
