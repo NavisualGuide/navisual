@@ -8144,11 +8144,19 @@ async fn browser_page_offer(hwnd: u64) -> Result<Option<serde_json::Value>, Stri
         // this runs after every answer.
         static LAST: parking_lot::Mutex<Option<(String, bool)>> = parking_lot::Mutex::new(None);
         let address = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
             let a = tutorial::open_page::address_of(hwnd as usize)?;
+            let address_ms = started.elapsed().as_millis();
             let guide = tutorial::open_page::looks_like_guide(hwnd as usize, &a);
             let mut last = LAST.lock();
             if last.as_ref() != Some(&(a.clone(), guide)) {
-                log::info!("[tutorial] open page {}: {}", tutorial::for_log(&a), if guide { "reads like a guide, offered" } else { "not a guide, not offered" });
+                log::info!(
+                    "[tutorial] open page {}: {} (address {} ms, page {} ms)",
+                    tutorial::for_log(&a),
+                    if guide { "reads like a guide, offered" } else { "not a guide, not offered" },
+                    address_ms,
+                    started.elapsed().as_millis() - address_ms
+                );
                 *last = Some((a.clone(), guide));
             }
             guide.then_some(a)

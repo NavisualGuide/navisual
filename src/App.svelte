@@ -383,6 +383,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   /// The site of the page open in the target window when it is a browser (plan 3.4): the panel
   /// offers to follow it. Checked when the target changes and when the panel takes focus.
   let browserOffer = $state<{ host: string; address: string } | null>(null);
+  /// The site whose open page the user asked to follow, while its price is asked.
+  let openPageAsk = $state<string | null>(null);
   // A file is being dragged over the panel: the drop hint shows.
   let dragActive = $state(false);
   /// The name of a file being read (a PDF takes about half a second a page), else null.
@@ -3573,6 +3575,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     const hwnd = sharedApp?.hwnd;
     if (!hwnd) {
       browserOffer = null;
+      openPageAsk = null;
       return;
     }
     try {
@@ -3581,12 +3584,23 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     } catch {
       browserOffer = null;
     }
+    // A question about a page no longer offered is not answered.
+    if (openPageAsk != null && openPageAsk !== browserOffer?.host) openPageAsk = null;
   }
 
-  /// "Follow the page open in Chrome": read it like a pasted page, for the next request.
-  async function followOpenPage() {
+  /// "Follow the page open in Chrome": read it like a pasted page, for the next request. Where
+  /// reading costs coins it is asked first, with the price, as a typed address is (founder,
+  /// 2026-12-13: the price on the card alone went unseen twice).
+  async function followOpenPage(confirmed = false) {
     const hwnd = sharedApp?.hwnd;
     if (!hwnd || attaching) return;
+    // A YouTube video is watched by the minute, not digested by size (`read_open_page`).
+    const charged = youtubeVideo(browserOffer?.address) ? videoCharged() : digestCharged() && !ourGuide(browserOffer?.host);
+    if (!confirmed && charged) {
+      openPageAsk = browserOffer?.host ?? "";
+      return;
+    }
+    openPageAsk = null;
     const app = friendlyName(sharedApp!.exe_name) || sharedApp!.app_name;
     try {
       attaching = t("tut.pageReading", { app });
@@ -3626,6 +3640,17 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   function digestRange(): { lo: number; hi: number } {
     const c = billing.digestSizeCoins ?? DIGEST_SIZE_COINS;
     return { lo: c[0], hi: c[2] };
+  }
+
+  // A YouTube video's address, as `watch::youtube_address` takes it: watched by the minute.
+  function youtubeVideo(url: string | null | undefined): boolean {
+    try {
+      const u = new URL(url ?? "");
+      const h = u.hostname.replace(/^(www|m)\./, "");
+      return (h === "youtube.com" && /^\/(watch|shorts\/|live\/)/.test(u.pathname)) || (h === "youtu.be" && u.pathname.length > 1);
+    } catch {
+      return false;
+    }
   }
 
   // Our own guides are read free (relay `digest.ts`; founder, 2026-12-12), so nothing is asked.
@@ -5779,8 +5804,16 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
       {/if}
       <!-- Mid-task too (founder, 2026-12-11: Zhihu refused the download while it stood open in
            the pinned Edge, and nothing offered to read it there); never the page already followed. -->
-      {#if browserOffer && !pastedPage && !attaching && phase !== "thinking" && sharedApp && browserOffer.address !== tutorialCard?.url}
-        <button class="open-page-offer" onclick={followOpenPage} title={browserOffer.address}>
+      {#if openPageAsk != null && browserOffer && !pastedPage && sharedApp}
+        <div class="pasted-chip" role="status">
+          <span class="pasted-chip-text omni-ask">{t("tut.askText", { host: openPageAsk })}</span>
+          <button class="tut-drop" onclick={() => followOpenPage(true)}>
+            {#if youtubeVideo(browserOffer.address)}{t("tut.openPageWatch", { n: billing.videoMinuteCoins ?? VIDEO_MINUTE_COINS })}{:else}{t("tut.openPageRead", digestRange())}{/if}
+          </button>
+          <button class="tut-drop" onclick={() => { openPageAsk = null; }}>{t("tut.openPageCancel")}</button>
+        </div>
+      {:else if browserOffer && !pastedPage && !attaching && phase !== "thinking" && sharedApp && browserOffer.address !== tutorialCard?.url}
+        <button class="open-page-offer" onclick={() => followOpenPage()} title={browserOffer.address}>
           {t("tut.openPageOffer", { app: friendlyName(sharedApp.exe_name) || sharedApp.app_name })}
           <span class="pasted-chip-meta"> · {browserOffer.host}</span>
         </button>

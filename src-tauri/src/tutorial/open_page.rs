@@ -405,6 +405,12 @@ mod tests {
         let t0 = Instant::now();
         let address = address_of(hwnd);
         println!("address: {address:?} in {} ms", t0.elapsed().as_millis());
+        // What the offer costs after the address: the guide check, three times.
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let guide = looks_like_guide(hwnd, address.as_deref().unwrap_or(""));
+            println!("reads like a guide: {guide} in {} ms", t0.elapsed().as_millis());
+        }
         // Only whether the window is offered (e.g. an app that is not a browser, whose text
         // should not be printed).
         if std::env::var("NAVISUAL_ADDRESS_ONLY").is_ok() {
