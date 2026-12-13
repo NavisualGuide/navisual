@@ -217,7 +217,7 @@ function Find-EditControlRetry([int]$TimeoutSec = 6) {
 $LogPath = "$env:LOCALAPPDATA\com.navisual.app\locate_log.jsonl"
 $results = @()
 if ($Append) {
-    $existingPath = "C:\Users\fujin\AppData\Local\Temp\claude\C--Users-fujin-claude-code-root\7601dbe4-7045-4f3e-aa70-51a09ad7d6fc\scratchpad\grounding_$ModelLabel.json"
+    $existingPath = "$env:TEMP\grounding_$ModelLabel.json"
     if (Test-Path $existingPath) {
         $loaded = Get-Content $existingPath -Encoding UTF8 | ConvertFrom-Json
         foreach ($item in $loaded) { $results += $item }
@@ -331,6 +331,6 @@ foreach ($cell in $Cells) {
   }
 }
 
-$outPath = "C:\Users\fujin\AppData\Local\Temp\claude\C--Users-fujin-claude-code-root\7601dbe4-7045-4f3e-aa70-51a09ad7d6fc\scratchpad\grounding_$ModelLabel.json"
+$outPath = "$env:TEMP\grounding_$ModelLabel.json"
 $results | ConvertTo-Json -Depth 5 | Set-Content -Path $outPath -Encoding UTF8
 Write-Output "Saved results to $outPath"

@@ -896,7 +896,7 @@ mod tests {
 
     // Capture a SPECIFIC app window by title (not the deduped picker list) — for grabbing the main
     // Blender window while its Preferences dialog is also open.
-    //   $env:TITLE="blender"; $env:EXCLUDE="preferences"; $env:OUT="c:/Users/fujin/blender_light.png";
+    //   $env:TITLE="blender"; $env:EXCLUDE="preferences"; $env:OUT="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/loose-screenshots/blender_light.png";
     //   cargo test --lib capture_main_window -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -920,7 +920,7 @@ mod tests {
     // preprocessings — intensity (current), Sobel edges (proposed, theme-invariant), inverted
     // template (cheap dark↔light interim). Run with a same-theme capture (baseline, all should be
     // ~1.0) and a flipped-theme capture (where intensity collapses but edges should hold).
-    //   $env:HAYSTACK="c:/Users/fujin/blender_light.png"; $env:ICONS="src-tauri/packs/blender/icons";
+    //   $env:HAYSTACK="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/loose-screenshots/blender_light.png"; $env:ICONS="src-tauri/packs/blender/icons";
     //   cargo test --lib theme_match_eval -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -1251,7 +1251,7 @@ mod tests {
     }
 
     // Measure the button boxes on a capture: prints each box + the derived uniform size and spacing.
-    //   $env:IN="c:/Users/fujin/blender_bitblt.png"; cargo test --lib measure_toolbar_boxes -- --ignored --nocapture
+    //   $env:IN="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/loose-screenshots/blender_bitblt.png"; cargo test --lib measure_toolbar_boxes -- --ignored --nocapture
     #[test]
     #[ignore]
     fn measure_toolbar_boxes() {
@@ -1273,7 +1273,7 @@ mod tests {
     }
 
     // Test the toolbar icon detector against a capture; prints detected centres for tuning.
-    //   $env:IN="c:/Users/fujin/blender_current.png"; cargo test --lib detect_toolbar_live -- --ignored --nocapture
+    //   $env:IN="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/loose-screenshots/blender_current.png"; cargo test --lib detect_toolbar_live -- --ignored --nocapture
     #[test]
     #[ignore]
     fn detect_toolbar_live() {
@@ -1289,14 +1289,14 @@ mod tests {
     // real generated pack (`OUT/pack.json` + `OUT/icons/<slug>.png`) from the harvested names +
     // shortcuts. MOVES THE MOUSE. Output goes to a separate dir so it can be compared to the
     // hand-made pack + run through the eval; nothing in the repo is overwritten.
-    //   $env:OUT="c:/Users/fujin/blender_autogen"; cargo test --lib generate_blender_pack -- --ignored --nocapture
+    //   $env:OUT="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_autogen"; cargo test --lib generate_blender_pack -- --ignored --nocapture
     #[test]
     #[ignore]
     fn generate_blender_pack() {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
         let out = std::path::PathBuf::from(
-            std::env::var("OUT").unwrap_or_else(|_| "c:/Users/fujin/blender_autogen".into()),
+            std::env::var("OUT").unwrap_or_else(|_| "c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_autogen".into()),
         );
         std::fs::create_dir_all(out.join("icons")).expect("mkdir");
         // Park the cursor off the toolbar + capture a clean toolbar column (no hover highlight).
@@ -1493,7 +1493,7 @@ mod tests {
     }
 
     // Iterate the tab OCR on a saved capture (no live click). IN=capture.png; UP=upscale.
-    //   $env:IN="c:/Users/fujin/blender_current.png"; $env:UP="5"; cargo test --lib find_tabs_eval -- --ignored --nocapture
+    //   $env:IN="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/loose-screenshots/blender_current.png"; $env:UP="5"; cargo test --lib find_tabs_eval -- --ignored --nocapture
     #[test]
     #[ignore]
     fn find_tabs_eval() {
@@ -1569,14 +1569,14 @@ mod tests {
     // + icons/. Dedup by name (across scrolls + workspaces). 6× OCR drives detection/dedup; the
     // authoritative names come from me reading the saved crops afterward. MOVES + CLICKS + SCROLLS
     // the mouse (authoring-only). Keep hands off a few minutes.
-    //   $env:OUT="c:/Users/fujin/blender_pack"; $env:TIP_DIR="c:/Users/fujin/blender_pack/tips";
+    //   $env:OUT="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_pack"; $env:TIP_DIR="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_pack/tips";
     //   cargo test --lib capture_blender_pack -- --ignored --nocapture
     #[test]
     #[ignore]
     fn capture_blender_pack() {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
-        let out = std::path::PathBuf::from(std::env::var("OUT").unwrap_or_else(|_| "c:/Users/fujin/blender_pack".into()));
+        let out = std::path::PathBuf::from(std::env::var("OUT").unwrap_or_else(|_| "c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_pack".into()));
         let _ = std::fs::create_dir_all(out.join("icons"));
         let mut orig = POINT::default();
         unsafe {
@@ -1870,7 +1870,7 @@ mod tests {
     // Generic region sweep (for the top header + right Properties tabs, not the left toolbar):
     // detect an icon row/column in REGION, hover each for its tooltip name, autocrop + pad to a
     // uniform SIZE square. ORIENT=v (vertical column, default) or h (horizontal row).
-    //   $env:OUT="c:/Users/fujin/blender_right"; $env:REGION="1600,392,1624,720"; $env:ORIENT="v";
+    //   $env:OUT="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_right"; $env:REGION="1600,392,1624,720"; $env:ORIENT="v";
     //   $env:SIZE="26"; cargo test --lib capture_region_icons -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -1978,7 +1978,7 @@ mod tests {
     // in the bottom-right, gapped from the glyph, that inflated the crop. Connected-components on
     // the bright mask; drop a small (<25% of the largest) component whose centre is bottom-right;
     // re-bbox the rest + 1px pad. Idempotent for icons without a badge.
-    //   $env:DIR="c:/Users/fujin/blender_pack/icons"; cargo test --lib recrop_icons -- --ignored --nocapture
+    //   $env:DIR="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_pack/icons"; cargo test --lib recrop_icons -- --ignored --nocapture
     #[test]
     #[ignore]
     fn recrop_icons() {
@@ -2064,7 +2064,7 @@ mod tests {
     }
 
     // Print icon dimensions (smallest→largest) to spot oversized crops (a corner badge + gap).
-    //   $env:DIR="c:/Users/fujin/blender_pack/icons"; cargo test --lib icon_sizes -- --ignored --nocapture
+    //   $env:DIR="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_pack/icons"; cargo test --lib icon_sizes -- --ignored --nocapture
     #[test]
     #[ignore]
     fn icon_sizes() {
@@ -2086,12 +2086,12 @@ mod tests {
 
     // Assemble the final pack.json from a captured manifest.tsv — clean names/shortcuts, dedup by
     // slug, drop garbage rows, rename known OCR errors. Decoupled from capture so it's re-runnable.
-    //   $env:OUT="c:/Users/fujin/blender_pack"; cargo test --lib emit_pack_from_manifest -- --ignored --nocapture
+    //   $env:OUT="c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_pack"; cargo test --lib emit_pack_from_manifest -- --ignored --nocapture
     #[test]
     #[ignore]
     fn emit_pack_from_manifest() {
         use std::collections::HashSet;
-        let out = std::path::PathBuf::from(std::env::var("OUT").unwrap_or_else(|_| "c:/Users/fujin/blender_pack".into()));
+        let out = std::path::PathBuf::from(std::env::var("OUT").unwrap_or_else(|_| "c:/Users/fujin/Navisual/archive/2026-06-blender-pack-work/blender_pack".into()));
         let man = std::fs::read_to_string(out.join("manifest.tsv")).expect("manifest.tsv");
         // Non-tool captures to drop: viewport orientation label ("User Perspective"/"User Pers"),
         // OCR fragments. (Foreign-window contamination — e.g. a File Explorer sidebar overlapping the

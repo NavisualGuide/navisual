@@ -207,7 +207,7 @@ for ($attempt = 1; $attempt -le 3; $attempt++) {
         Write-Output "[$ModelLabel/$ScenarioLabel] TIMEOUT (attempt $attempt)"
         if ($attempt -eq 3) {
             $out = [PSCustomObject]@{ scenario = $ScenarioLabel; model = $ModelLabel; status = "TIMEOUT" }
-            $outPath = "C:\Users\fujin\AppData\Local\Temp\claude\C--Users-fujin-claude-code-root\7601dbe4-7045-4f3e-aa70-51a09ad7d6fc\scratchpad\vision_$($ModelLabel)_$($ScenarioLabel).json"
+            $outPath = "$env:TEMP\vision_$($ModelLabel)_$($ScenarioLabel).json"
             $out | ConvertTo-Json -Depth 5 | Set-Content -Path $outPath -Encoding UTF8
             Write-Output "Saved (timeout) to $outPath"
         }
@@ -243,7 +243,7 @@ for ($attempt = 1; $attempt -le 3; $attempt++) {
         ttft             = if ($locateLine) { $locateLine.ai_ttft_ms } else { $null }
     }
 
-    $outPath = "C:\Users\fujin\AppData\Local\Temp\claude\C--Users-fujin-claude-code-root\7601dbe4-7045-4f3e-aa70-51a09ad7d6fc\scratchpad\vision_$($ModelLabel)_$($ScenarioLabel).json"
+    $outPath = "$env:TEMP\vision_$($ModelLabel)_$($ScenarioLabel).json"
     $out | ConvertTo-Json -Depth 5 | Set-Content -Path $outPath -Encoding UTF8
     Write-Output "[$ModelLabel/$ScenarioLabel] OK needs_input=$($out.needs_input) target_text=$($out.target_text) locate_kind=$($out.locate_kind)"
     Write-Output "  instruction: $($out.instruction)"
