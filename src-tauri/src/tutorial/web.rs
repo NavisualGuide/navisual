@@ -37,8 +37,12 @@ pub enum ReadError {
     /// The address is not a web page (an image, a download).
     NotWebPage(String),
     TooLarge,
-    /// No answer in time, or no connection at all.
+    /// No connection at all, or a connection that broke.
     Unreachable(String),
+    /// Connected or connecting, and no answer in time (`FETCH_TIMEOUT`, `CONNECT_TIMEOUT`). Its own
+    /// code because the panel says "try again" first: our own site timed out once on 2026-12-13
+    /// and answered in 60 ms a minute later. Behind the GFW it is also how a block looks.
+    TimedOut(String),
     /// The address led to a sign-in page.
     SignIn,
     /// The page waits for a person to pass a check (a slider, a CAPTCHA). Like a sign-in it is the
@@ -64,6 +68,7 @@ impl ReadError {
             ReadError::NotWebPage(_) => "tutorial_not_page",
             ReadError::TooLarge => "tutorial_too_large",
             ReadError::Unreachable(_) => "tutorial_unreachable",
+            ReadError::TimedOut(_) => "tutorial_timeout",
             ReadError::SignIn => "tutorial_sign_in",
             ReadError::Verification => "tutorial_verification",
             ReadError::TooLittleText => "tutorial_no_text",
@@ -79,6 +84,7 @@ impl std::fmt::Display for ReadError {
             ReadError::NotWebPage(t) => write!(f, "not a web page ({t})"),
             ReadError::TooLarge => write!(f, "page larger than {MAX_BYTES} bytes"),
             ReadError::Unreachable(e) => write!(f, "unreachable: {e}"),
+            ReadError::TimedOut(e) => write!(f, "no answer in time: {e}"),
             ReadError::SignIn => write!(f, "leads to a sign-in page"),
             ReadError::Verification => write!(f, "waits for a person to pass a verification check"),
             ReadError::TooLittleText => write!(f, "almost no readable text without running the page's scripts"),
@@ -90,23 +96,23 @@ impl std::fmt::Display for ReadError {
 /// Download and convert. Errors never carry the address: it may hold a token, and an error can
 /// reach a log or the panel (rule 20).
 pub async fn read(address: &str) -> Result<TutorialDoc, ReadError> {
+    let started = std::time::Instant::now();
     let client = reqwest::Client::builder()
         .timeout(FETCH_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .user_agent(USER_AGENT)
         .build()
-        .map_err(unreachable)?;
+        .map_err(|e| unreachable(e, "setting up", started))?;
     let send = || client.get(address).header("Accept", "text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8").send();
-    let started = std::time::Instant::now();
     // One retry for a quick failure (a dropped connection, seen once on Baidu Jingyan,
     // 2026-12-06), never after a timeout: a blocked site would make the user wait twice.
     let mut resp = match send().await {
         Ok(r) => r,
         Err(e) if !e.is_timeout() && started.elapsed() < Duration::from_secs(3) => {
-            log::info!("[tutorial] first try failed fast ({}), retrying once", unreachable(e));
-            send().await.map_err(unreachable)?
+            log::info!("[tutorial] first try failed fast ({}), retrying once", unreachable(e, WAITING, started));
+            send().await.map_err(|e| unreachable(e, WAITING, started))?
         }
-        Err(e) => return Err(unreachable(e)),
+        Err(e) => return Err(unreachable(e, WAITING, started)),
     };
     let status = resp.status();
     if !status.is_success() {
@@ -136,7 +142,7 @@ pub async fn read(address: &str) -> Result<TutorialDoc, ReadError> {
         .trim()
         .to_ascii_lowercase();
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(unreachable)? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| unreachable(e, "reading the page", started))? {
         bytes.extend_from_slice(&chunk);
         if bytes.len() > MAX_BYTES {
             return Err(ReadError::TooLarge);
@@ -206,10 +212,16 @@ fn checked(page: Parsed) -> Result<TutorialDoc, ReadError> {
     Ok(page.doc)
 }
 
-/// A transport error with its causes ("error sending request" alone says nothing), and without
-/// the address, which reqwest otherwise prints in full.
-fn unreachable(e: reqwest::Error) -> ReadError {
+/// Where a request was when it failed, past connecting: sent, no answer yet.
+const WAITING: &str = "waiting for the answer";
+
+/// A transport error with its causes ("error sending request" alone says nothing), where it
+/// failed and how long it had taken, and without the address, which reqwest otherwise prints in
+/// full. The stage tells a site that never connected (a block, a dead route: `connecting`) from
+/// one that connected and then stalled (rule 1: the timeout of 2026-12-13 could not say which).
+fn unreachable(e: reqwest::Error, stage: &str, started: std::time::Instant) -> ReadError {
     let timeout = e.is_timeout();
+    let stage = if e.is_connect() { "connecting" } else { stage };
     let e = e.without_url();
     let mut msg = e.to_string();
     let mut src = std::error::Error::source(&e);
@@ -218,10 +230,12 @@ fn unreachable(e: reqwest::Error) -> ReadError {
         msg.push_str(&s.to_string());
         src = s.source();
     }
-    if timeout && !msg.contains("timed out") {
-        msg.push_str(" (timed out)");
+    msg.push_str(&format!(" ({stage}, after {:.1} s)", started.elapsed().as_secs_f64()));
+    if timeout {
+        ReadError::TimedOut(msg)
+    } else {
+        ReadError::Unreachable(msg)
     }
-    ReadError::Unreachable(msg)
 }
 
 fn looks_like_sign_in(u: &url::Url) -> bool {
@@ -1054,12 +1068,13 @@ hundred characters that separates an article element from a stray card somewhere
 
     #[test]
     fn errors_name_no_address() {
-        for e in [ReadError::Http(403), ReadError::Unreachable("timed out".into()), ReadError::SignIn] {
+        for e in [ReadError::Http(403), ReadError::Unreachable("reset".into()), ReadError::TimedOut("timed out".into()), ReadError::SignIn] {
             assert!(!e.to_string().contains("http"), "{e}");
             assert!(e.code().starts_with("tutorial_"));
         }
         assert_eq!(ReadError::Http(404).code(), "tutorial_not_found");
         assert_eq!(ReadError::Http(403).code(), "tutorial_refused");
+        assert_eq!(ReadError::TimedOut("x".into()).code(), "tutorial_timeout");
     }
 
     #[test]
@@ -1076,7 +1091,8 @@ hundred characters that separates an article element from a stray card somewhere
             ReadError::Http(401),
             ReadError::SignIn,
             ReadError::Verification,
-            ReadError::Unreachable("timed out".into()),
+            ReadError::Unreachable("reset".into()),
+            ReadError::TimedOut("timed out".into()),
             ReadError::TooLarge,
             ReadError::NotWebPage("application/zip".into()),
         ] {

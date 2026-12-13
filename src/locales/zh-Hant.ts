@@ -782,6 +782,7 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "tut.noteNotPage": "這個網址不是 Navisual 能讀的網頁。請把步驟貼到這裡。",
   "tut.noteTooLarge": "網頁太長了，讀不完。請把需要的那一段貼到這裡。",
   "tut.noteUnreachable": "網頁打不開。請在瀏覽器裡開啟，全選、複製，把步驟貼到這裡。如果圖片要緊，也可以列印成 PDF（Ctrl+P，選「儲存為 PDF」），再用 📎 附加。",
+  "tut.noteTimeout": "網頁沒有及時回應。請再傳送一次試試。如果還是打不開，請在瀏覽器裡開啟，全選、複製，把步驟貼到這裡。",
   "tut.noteSignIn": "這個網頁要先登入，Navisual 讀不到。請在瀏覽器裡開啟，全選、複製，把步驟貼到這裡。如果圖片要緊，也可以列印成 PDF（Ctrl+P，選「儲存為 PDF」），再用 📎 附加。",
   "tut.noteVerification": "這個網站要先通過人工驗證，Navisual 讀不到。請在瀏覽器裡開啟，全選、複製，把步驟貼到這裡。如果圖片要緊，也可以列印成 PDF（Ctrl+P，選「儲存為 PDF」），再用 📎 附加。",
   "tut.noteNoText": "這個網頁不用瀏覽器開啟幾乎沒有文字。請在瀏覽器裡開啟，全選、複製，把步驟貼到這裡。",

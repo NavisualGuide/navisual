@@ -446,6 +446,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     tutorial_not_page: "tut.noteNotPage",
     tutorial_too_large: "tut.noteTooLarge",
     tutorial_unreachable: "tut.noteUnreachable",
+    tutorial_timeout: "tut.noteTimeout",
     tutorial_sign_in: "tut.noteSignIn",
     tutorial_verification: "tut.noteVerification",
     tutorial_no_text: "tut.noteNoText",
