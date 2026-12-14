@@ -5,6 +5,7 @@
   import { trial, start, openWindow, supported, preload } from './trial.svelte';
   import { t, lang, siteUrl } from './i18n';
   import { FISH } from './fish';
+  import { downloadClick } from './relay';
   import { TRIAL_STEPS, TURNSTILE_SITE_KEY } from './config';
 
   const ok = supported();
@@ -104,7 +105,10 @@
 
   <!-- One orange action on the page: Start while there is one, the download once it has ended. -->
   <p class="download">
-    <a class={trial.phase === 'ended' ? 'btn-primary cta' : 'btn-ghost cta'} href={siteUrl('/')}>{t('download')}</a>
+    <!-- A new tab while a trial runs: leaving this page would close the floating window with it. -->
+    <a class={trial.phase === 'ended' ? 'btn-primary cta' : 'btn-ghost cta'} href={siteUrl('/')}
+      target={trial.phase === 'running' ? '_blank' : undefined} rel="noopener"
+      onclick={() => downloadClick(trial.phase === 'ended' ? 'ended' : 'start')}>{t('download')}</a>
   </p>
   <p class="muted small">{t('privacy')} <a href={siteUrl('/privacy.html')}>{t('privacyLink')}</a></p>
 </main>

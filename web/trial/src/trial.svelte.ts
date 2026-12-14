@@ -5,7 +5,7 @@
 import { mount, unmount } from 'svelte';
 import Pip from './Pip.svelte';
 import { loadPromptCore, type PromptCore } from './prompt';
-import { ask, logRequest, RelayError, verify, type Step } from './relay';
+import { ask, logRequest, RelayError, verify, type Step, type TrialKind } from './relay';
 import { capture, say, shareScreen, stopSpeaking } from './screen';
 import { t, type Key } from './i18n';
 import { TRIAL_STEPS } from './config';
@@ -154,7 +154,7 @@ export async function go(task: string) {
   trial.summary = '';
   sessionId = crypto.randomUUID();
   const c = await preload();
-  await run(c.turn1(task), true);
+  await run(c.turn1(task), 'task');
 }
 
 /** → Next: the next step of this answer, or a new request once a checkpoint is done. */
@@ -168,14 +168,14 @@ export async function next() {
   }
   const c = await preload();
   // Worded exactly as the app's panel words it (App.svelte, the Next completion).
-  await run(c.continuation(`[User completed: "${cur?.instruction ?? ''}"]`, trial.summary, trial.task), false);
+  await run(c.continuation(`[User completed: "${cur?.instruction ?? ''}"]`, trial.summary, trial.task), 'next');
 }
 
 /** ✗ Wrong: the app's own correction text (prompts.rs CORRECTION_CONTEXT). */
 export async function wrong() {
   if (trial.busy) return;
   const c = await preload();
-  await run(c.continuation(c.correction, trial.summary, trial.task), false);
+  await run(c.continuation(c.correction, trial.summary, trial.task), 'wrong');
 }
 
 /** The model asked a question; the user's answer goes back as this turn's text. */
@@ -183,10 +183,10 @@ export async function reply(text: string) {
   text = text.trim();
   if (!text || trial.busy) return;
   const c = await preload();
-  await run(c.continuation(text, trial.summary, trial.task), false);
+  await run(c.continuation(text, trial.summary, trial.task), 'reply');
 }
 
-async function run(userText: string, typed: boolean) {
+async function run(userText: string, kind: TrialKind) {
   if (trial.remaining <= 0) {
     end();
     return;
@@ -198,13 +198,13 @@ async function run(userText: string, typed: boolean) {
   try {
     const shot = capture(video, pipWin);
     lastFrame = shot.frame;
-    const a = await ask(core!, userText, shot.jpegBase64);
+    const a = await ask(core!, userText, shot.jpegBase64, kind);
     if (a.remaining !== null) trial.remaining = a.remaining;
     trial.summary = a.state_summary ?? trial.summary;
     trial.steps = a.steps;
     trial.idx = 0;
     trial.needsInput = a.needs_input === true;
-    if (typed) logRequest(trial.task, a.model, a.steps[0]?.target_text, sessionId);
+    if (kind === 'task') logRequest(trial.task, a.model, a.steps[0]?.target_text, sessionId);
     if (!a.steps.length) trial.notice = t('noSteps');
     show();
   } catch (e) {

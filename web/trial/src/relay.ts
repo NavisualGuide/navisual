@@ -54,10 +54,11 @@ export class RelayError extends Error {
   }
 }
 
-async function post(body: unknown, extra: Record<string, string> = {}): Promise<Response> {
+async function post(body: unknown, extra: Record<string, string> = {}, keepalive = false): Promise<Response> {
   const s = await session();
   return fetch(`${SUPABASE_URL}/functions/v1/relay`, {
     method: 'POST',
+    keepalive,
     headers: {
       Authorization: `Bearer ${s.access_token}`,
       'Content-Type': 'application/json',
@@ -105,8 +106,21 @@ export interface Answer {
   remaining: number | null;
 }
 
+/** What a step request was, for the relay's phase-2 counts (webtrial.ts trialKind). */
+export type TrialKind = 'task' | 'next' | 'wrong' | 'reply';
+
+/**
+ * A download link was clicked (phase 2's third number). Only a browser that pressed Start has a
+ * user to count it under; one that did not is not signed in just for this. `keepalive` lets the
+ * request finish while the link opens. Best effort.
+ */
+export function downloadClick(where: 'start' | 'window' | 'ended') {
+  if (!localStorage.getItem(SESSION_KEY)) return;
+  post({ download_click: true, where }, {}, true).catch(() => {});
+}
+
 /** One step request: the app's system prompt and tool, this turn's text, one screenshot. */
-export async function ask(core: PromptCore, userText: string, jpegBase64: string): Promise<Answer> {
+export async function ask(core: PromptCore, userText: string, jpegBase64: string, kind: TrialKind): Promise<Answer> {
   const r = await post({
     model: 'managed',
     tier: 'speed',
@@ -123,7 +137,7 @@ export async function ask(core: PromptCore, userText: string, jpegBase64: string
     ],
     tools: [core.tool],
     tool_choice: { type: 'function', function: { name: 'navigate_step' } },
-  });
+  }, { 'X-Trial-Kind': kind });
   if (!r.ok) throw await refusal(r);
   const left = r.headers.get('X-Trial-Remaining');
   const model = r.headers.get('X-Model-Used') ?? '';

@@ -4,6 +4,7 @@
   // belong to that window. Laid out like the app's panel (src/App.svelte): titlebar with the
   // goldfish, the task box over the orange button, the step in a card, the action row.
   import { trial, go, next, wrong, reply, share, speakAgain, currentStep, frame } from './trial.svelte';
+  import { downloadClick } from './relay';
   import { drawZoom } from './screen';
   import { t, siteUrl } from './i18n';
   import { FISH } from './fish';
@@ -57,7 +58,7 @@
         <p class="text">{t('errExhausted', { n: TRIAL_STEPS })}</p>
         <p class="note">{t('ended')}</p>
       </section>
-      <a class="btn-primary full big" href={siteUrl('/')} target="_blank" rel="noopener">{t('download')}</a>
+      <a class="btn-primary full big" href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('ended')}>{t('download')}</a>
     {:else}
       <section class="task">
         <textarea bind:value={task} placeholder={t('taskPlaceholder')} rows="2"
@@ -113,7 +114,7 @@
         </div>
         <p class="hint">{t('dwellHint')}</p>
       {/if}
-      <p class="foot"><a href={siteUrl('/')} target="_blank" rel="noopener">{t('download')}</a></p>
+      <p class="foot"><a href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('window')}>{t('download')}</a></p>
     {/if}
   </main>
 </div>
