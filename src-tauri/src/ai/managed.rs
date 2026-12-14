@@ -931,76 +931,9 @@ pub fn build_messages(
     messages
 }
 
+/// The `navigate_step` tool, defined in `prompts.rs` so the web trial sends the same one.
 pub(crate) fn navigate_step_tool() -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": "navigate_step",
-            "description": "Provide navigation instructions for the user. Return one or more steps.",
-            "parameters": {
-                "type": "object",
-                "required": ["steps", "state_summary", "needs_input"],
-                "properties": {
-                    "steps": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["instruction", "checkpoint"],
-                            "properties": {
-                                "instruction": {"type": "string"},
-                                "target_text": {"type": "string"},
-                                "target_role": {
-                                    "type": "string",
-                                    "enum": ["button","tab","link","textbox","menuitem",
-                                             "checkbox","radio","combobox","slider",
-                                             "image","heading","other"]
-                                },
-                                "target_region": {
-                                    "type": "string",
-                                    "enum": ["top-left","top-center","top-right",
-                                             "center-left","center","center-right",
-                                             "bottom-left","bottom-center","bottom-right"]
-                                },
-                                "target_nearby_text": {"type": "string"},
-                                "clipboard": {"type": "string"},
-                                "checkpoint": {"type": "boolean"},
-                                "target_bbox": {
-                                    "type": "array",
-                                    "items": {"type": "number"},
-                                    "minItems": 4,
-                                    "maxItems": 4,
-                                    "description": "Bounding box of the target element as [ymin, xmin, ymax, xmax] in NORMALIZED 0-1000 coordinates (0 = top/left edge, 1000 = bottom/right edge of the image, regardless of pixel size). Omit when no target_text."
-                                },
-                                "target_element_id": {
-                                    "type": "integer",
-                                    "description": "Id of the target element from the [Screen Elements] list in the message, when the target appears there. Only ids from the list — never invent one. Omit when the target is not listed or no list is present. Still fill target_text."
-                                }
-                            }
-                        }
-                    },
-                    "goal": {"type": "string", "description": crate::ai::prompts::GOAL_FIELD},
-                    "plan_outline": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": 8,
-                        "description": crate::ai::prompts::PLAN_OUTLINE_FIELD
-                    },
-                    "plan_completed_count": {"type": "integer", "description": crate::ai::prompts::PLAN_COUNT_FIELD},
-                    "tutorial_step": {"type": "integer", "description": crate::ai::prompts::TUTORIAL_STEP_FIELD},
-                    "keep": {"type": "array", "items": {"type": "string"}, "description": crate::ai::prompts::KEEP_FIELD},
-                    "app_note": {"type": "string", "description": crate::ai::prompts::APP_NOTE_FIELD},
-                    "state_summary": {"type": "string", "description": crate::ai::prompts::STATE_SUMMARY_FIELD},
-                    "needs_input": {"type": "boolean"},
-                    "suggested_tasks": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": 3,
-                        "description": "Up to 3 short next-task suggestions the user might ask for, ONLY when the current task looks complete or no task is in progress. Each under 80 characters, in the user's language. Omit mid-sequence."
-                    }
-                }
-            }
-        }
-    })
+    crate::ai::prompts::navigate_step_tool()
 }
 
 #[cfg(test)]

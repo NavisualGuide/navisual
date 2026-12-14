@@ -3177,38 +3177,18 @@ fn window_context_text(
     s
 }
 
-/// `text`, then the window context on the next line when there is any. (Was the `add_grid`
-/// closure in `guide`, named for a grid suffix that no longer exists; its last use is now
-/// `compose_reply_prompt`.)
-fn with_window_context(text: String, window_context: &str) -> String {
-    if !window_context.is_empty() {
-        format!("{text}\n{window_context}")
-    } else {
-        text
-    }
-}
-
-/// The first-turn user message: the request, the window context under it, and the
-/// reply-language anchor at the tail. Shared with the replay harness so an eval result
-/// measures the prompt the app actually sends.
+/// The first-turn user message (`prompts::turn1_prompt`, which the web trial calls too).
 fn compose_turn1_prompt(
     task: &str,
     window_context: &str,
     reply_sample: Option<&str>,
     voice_language: &str,
 ) -> String {
-    format!(
-        "{}{}",
-        with_window_context(crate::ai::prompts::initial_context_template(task), window_context),
-        crate::ai::prompts::reply_language_directive(reply_sample, task, voice_language)
-    )
+    crate::ai::prompts::turn1_prompt(task, window_context, reply_sample, voice_language)
 }
 
-/// A continuation turn's user message -- Next, a screen change, or a resumed session: the
-/// machine-built `[User completed: …]` line with the state summary (or the resume template when
-/// `task` is empty), the window context under it, then the goal and reply-language anchors at
-/// the tail. Extracted from `guide` for the same reason as `compose_turn1_prompt`: the replay
-/// harness sends turn 2 through it, so an eval of a continuation measures what the app sends.
+/// A continuation turn's user message (`prompts::continuation_prompt`, which the web trial
+/// calls too).
 fn compose_continuation_prompt(
     task: &str,
     summary: &str,
@@ -3217,31 +3197,10 @@ fn compose_continuation_prompt(
     reply_sample: Option<&str>,
     voice_language: &str,
 ) -> String {
-    let base = if task.is_empty() {
-        crate::ai::prompts::session_resume_template(summary)
-    } else {
-        format!(
-            "{task} The previous state summary: {summary}. \
-            Here is the current screen. Please provide the next instruction.",
-        )
-    };
-    format!(
-        "{}{}{}",
-        with_window_context(base, window_context),
-        // Restate the goal. CLAUDE.md and a comment in `guide` both once claimed
-        // `prompts::language_anchor` already did this on every continuation turn -- that
-        // function never existed; `reply_language_directive` kept the language half and
-        // dropped the goal half. Without this the objective is stated once on turn 1 and
-        // then evicted with the window, leaving the model steering from its own rolling
-        // summary (memory-management-plan.md §1).
-        crate::ai::prompts::goal_anchor(original_task),
-        crate::ai::prompts::reply_language_directive(reply_sample, original_task, voice_language)
-    )
+    crate::ai::prompts::continuation_prompt(task, summary, window_context, original_task, reply_sample, voice_language)
 }
 
-/// A typed reply mid-session (`is_reply`): the user's own words with the window context under
-/// them, then the goal and reply-language anchors. The state summary does not ride in this text
-/// -- it goes to `send_guidance_request` separately. Extracted from `guide` so the replay
+/// A typed reply mid-session (`prompts::reply_prompt`). Extracted from `guide` so the replay
 /// harness's multi-turn sessions (S3) send what the app sends.
 fn compose_reply_prompt(
     task: &str,
@@ -3250,12 +3209,7 @@ fn compose_reply_prompt(
     reply_sample: Option<&str>,
     voice_language: &str,
 ) -> String {
-    format!(
-        "{}{}{}",
-        with_window_context(task.to_string(), window_context),
-        crate::ai::prompts::goal_anchor(original_task),
-        crate::ai::prompts::reply_language_directive(reply_sample, original_task, voice_language)
-    )
+    crate::ai::prompts::reply_prompt(task, window_context, original_task, reply_sample, voice_language)
 }
 
 /// Whether this request offers `recall` (H6): its switch is on and the session has kept a screen.

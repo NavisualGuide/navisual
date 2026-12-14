@@ -1,0 +1,190 @@
+// Talking to our server: an anonymous Supabase session, the relay's web-trial path
+// (navisual-internal supabase/functions/relay/webtrial.ts), and the one feedback row per typed
+// task that the app also writes (kind 'request').
+
+import { APP_VERSION, PUBLISHABLE_KEY, SUPABASE_URL } from './config';
+import type { PromptCore } from './prompt';
+
+interface Session {
+  access_token: string;
+  refresh_token: string;
+  expires_at: number;
+  user?: { id?: string };
+}
+
+const SESSION_KEY = 'navisual_trial_session';
+
+/** The anonymous user this browser is, kept in localStorage; renewed when it is about to expire. */
+async function session(): Promise<Session> {
+  let s: Session | null = null;
+  try {
+    s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+  } catch {
+    s = null;
+  }
+  if (s && s.expires_at * 1000 > Date.now() + 60_000) return s;
+  const refresh = s?.refresh_token;
+  const r = await fetch(
+    SUPABASE_URL + (refresh ? '/auth/v1/token?grant_type=refresh_token' : '/auth/v1/signup'),
+    {
+      method: 'POST',
+      headers: { apikey: PUBLISHABLE_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify(refresh ? { refresh_token: refresh } : { data: {} }),
+    },
+  );
+  if (!r.ok) {
+    localStorage.removeItem(SESSION_KEY);
+    // A refresh that failed (revoked, expired): start over as a new anonymous user once.
+    if (refresh) return session();
+    throw new RelayError('signin', r.status);
+  }
+  s = (await r.json()) as Session;
+  localStorage.setItem(SESSION_KEY, JSON.stringify(s));
+  return s;
+}
+
+/** A refusal the page has words for (i18n err* keys), or anything else. */
+export class RelayError extends Error {
+  constructor(
+    public code: string,
+    public status: number,
+    public remaining: number | null = null,
+  ) {
+    super(`${code} (${status})`);
+  }
+}
+
+async function post(body: unknown, extra: Record<string, string> = {}): Promise<Response> {
+  const s = await session();
+  return fetch(`${SUPABASE_URL}/functions/v1/relay`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${s.access_token}`,
+      'Content-Type': 'application/json',
+      'X-App-Version': APP_VERSION,
+      ...extra,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+async function refusal(r: Response): Promise<RelayError> {
+  let code = 'http';
+  let remaining: number | null = null;
+  try {
+    const b = await r.json();
+    if (typeof b?.error === 'string') code = b.error;
+    if (typeof b?.trial_remaining === 'number') remaining = b.trial_remaining;
+  } catch {
+    // not JSON: keep 'http'
+  }
+  return new RelayError(code, r.status, remaining);
+}
+
+/** Start: the robot check while its token is fresh, and how many steps this browser has left. */
+export async function verify(turnstileToken: string | null): Promise<number> {
+  const r = await post({ verify_only: true }, turnstileToken ? { 'X-Turnstile-Token': turnstileToken } : {});
+  if (!r.ok) throw await refusal(r);
+  const b = await r.json();
+  return typeof b.trial_remaining === 'number' ? b.trial_remaining : 0;
+}
+
+export interface Step {
+  instruction: string;
+  target_text?: string;
+  target_bbox?: number[];
+  checkpoint?: boolean;
+  clipboard?: string;
+}
+
+export interface Answer {
+  steps: Step[];
+  state_summary?: string;
+  needs_input?: boolean;
+  model: string;
+  remaining: number | null;
+}
+
+/** One step request: the app's system prompt and tool, this turn's text, one screenshot. */
+export async function ask(core: PromptCore, userText: string, jpegBase64: string): Promise<Answer> {
+  const r = await post({
+    model: 'managed',
+    tier: 'speed',
+    max_tokens: 1024,
+    messages: [
+      { role: 'system', content: core.system },
+      {
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${jpegBase64}` } },
+          { type: 'text', text: userText },
+        ],
+      },
+    ],
+    tools: [core.tool],
+    tool_choice: { type: 'function', function: { name: 'navigate_step' } },
+  });
+  if (!r.ok) throw await refusal(r);
+  const left = r.headers.get('X-Trial-Remaining');
+  const model = r.headers.get('X-Model-Used') ?? '';
+  const body = await r.json();
+  const args = toolArgs(body);
+  const steps = Array.isArray(args.steps)
+    ? (args.steps as Step[]).filter((s) => s && typeof s.instruction === 'string' && s.instruction.trim())
+    : [];
+  return {
+    steps,
+    state_summary: typeof args.state_summary === 'string' ? args.state_summary : undefined,
+    needs_input: args.needs_input === true,
+    model: model || (typeof body.model === 'string' ? body.model : ''),
+    remaining: left !== null && left !== '' ? Number(left) : null,
+  };
+}
+
+/** The tool call's arguments, from a Chat Completions or a Responses answer (the relay sends
+ *  either, by provider). */
+function toolArgs(body: Record<string, unknown>): Record<string, unknown> {
+  const output = body.output as { type?: string; arguments?: string }[] | undefined;
+  const call = output?.find((i) => i.type === 'function_call');
+  const raw =
+    call?.arguments ??
+    (body.choices as { message?: { tool_calls?: { function?: { arguments?: string } }[] } }[] | undefined)?.[0]
+      ?.message?.tool_calls?.[0]?.function?.arguments;
+  if (!raw) throw new RelayError('no_step', 200);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new RelayError('no_step', 200);
+  }
+}
+
+/**
+ * The feedback row the app writes for every typed request (migration 20261027000000): the
+ * typed task (500 characters at most, as the app caps it), which model answered, and the first
+ * step's target. No screenshot and no instruction. Best effort: a failure is ignored.
+ */
+export async function logRequest(task: string, model: string, targetText: string | undefined, sessionId: string) {
+  try {
+    const s = await session();
+    await fetch(`${SUPABASE_URL}/rest/v1/feedback`, {
+      method: 'POST',
+      headers: {
+        apikey: PUBLISHABLE_KEY,
+        Authorization: `Bearer ${s.access_token}`,
+        'Content-Type': 'application/json',
+        Prefer: 'return=minimal',
+      },
+      body: JSON.stringify({
+        kind: 'request',
+        app_version: APP_VERSION,
+        provider: 'managed',
+        model: model || null,
+        task_prompt: [...task].slice(0, 500).join(''),
+        target_text: targetText ?? null,
+        session_id: sessionId,
+      }),
+    });
+  } catch {
+    // best effort
+  }
+}

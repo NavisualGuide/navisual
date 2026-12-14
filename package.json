@@ -10,7 +10,10 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "check:i18n": "node tools/check-i18n.mjs",
     "check:watch": "svelte-check --tsconfig ./tsconfig.json --watch",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:trial": "node web/trial/build.mjs",
+    "dev:trial": "vite --config web/trial/vite.config.ts",
+    "check:trial": "svelte-check --workspace web/trial --tsconfig ./tsconfig.json"
   },
   "license": "FSL-1.1-ALv2",
   "dependencies": {

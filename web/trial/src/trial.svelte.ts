@@ -1,0 +1,244 @@
+// The trial's state and its flow, shared by the page (App.svelte) and the floating window
+// (Pip.svelte, mounted into the Document Picture-in-Picture window). No Autopilot (founder,
+// 2026-12-13): every step waits for the user to move on.
+
+import { mount, unmount } from 'svelte';
+import Pip from './Pip.svelte';
+import { loadPromptCore, type PromptCore } from './prompt';
+import { ask, logRequest, RelayError, verify, type Step } from './relay';
+import { capture, say, shareScreen, stopSpeaking } from './screen';
+import { t, type Key } from './i18n';
+import { TRIAL_STEPS } from './config';
+
+type Phase = 'start' | 'running' | 'ended';
+
+export const trial = $state({
+  phase: 'start' as Phase,
+  /** The floating window is open. */
+  pipOpen: false,
+  /** A screen is being shared. */
+  sharing: false,
+  wholeScreen: true,
+  /** Steps this browser has left, as the relay last said. */
+  remaining: TRIAL_STEPS as number,
+  busy: false,
+  task: '',
+  steps: [] as Step[],
+  idx: 0,
+  summary: '',
+  needsInput: false,
+  /** A line under the step: an error or a hint, already in the page's language. */
+  notice: '',
+  /** Bumped on every new step so the window redraws its zoom picture. */
+  shown: 0,
+});
+
+let core: PromptCore | null = null;
+let corePromise: Promise<PromptCore> | null = null;
+let stream: MediaStream | null = null;
+let pipWin: Window | null = null;
+let pipApp: Record<string, unknown> | null = null;
+let sessionId = '';
+let lastFrame: HTMLCanvasElement | null = null;
+const video = document.createElement('video');
+video.muted = true;
+
+export const frame = () => lastFrame;
+export const currentStep = (): Step | undefined => trial.steps[trial.idx];
+
+export function supported(): boolean {
+  return 'documentPictureInPicture' in window && !!navigator.mediaDevices?.getDisplayMedia;
+}
+
+export function preload() {
+  corePromise ??= loadPromptCore().then((c) => (core = c));
+  return corePromise;
+}
+
+/**
+ * Start, on the user's click. The window and the share prompt are opened at once, while the click
+ * still counts as a user gesture (both need one; measured 2026-12-13: one click opens both). The
+ * robot check and the anonymous sign-in run beside them, needing no gesture.
+ */
+export async function start(turnstileToken: string | null): Promise<void> {
+  const checked = verify(turnstileToken)
+    .then((left) => {
+      trial.remaining = left;
+      if (left <= 0) end();
+    })
+    .catch((e) => {
+      trial.notice = errorText(e);
+      if (e instanceof RelayError && e.code === 'web_trial_exhausted') end();
+    });
+  await openWindow();
+  await share();
+  trial.phase = trial.phase === 'ended' ? 'ended' : 'running';
+  await checked;
+  await preload();
+}
+
+export async function openWindow(): Promise<boolean> {
+  if (pipWin && !pipWin.closed) return true;
+  const dpip = (window as unknown as { documentPictureInPicture: { requestWindow(o: object): Promise<Window> } })
+    .documentPictureInPicture;
+  try {
+    pipWin = await dpip.requestWindow({ width: 380, height: 620 });
+  } catch {
+    return false;
+  }
+  copyStyles(pipWin.document);
+  pipWin.document.title = t('pageTitle');
+  pipWin.document.documentElement.lang = document.documentElement.lang;
+  pipWin.document.body.className = 'pip';
+  pipApp = mount(Pip, { target: pipWin.document.body });
+  trial.pipOpen = true;
+  pipWin.addEventListener('pagehide', () => {
+    if (pipApp) unmount(pipApp);
+    pipApp = null;
+    pipWin = null;
+    trial.pipOpen = false;
+    stopSpeaking();
+  });
+  return true;
+}
+
+/** The page's stylesheets, copied into the floating window, which starts with none. */
+function copyStyles(doc: Document) {
+  for (const sheet of Array.from(document.styleSheets)) {
+    try {
+      const style = doc.createElement('style');
+      style.textContent = Array.from(sheet.cssRules, (r) => r.cssText).join('\n');
+      doc.head.append(style);
+    } catch {
+      if (sheet.href) {
+        const link = doc.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = sheet.href;
+        doc.head.append(link);
+      }
+    }
+  }
+}
+
+export async function share(): Promise<boolean> {
+  if (stream) return true;
+  try {
+    const s = await shareScreen(video);
+    stream = s.stream;
+    trial.wholeScreen = s.wholeScreen;
+  } catch {
+    trial.notice = t('shareFailed');
+    return false;
+  }
+  trial.sharing = true;
+  trial.notice = trial.wholeScreen ? '' : t('notWholeScreen');
+  stream.getVideoTracks()[0].addEventListener('ended', () => {
+    stream = null;
+    trial.sharing = false;
+    trial.notice = t('shareStopped');
+  });
+  return true;
+}
+
+/** A new task typed in the window. */
+export async function go(task: string) {
+  task = task.trim();
+  if (!task || trial.busy) return;
+  trial.task = task;
+  trial.summary = '';
+  sessionId = crypto.randomUUID();
+  const c = await preload();
+  await run(c.turn1(task), true);
+}
+
+/** → Next: the next step of this answer, or a new request once a checkpoint is done. */
+export async function next() {
+  const cur = currentStep();
+  if (trial.busy) return;
+  if (cur && !cur.checkpoint && trial.idx + 1 < trial.steps.length) {
+    trial.idx++;
+    show();
+    return;
+  }
+  const c = await preload();
+  // Worded exactly as the app's panel words it (App.svelte, the Next completion).
+  await run(c.continuation(`[User completed: "${cur?.instruction ?? ''}"]`, trial.summary, trial.task), false);
+}
+
+/** ✗ Wrong: the app's own correction text (prompts.rs CORRECTION_CONTEXT). */
+export async function wrong() {
+  if (trial.busy) return;
+  const c = await preload();
+  await run(c.continuation(c.correction, trial.summary, trial.task), false);
+}
+
+/** The model asked a question; the user's answer goes back as this turn's text. */
+export async function reply(text: string) {
+  text = text.trim();
+  if (!text || trial.busy) return;
+  const c = await preload();
+  await run(c.continuation(text, trial.summary, trial.task), false);
+}
+
+async function run(userText: string, typed: boolean) {
+  if (trial.remaining <= 0) {
+    end();
+    return;
+  }
+  if (!stream && !(await share())) return;
+  trial.busy = true;
+  trial.notice = '';
+  stopSpeaking();
+  try {
+    const shot = capture(video, pipWin);
+    lastFrame = shot.frame;
+    const a = await ask(core!, userText, shot.jpegBase64);
+    if (a.remaining !== null) trial.remaining = a.remaining;
+    trial.summary = a.state_summary ?? trial.summary;
+    trial.steps = a.steps;
+    trial.idx = 0;
+    trial.needsInput = a.needs_input === true;
+    if (typed) logRequest(trial.task, a.model, a.steps[0]?.target_text, sessionId);
+    if (!a.steps.length) trial.notice = t('noSteps');
+    show();
+  } catch (e) {
+    trial.notice = errorText(e);
+    if (e instanceof RelayError && e.code === 'web_trial_exhausted') end();
+  } finally {
+    trial.busy = false;
+  }
+}
+
+function show() {
+  trial.shown++;
+  const s = currentStep();
+  if (s) say(s.instruction);
+}
+
+/** Out of steps: the window says so, and the page shows the comparison and the download. */
+function end() {
+  trial.remaining = 0;
+  trial.phase = 'ended';
+}
+
+export function speakAgain() {
+  const s = currentStep();
+  if (s) say(s.instruction);
+}
+
+function errorText(e: unknown): string {
+  if (e instanceof RelayError) {
+    const map: Record<string, Key> = {
+      web_trial_exhausted: 'errExhausted',
+      web_trial_busy: 'errBusy',
+      web_trial_unavailable: 'errUnavailable',
+      web_trial_off: 'errOff',
+      web_trial_verify: 'errVerify',
+      no_step: 'noSteps',
+    };
+    const key = map[e.code];
+    if (key) return t(key, { n: TRIAL_STEPS });
+    return t('errOther', { msg: e.message });
+  }
+  return t('errOther', { msg: e instanceof Error ? e.message : String(e) });
+}

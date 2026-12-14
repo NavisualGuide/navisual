@@ -908,6 +908,161 @@ language than the conversation."
     )
 }
 
+// ── The user message of each turn, and the tool the answer comes back through ──
+//
+// Built here rather than in lib.rs and managed.rs so the web trial (navisual-app/web/prompt-core,
+// which includes this file by path) sends the same words: the browser has no window to describe,
+// so it passes an empty window context and otherwise calls exactly these. lib.rs keeps its
+// `compose_*` names as thin wrappers, and managed.rs its `navigate_step_tool`.
+
+/// `text`, then the window context on the next line when there is any. (Was the `add_grid`
+/// closure in `guide`, named for a grid suffix that no longer exists.)
+pub fn with_window_context(text: String, window_context: &str) -> String {
+    if !window_context.is_empty() {
+        format!("{text}\n{window_context}")
+    } else {
+        text
+    }
+}
+
+/// The first-turn user message: the request, the window context under it, and the
+/// reply-language anchor at the tail. Shared with the replay harness so an eval result
+/// measures the prompt the app actually sends.
+pub fn turn1_prompt(task: &str, window_context: &str, reply_sample: Option<&str>, voice_language: &str) -> String {
+    format!(
+        "{}{}",
+        with_window_context(initial_context_template(task), window_context),
+        reply_language_directive(reply_sample, task, voice_language)
+    )
+}
+
+/// A continuation turn's user message -- Next, a screen change, or a resumed session: the
+/// machine-built `[User completed: …]` line with the state summary (or the resume template when
+/// `task` is empty), the window context under it, then the goal and reply-language anchors at
+/// the tail. The replay harness sends turn 2 through it, so an eval of a continuation measures
+/// what the app sends.
+pub fn continuation_prompt(
+    task: &str,
+    summary: &str,
+    window_context: &str,
+    original_task: &str,
+    reply_sample: Option<&str>,
+    voice_language: &str,
+) -> String {
+    let base = if task.is_empty() {
+        session_resume_template(summary)
+    } else {
+        format!(
+            "{task} The previous state summary: {summary}. \
+            Here is the current screen. Please provide the next instruction.",
+        )
+    };
+    format!(
+        "{}{}{}",
+        with_window_context(base, window_context),
+        // Restate the goal. CLAUDE.md and a comment in `guide` both once claimed
+        // `prompts::language_anchor` already did this on every continuation turn -- that
+        // function never existed; `reply_language_directive` kept the language half and
+        // dropped the goal half. Without this the objective is stated once on turn 1 and
+        // then evicted with the window, leaving the model steering from its own rolling
+        // summary (memory-management-plan.md §1).
+        goal_anchor(original_task),
+        reply_language_directive(reply_sample, original_task, voice_language)
+    )
+}
+
+/// A typed reply mid-session (`is_reply`): the user's own words with the window context under
+/// them, then the goal and reply-language anchors. The state summary does not ride in this text
+/// -- it goes to `send_guidance_request` separately.
+pub fn reply_prompt(
+    task: &str,
+    window_context: &str,
+    original_task: &str,
+    reply_sample: Option<&str>,
+    voice_language: &str,
+) -> String {
+    format!(
+        "{}{}{}",
+        with_window_context(task.to_string(), window_context),
+        goal_anchor(original_task),
+        reply_language_directive(reply_sample, original_task, voice_language)
+    )
+}
+
+/// The `navigate_step` tool every managed and OpenAI-shaped request carries (managed.rs,
+/// deepseek.rs) and the web trial sends as is.
+pub fn navigate_step_tool() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "navigate_step",
+            "description": "Provide navigation instructions for the user. Return one or more steps.",
+            "parameters": {
+                "type": "object",
+                "required": ["steps", "state_summary", "needs_input"],
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["instruction", "checkpoint"],
+                            "properties": {
+                                "instruction": {"type": "string"},
+                                "target_text": {"type": "string"},
+                                "target_role": {
+                                    "type": "string",
+                                    "enum": ["button","tab","link","textbox","menuitem",
+                                             "checkbox","radio","combobox","slider",
+                                             "image","heading","other"]
+                                },
+                                "target_region": {
+                                    "type": "string",
+                                    "enum": ["top-left","top-center","top-right",
+                                             "center-left","center","center-right",
+                                             "bottom-left","bottom-center","bottom-right"]
+                                },
+                                "target_nearby_text": {"type": "string"},
+                                "clipboard": {"type": "string"},
+                                "checkpoint": {"type": "boolean"},
+                                "target_bbox": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "minItems": 4,
+                                    "maxItems": 4,
+                                    "description": "Bounding box of the target element as [ymin, xmin, ymax, xmax] in NORMALIZED 0-1000 coordinates (0 = top/left edge, 1000 = bottom/right edge of the image, regardless of pixel size). Omit when no target_text."
+                                },
+                                "target_element_id": {
+                                    "type": "integer",
+                                    "description": "Id of the target element from the [Screen Elements] list in the message, when the target appears there. Only ids from the list — never invent one. Omit when the target is not listed or no list is present. Still fill target_text."
+                                }
+                            }
+                        }
+                    },
+                    "goal": {"type": "string", "description": GOAL_FIELD},
+                    "plan_outline": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": 8,
+                        "description": PLAN_OUTLINE_FIELD
+                    },
+                    "plan_completed_count": {"type": "integer", "description": PLAN_COUNT_FIELD},
+                    "tutorial_step": {"type": "integer", "description": TUTORIAL_STEP_FIELD},
+                    "keep": {"type": "array", "items": {"type": "string"}, "description": KEEP_FIELD},
+                    "app_note": {"type": "string", "description": APP_NOTE_FIELD},
+                    "state_summary": {"type": "string", "description": STATE_SUMMARY_FIELD},
+                    "needs_input": {"type": "boolean"},
+                    "suggested_tasks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": 3,
+                        "description": "Up to 3 short next-task suggestions the user might ask for, ONLY when the current task looks complete or no task is in progress. Each under 80 characters, in the user's language. Omit mid-sequence."
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{elements_context_block, pack_context_block, rejected_steps_block, repeats_rejected, RejectedStep};

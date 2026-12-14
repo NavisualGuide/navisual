@@ -18,3 +18,17 @@ fn a_next_turn_restates_the_goal() {
     assert!(t.starts_with("[User completed: \"Click File.\"] The previous state summary: DONE: opened File.."));
     assert!(t.contains("THE USER'S GOAL, restated: \"Export as PDF\""));
 }
+
+#[test]
+fn the_tool_is_the_apps_navigate_step_with_a_box() {
+    let t = navisual_prompt_core::prompts::navigate_step_tool();
+    assert_eq!(t["function"]["name"], "navigate_step");
+    assert!(t["function"]["parameters"]["properties"]["steps"]["items"]["properties"]["target_bbox"].is_object());
+}
+
+#[test]
+fn a_wrong_turn_carries_the_apps_correction_text() {
+    let line = navisual_prompt_core::prompts::CORRECTION_CONTEXT;
+    let t = continuation_text(line, "S", "Export as PDF", "auto");
+    assert!(t.starts_with("The user pressed the 'wrong' button on the previous instruction."));
+}

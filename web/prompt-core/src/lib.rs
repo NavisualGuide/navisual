@@ -1,11 +1,15 @@
-//! The app's prompt code, built for the browser (web-trial spike, item 7).
+//! The app's prompt code, built for the browser (the web trial, web-trial-plan.md).
 //!
 //! `prompts.rs` is included by path from the app, unchanged. It names two app types,
 //! `crate::locator::ContextElement` and `crate::capture::Rect`, for the [Screen Elements]
 //! block, which the web trial never sends (it has no accessibility tree). The two modules
-//! below stand in for them with the fields that block reads. Moving both types into a
-//! shared crate is phase-1 work, not the spike's.
+//! below stand in for them with the fields that block reads.
+//!
+//! Nothing here is a copy: the turn texts and the `navigate_step` tool are `prompts.rs`'s own
+//! functions, the ones lib.rs and managed.rs call.
 
+// The app uses every item; the browser does not need a few (the reply-sample helpers).
+#[allow(dead_code)]
 #[path = "../../../src-tauri/src/ai/prompts.rs"]
 pub mod prompts;
 
@@ -32,92 +36,16 @@ pub mod locator {
     }
 }
 
-/// The first turn's user text, assembled the way `lib.rs::compose_turn1_prompt` does with no
-/// window context (the browser cannot read a window title).
+/// The first turn's user text: `prompts::turn1_prompt` with no window context (a browser cannot
+/// read a window title).
 pub fn turn1_text(task: &str, voice_language: &str) -> String {
-    format!(
-        "{}{}",
-        prompts::initial_context_template(task),
-        prompts::reply_language_directive(None, task, voice_language)
-    )
+    prompts::turn1_prompt(task, "", None, voice_language)
 }
 
-/// A Next turn's user text, as `lib.rs::compose_continuation_prompt` builds it with no window
-/// context. COPIED from lib.rs for the spike (that function lives beside Tauri code); phase 1
-/// moves the original into this crate so there is one copy.
+/// A Next or Wrong turn's user text: `prompts::continuation_prompt` with no window context.
+/// `task_line` is the machine-built `[User completed: "…"]` line, or `prompts::CORRECTION_CONTEXT`.
 pub fn continuation_text(task_line: &str, summary: &str, original_task: &str, voice_language: &str) -> String {
-    let base = if task_line.is_empty() {
-        prompts::session_resume_template(summary)
-    } else {
-        format!(
-            "{task_line} The previous state summary: {summary}. \
-            Here is the current screen. Please provide the next instruction.",
-        )
-    };
-    format!(
-        "{}{}{}",
-        base,
-        prompts::goal_anchor(original_task),
-        prompts::reply_language_directive(None, original_task, voice_language)
-    )
-}
-
-/// The navigate_step tool. COPIED from `ai/managed.rs::navigate_step_tool` for the spike, with
-/// the [Screen Elements] id field left out (the browser has no list); phase 1 moves the
-/// original here.
-pub fn navigate_step_tool() -> serde_json::Value {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": "navigate_step",
-            "description": "Provide navigation instructions for the user. Return one or more steps.",
-            "parameters": {
-                "type": "object",
-                "required": ["steps", "state_summary", "needs_input"],
-                "properties": {
-                    "steps": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["instruction", "checkpoint"],
-                            "properties": {
-                                "instruction": {"type": "string"},
-                                "target_text": {"type": "string"},
-                                "target_role": {
-                                    "type": "string",
-                                    "enum": ["button","tab","link","textbox","menuitem",
-                                             "checkbox","radio","combobox","slider",
-                                             "image","heading","other"]
-                                },
-                                "target_region": {
-                                    "type": "string",
-                                    "enum": ["top-left","top-center","top-right",
-                                             "center-left","center","center-right",
-                                             "bottom-left","bottom-center","bottom-right"]
-                                },
-                                "target_nearby_text": {"type": "string"},
-                                "clipboard": {"type": "string"},
-                                "checkpoint": {"type": "boolean"},
-                                "target_bbox": {
-                                    "type": "array",
-                                    "items": {"type": "number"},
-                                    "minItems": 4,
-                                    "maxItems": 4,
-                                    "description": "Bounding box of the target element as [ymin, xmin, ymax, xmax] in NORMALIZED 0-1000 coordinates (0 = top/left edge, 1000 = bottom/right edge of the image, regardless of pixel size). Omit when no target_text."
-                                }
-                            }
-                        }
-                    },
-                    "goal": {"type": "string", "description": prompts::GOAL_FIELD},
-                    "plan_outline": {"type": "array", "items": {"type": "string"}, "maxItems": 8, "description": prompts::PLAN_OUTLINE_FIELD},
-                    "plan_completed_count": {"type": "integer", "description": prompts::PLAN_COUNT_FIELD},
-                    "keep": {"type": "array", "items": {"type": "string"}, "description": prompts::KEEP_FIELD},
-                    "state_summary": {"type": "string", "description": prompts::STATE_SUMMARY_FIELD},
-                    "needs_input": {"type": "boolean"}
-                }
-            }
-        }
-    })
+    prompts::continuation_prompt(task_line, summary, "", original_task, None, voice_language)
 }
 
 // ---- The browser's door: plain C-ABI exports, no wasm-bindgen (spike only). ----
@@ -164,8 +92,13 @@ pub extern "C" fn system_prompt_out() -> usize {
 }
 
 #[no_mangle]
+pub extern "C" fn correction_out() -> usize {
+    set_out(prompts::CORRECTION_CONTEXT.to_string())
+}
+
+#[no_mangle]
 pub extern "C" fn tool_out() -> usize {
-    set_out(navigate_step_tool().to_string())
+    set_out(prompts::navigate_step_tool().to_string())
 }
 
 /// # Safety
