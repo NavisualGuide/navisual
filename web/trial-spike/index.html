@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<title>Navisual 网页试用版 · spike</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="spike.css">
+</head>
+<body class="opener">
+<main>
+  <h1>网页试用版 · 验证原型</h1>
+  <p class="note">只在本机用，不上线。对应 <code>web-trial-plan.md</code> 第 7 节第 1–5 条。
+  请求走正式的 relay，用一个匿名账号的免费额度（Flash Lite）。</p>
+
+  <section>
+    <h2>1. 开始（第 2 条：一次点击能不能同时打开两样）</h2>
+    <p>
+      <button id="startA">A：先开小窗，再共享屏幕</button>
+      <button id="startB">B：先共享屏幕，再开小窗</button>
+    </p>
+    <p class="note">共享时请选<b>整个屏幕</b>。如果第二样没打开，小窗或这里会出现补一下的按钮。</p>
+  </section>
+
+  <section>
+    <h2>2. 发给模型的画面（第 3、4 条）</h2>
+    <p class="note">灰块是挖掉的小窗。点图看原尺寸。</p>
+    <img id="sentPreview" alt="">
+  </section>
+
+  <section>
+    <h2>3. 记录</h2>
+    <pre id="log"></pre>
+  </section>
+</main>
+<video id="screen" muted playsinline hidden></video>
+<script type="module" src="spike.js"></script>
+</body>
+</html>

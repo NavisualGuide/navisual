@@ -1,0 +1,25 @@
+:root { color-scheme: light dark; font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; }
+body.opener { margin: 0; background: Canvas; color: CanvasText; }
+main { max-width: 920px; margin: 24px auto; padding: 0 16px; }
+h1 { font-size: 22px; }
+h2 { font-size: 16px; margin-top: 28px; }
+.note { color: GrayText; font-size: 13px; }
+button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid #8884; background: ButtonFace; cursor: pointer; }
+button.primary { background: #2563eb; color: white; border-color: #2563eb; }
+button:disabled { opacity: .5; cursor: default; }
+/* Dwell to continue: a bar fills along the bottom of → 下一步 while the mouse rests on it. */
+#next { position: relative; overflow: hidden; }
+#next::after { content: ''; position: absolute; left: 0; bottom: 0; height: 4px; width: 0; background: #ffb020; }
+#next.dwell::after { width: 100%; transition: width 1s linear; }
+#sentPreview { max-width: 100%; border: 1px solid #8886; cursor: zoom-in; }
+#log { font: 12px/1.45 Consolas, monospace; white-space: pre-wrap; background: #8881; padding: 10px; max-height: 420px; overflow: auto; }
+
+/* The floating window (Document Picture-in-Picture). */
+body.pip { margin: 0; padding: 10px; font-size: 14px; background: Canvas; color: CanvasText; display: flex; flex-direction: column; gap: 8px; }
+.pip .row { display: flex; gap: 6px; }
+.pip textarea { flex: 1; font: inherit; resize: none; height: 44px; padding: 4px 6px; }
+.pip .step { font-size: 15px; line-height: 1.45; min-height: 3em; }
+.pip .meta { font-size: 12px; color: GrayText; }
+.pip canvas { width: 100%; border-radius: 6px; background: #8882; }
+.pip .estimate { font-size: 12px; color: GrayText; }
+.pip .count { margin-left: auto; font-size: 12px; color: GrayText; align-self: center; }

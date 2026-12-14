@@ -51,3 +51,7 @@ tools/spike_output/
 
 # Private test fixtures
 fixtures/
+
+# Web-trial spike build outputs
+web/prompt-core/target/
+web/trial-spike/prompt_core.wasm

@@ -1,0 +1,21 @@
+# Spike (web-trial-plan.md section 7, item 7): does the app's prompt code build for
+# the browser, unchanged? It includes src-tauri/src/ai/prompts.rs by path, so the
+# two can never disagree. Not part of the app build.
+[package]
+name = "navisual-prompt-core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+# prompts.rs carries its own tests, which reach into the app; they run in the app.
+test = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
