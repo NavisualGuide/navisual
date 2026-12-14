@@ -1,10 +1,12 @@
 <script lang="ts">
   // The floating window (Document Picture-in-Picture): the task, the step, the "look here"
   // picture, and the buttons. It lives in its own document, so focus, timers and events here
-  // belong to that window.
+  // belong to that window. Laid out like the app's panel (src/App.svelte): titlebar with the
+  // goldfish, the task box over the orange button, the step in a card, the action row.
   import { trial, go, next, wrong, reply, share, speakAgain, currentStep, frame } from './trial.svelte';
   import { drawZoom } from './screen';
   import { t, siteUrl } from './i18n';
+  import { FISH } from './fish';
   import { DWELL_MS, TRIAL_STEPS } from './config';
 
   let task = $state('');
@@ -40,161 +42,286 @@
   }
 </script>
 
-<main>
-  {#if trial.phase === 'ended'}
-    <p class="step">{t('errExhausted', { n: TRIAL_STEPS })}</p>
-    <p>{t('ended')}</p>
-    <a class="primary big" href={siteUrl('/')} target="_blank" rel="noopener">{t('download')}</a>
-  {:else}
-    <div class="row">
-      <textarea bind:value={task} placeholder={t('taskPlaceholder')} rows="2"
-        onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(task); } }}></textarea>
-    </div>
-    <div class="row between">
-      <button class="primary" disabled={trial.busy || !task.trim()} onclick={() => go(task)}>{t('go')}</button>
-      <span class="muted">{t('stepsLeft', { n: trial.remaining })}</span>
-    </div>
-
-    {#if !trial.sharing}
-      <p class="notice">{trial.notice || t('shareFailed')}</p>
-      <button class="primary" onclick={share}>{t('shareAgain')}</button>
-    {:else}
-      <p class="step" aria-live="polite">
-        {#if trial.busy}{t('looking')}{:else if step}{step.instruction}{:else}{t('idle')}{/if}
-      </p>
-      {#if trial.notice}<p class="notice">{trial.notice}</p>{/if}
-
-      <canvas bind:this={zoom} width="720" height="400" class:hidden={!step || !hasBox || trial.busy}></canvas>
-      {#if step && !trial.busy}
-        {#if hasBox}
-          <p class="muted small">{t('estimate')}</p>
-        {:else if step.target_text}
-          <p class="muted small">{t('noBox')}</p>
-        {/if}
-        {#if multi}<p class="muted small">{t('stepOf', { i: trial.idx + 1, n: trial.steps.length })}</p>{/if}
-      {/if}
-
-      {#if trial.needsInput && step && !trial.busy}
-        <div class="row">
-          <input bind:value={answer} placeholder={t('answerPlaceholder')}
-            onkeydown={(e) => { if (e.key === 'Enter') { reply(answer); answer = ''; } }} />
-          <button onclick={() => { reply(answer); answer = ''; }} disabled={!answer.trim()}>{t('answer')}</button>
-        </div>
-      {/if}
-
-      <div class="row">
-        <button class="next" class:dwell={dwelling} disabled={trial.busy || !step}
-          onclick={() => { stopDwell(); next(); }} onpointerenter={startDwell} onpointerleave={stopDwell}>{t('next')}</button>
-        <button disabled={trial.busy || !step} onclick={wrong}>{t('wrong')}</button>
-        <button disabled={!step} onclick={speakAgain} title={t('speak')} aria-label={t('speak')}>🔊</button>
-      </div>
-      <p class="muted small">{t('dwellHint')}</p>
+<div class="shell">
+  <header class="titlebar">
+    <img src={FISH} class="mark" alt="Navisual" draggable="false" />
+    <span class="title" aria-hidden="true">Navisual</span>
+    {#if trial.phase !== 'ended'}
+      <span class="left">{t('stepsLeft', { n: trial.remaining })}</span>
     {/if}
-    <p class="small"><a href={siteUrl('/')} target="_blank" rel="noopener">{t('download')}</a></p>
-  {/if}
-</main>
+  </header>
+
+  <main>
+    {#if trial.phase === 'ended'}
+      <section class="card">
+        <p class="text">{t('errExhausted', { n: TRIAL_STEPS })}</p>
+        <p class="note">{t('ended')}</p>
+      </section>
+      <a class="btn-primary full big" href={siteUrl('/')} target="_blank" rel="noopener">{t('download')}</a>
+    {:else}
+      <section class="task">
+        <textarea bind:value={task} placeholder={t('taskPlaceholder')} rows="2"
+          onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(task); } }}></textarea>
+        <button class="btn-primary full" disabled={trial.busy || !task.trim()} onclick={() => go(task)}>{t('go')}</button>
+      </section>
+
+      {#if !trial.sharing}
+        <section class="card">
+          <p class="warn">{trial.notice || t('shareFailed')}</p>
+        </section>
+        <button class="btn-primary full" onclick={share}>{t('shareAgain')}</button>
+      {:else}
+        <section class="card" aria-live="polite">
+          {#if trial.busy}
+            <p class="text thinking">{t('thinking')}</p>
+          {:else if step}
+            {#if multi}<span class="counter">{t('stepOf', { i: trial.idx + 1, n: trial.steps.length })}</span>{/if}
+            <p class="text">{step.instruction}</p>
+          {:else}
+            <p class="idle">{t('idle')}</p>
+          {/if}
+          {#if trial.notice}<p class="warn">{trial.notice}</p>{/if}
+
+          <canvas bind:this={zoom} width="720" height="400" class:hidden={!step || !hasBox || trial.busy}></canvas>
+          {#if step && !trial.busy}
+            {#if hasBox}
+              <p class="note">{t('estimate')}</p>
+            {:else if step.target_text}
+              <p class="note">{t('noBox')}</p>
+            {/if}
+          {/if}
+
+          {#if trial.needsInput && step && !trial.busy}
+            <div class="answer">
+              <input bind:value={answer} placeholder={t('answerPlaceholder')}
+                onkeydown={(e) => { if (e.key === 'Enter') { reply(answer); answer = ''; } }} />
+              <button class="btn-primary" onclick={() => { reply(answer); answer = ''; }} disabled={!answer.trim()}>{t('answer')}</button>
+            </div>
+          {/if}
+
+          {#if step && !trial.busy}
+            <div class="wrong-row">
+              <button class="wrong" onclick={wrong}>{t('wrong')}</button>
+            </div>
+          {/if}
+        </section>
+
+        <div class="actions">
+          <button class="action next" class:dwell={dwelling} disabled={trial.busy || !step}
+            onclick={() => { stopDwell(); next(); }} onpointerenter={startDwell} onpointerleave={stopDwell}>{t('next')}</button>
+          <button class="action icon" disabled={!step} onclick={speakAgain} title={t('speak')} aria-label={t('speak')}>🔊</button>
+        </div>
+        <p class="hint">{t('dwellHint')}</p>
+      {/if}
+      <p class="foot"><a href={siteUrl('/')} target="_blank" rel="noopener">{t('download')}</a></p>
+    {/if}
+  </main>
+</div>
 
 <style>
-  /* The window's own body (trial.svelte.ts sets the class), not the page's. */
+  /* The window's own body (trial.svelte.ts sets the class): the panel's surface. */
   :global(body.pip) {
-    margin: 0;
-    background: #15171c;
-    color: #eef0f3;
-    font: 15px/1.45 system-ui, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+    background: var(--surface-1);
+    font-size: 13px;
+  }
+  .shell {
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+  .titlebar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 14px 8px;
+    user-select: none;
+  }
+  .mark {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+  }
+  .title {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .left {
+    margin-left: auto;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--accent-400);
+    background: var(--accent-soft);
+    border-radius: var(--r-pill);
+    padding: 3px 10px;
   }
   main {
-    padding: 12px;
     display: flex;
     flex-direction: column;
     gap: 8px;
+    padding: 4px 12px 12px;
   }
-  .row {
+  .task {
     display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-  .between {
-    justify-content: space-between;
+    flex-direction: column;
+    gap: 6px;
   }
   textarea,
   input {
-    flex: 1;
-    font: inherit;
-    color: inherit;
-    background: #20232a;
-    border: 1px solid #3a3f4a;
-    border-radius: 6px;
-    padding: 6px 8px;
-    resize: vertical;
+    width: 100%;
+    box-sizing: border-box;
+    font-family: inherit;
+    font-size: 13.5px;
+    line-height: 1.5;
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    background: var(--surface-2);
+    color: var(--text-primary);
+    border: 1px solid transparent;
+    outline: none;
+    resize: none;
+    transition:
+      border-color 120ms ease-out,
+      box-shadow 120ms ease-out;
   }
-  button,
-  .big {
-    font: inherit;
-    color: inherit;
-    background: #2a2e37;
-    border: 1px solid #444a56;
-    border-radius: 6px;
-    padding: 6px 12px;
-    cursor: pointer;
+  textarea:focus,
+  input:focus {
+    border-color: var(--accent-500);
+    box-shadow: 0 0 0 3px var(--accent-soft);
   }
-  button:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-  .primary {
-    background: #2563eb;
-    border-color: #2563eb;
-    color: #fff;
+  .full {
+    width: 100%;
   }
   .big {
-    display: inline-block;
+    display: block;
+    box-sizing: border-box;
     text-align: center;
-    text-decoration: none;
     padding: 10px 14px;
+    border-radius: var(--r-pill);
   }
-  .step {
-    font-size: 16px;
-    margin: 4px 0;
+  /* The app's step card (.latest-box). */
+  .card {
+    background: var(--surface-2);
+    border-radius: var(--r-md);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
-  .notice {
-    color: #ffcf70;
+  .counter {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-tertiary);
+  }
+  .text {
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 1.45;
+    letter-spacing: -0.005em;
     margin: 0;
   }
-  .muted {
-    color: #9aa3b2;
+  .thinking {
+    color: var(--text-secondary);
   }
-  .small {
+  .idle {
+    margin: 0;
+    color: var(--text-secondary);
     font-size: 13px;
-    margin: 0;
   }
-  a {
-    color: #8ab4ff;
+  .warn {
+    margin: 0;
+    color: var(--warning);
+    font-size: 12.5px;
+  }
+  .note {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-tertiary);
   }
   canvas {
     width: 100%;
     height: auto;
-    border-radius: 6px;
-    background: #000;
+    border-radius: var(--r-sm);
+    background: var(--surface-0);
   }
   canvas.hidden {
     display: none;
   }
-  /* Dwell to continue: a bar fills along the bottom of Next while the mouse rests on it. */
+  .answer {
+    display: flex;
+    gap: 6px;
+  }
+  .wrong-row {
+    margin-top: 4px;
+  }
+  /* The app's ✗ Wrong: a quiet outlined pill that warms to red on hover. */
+  .wrong {
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid var(--border-strong);
+    font-size: 12px;
+    padding: 5px 12px;
+  }
+  .wrong:hover {
+    background: rgba(239, 68, 68, 0.12);
+    color: var(--danger);
+    border-color: rgba(239, 68, 68, 0.35);
+  }
+  /* The app's action row: pills, Next in the soft orange. */
+  .actions {
+    display: flex;
+    gap: 6px;
+  }
+  .action {
+    flex: 1;
+    padding: 9px 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    background: var(--surface-3);
+    color: var(--text-secondary);
+  }
+  .action:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+  .action.icon {
+    flex: 0 0 38px;
+    padding: 9px 0;
+  }
+  .action.icon:hover:not(:disabled) {
+    background: var(--surface-4);
+    color: var(--text-primary);
+  }
   .next {
+    background: var(--accent-soft);
+    color: var(--accent-400);
     position: relative;
     overflow: hidden;
+    isolation: isolate;
   }
-  .next::after {
+  .next:not(:disabled):hover {
+    background: var(--accent-soft-strong);
+  }
+  /* Dwell to continue: the pill fills with orange from the left while the mouse rests on it. */
+  .next::before {
     content: '';
     position: absolute;
-    left: 0;
-    bottom: 0;
-    height: 4px;
-    width: 0;
-    background: #ffb020;
+    inset: 0 100% 0 0;
+    z-index: -1;
+    background: var(--accent-soft-strong);
   }
-  .next.dwell::after {
-    width: 100%;
-    transition: width 1s linear;
+  .next.dwell::before {
+    right: 0;
+    transition: right 1s linear;
+  }
+  .hint {
+    margin: 0;
+    font-size: 11px;
+    color: var(--text-tertiary);
+    line-height: 1.45;
+  }
+  .foot {
+    margin: 4px 0 0;
+    font-size: 12px;
   }
 </style>

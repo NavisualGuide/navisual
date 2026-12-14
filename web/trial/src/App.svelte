@@ -4,6 +4,7 @@
   import { onMount } from 'svelte';
   import { trial, start, openWindow, supported, preload } from './trial.svelte';
   import { t, lang, siteUrl } from './i18n';
+  import { FISH } from './fish';
   import { TRIAL_STEPS, TURNSTILE_SITE_KEY } from './config';
 
   const ok = supported();
@@ -33,6 +34,7 @@
       ts.render(widget!, {
         sitekey: TURNSTILE_SITE_KEY,
         language: lang === 'zh' ? 'zh-cn' : 'en',
+        theme: 'dark',
         callback: (tok: string) => (token = tok),
         'expired-callback': () => (token = null),
         'error-callback': () => (token = null),
@@ -53,18 +55,23 @@
 </script>
 
 <main>
-  <h1>Navisual <span>{t('title')}</span></h1>
+  <header>
+    <img src={FISH} class="mark" alt="" draggable="false" />
+    <h1>Navisual <span>{t('title')}</span></h1>
+  </header>
   <p class="lead">{t('lead')}</p>
 
   {#if trial.phase === 'ended'}
-    <h2>{t('endedTitle')}</h2>
-    <p>{t('ended')}</p>
+    <section class="card">
+      <h2>{t('endedTitle')}</h2>
+      <p>{t('ended')}</p>
+    </section>
   {/if}
 
-  <p>{t('compareIntro')}</p>
+  <p class="intro">{t('compareIntro')}</p>
   <table>
     <thead>
-      <tr><th></th><th>{t('colTrial')}</th><th>{t('colApp')}</th></tr>
+      <tr><th></th><th>{t('colTrial')}</th><th class="app">{t('colApp')}</th></tr>
     </thead>
     <tbody>
       <tr><th>{t('rowWhere')}</th><td>{t('rowWhereTrial')}</td><td>{t('rowWhereApp')}</td></tr>
@@ -78,111 +85,143 @@
   {#if !ok}
     <p class="notice">{t('unsupported')}</p>
   {:else if trial.phase === 'start'}
-    <p>{t('startHow')}</p>
-    <p class="muted">{t('closeFirst')}</p>
-    {#if needsCheck}<div class="check" bind:this={widget}></div>{/if}
-    <button class="primary big" disabled={!ready || starting} onclick={onStart}>
-      {ready ? t('start') : t('checking')}
-    </button>
-    {#if trial.notice}<p class="notice">{trial.notice}</p>{/if}
+    <section class="card">
+      <p>{t('startHow')}</p>
+      <p class="muted">{t('closeFirst')}</p>
+      {#if needsCheck}<div class="check" bind:this={widget}></div>{/if}
+      <button class="btn-primary cta" disabled={!ready || starting} onclick={onStart}>
+        {ready ? t('start') : t('checking')}
+      </button>
+      {#if trial.notice}<p class="notice">{trial.notice}</p>{/if}
+    </section>
   {:else if trial.phase === 'running'}
-    <p>{t('running')}</p>
-    {#if !trial.pipOpen}<button class="primary" onclick={openWindow}>{t('reopen')}</button>{/if}
-    {#if trial.notice && !trial.pipOpen}<p class="notice">{trial.notice}</p>{/if}
+    <section class="card">
+      <p>{t('running')}</p>
+      {#if !trial.pipOpen}<button class="btn-primary" onclick={openWindow}>{t('reopen')}</button>{/if}
+      {#if trial.notice && !trial.pipOpen}<p class="notice">{trial.notice}</p>{/if}
+    </section>
   {/if}
 
-  <p><a class="primary big" href={siteUrl('/')}>{t('download')}</a></p>
+  <!-- One orange action on the page: Start while there is one, the download once it has ended. -->
+  <p class="download">
+    <a class={trial.phase === 'ended' ? 'btn-primary cta' : 'btn-ghost cta'} href={siteUrl('/')}>{t('download')}</a>
+  </p>
   <p class="muted small">{t('privacy')} <a href={siteUrl('/privacy.html')}>{t('privacyLink')}</a></p>
 </main>
 
 <style>
-  :global(body) {
-    margin: 0;
-    background: #fafafa;
-    color: #1d2330;
-    font: 16px/1.55 system-ui, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  :global(body:not(.pip)) {
+    font-size: 16px;
+    line-height: 1.6;
   }
-  :global(body.pip) {
-    background: #15171c;
+  :global(html:lang(zh-CN) body:not(.pip)) {
+    line-height: 1.75;
   }
   main {
     max-width: 760px;
     margin: 0 auto;
-    padding: 32px 20px 48px;
+    padding: 40px 20px 56px;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .mark {
+    width: 36px;
+    height: 36px;
   }
   h1 {
-    margin: 0 0 4px;
+    margin: 0;
     font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
   }
   h1 span {
-    font-weight: 400;
-    color: #5b6475;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+  h2 {
+    margin: 0 0 4px;
+    font-size: 18px;
   }
   .lead {
     font-size: 18px;
-    margin-top: 0;
+    color: var(--text-secondary);
+    margin: 10px 0 24px;
+  }
+  .intro {
+    margin: 0 0 6px;
+    color: var(--text-secondary);
   }
   table {
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0;
     width: 100%;
-    margin: 8px 0 16px;
-    font-size: 15px;
+    margin: 0 0 20px;
+    font-size: 14.5px;
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    overflow: hidden;
   }
   th,
   td {
     text-align: left;
     vertical-align: top;
-    padding: 8px 10px;
-    border-bottom: 1px solid #e3e6ec;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  tbody tr:last-child th,
+  tbody tr:last-child td {
+    border-bottom: none;
   }
   thead th {
-    background: #f0f2f6;
+    background: var(--surface-2);
+    font-weight: 600;
+  }
+  thead th.app {
+    color: var(--accent-400);
   }
   tbody th {
     white-space: nowrap;
-    color: #5b6475;
+    color: var(--text-secondary);
     font-weight: 600;
   }
-  button {
-    font: inherit;
-    border-radius: 8px;
-    border: 1px solid #c9ced8;
-    background: #fff;
-    padding: 8px 14px;
-    cursor: pointer;
+  td {
+    color: var(--text-primary);
   }
-  button:disabled {
-    opacity: 0.6;
-    cursor: default;
+  .card {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    padding: 16px 18px;
+    margin: 0 0 16px;
   }
-  .primary {
-    background: #2563eb;
-    border-color: #2563eb;
-    color: #fff;
-  }
-  .big {
-    display: inline-block;
-    padding: 12px 22px;
-    font-size: 17px;
-    text-decoration: none;
-    border-radius: 8px;
-  }
-  a {
-    color: #2563eb;
-  }
-  a.primary {
-    color: #fff;
+  .card p {
+    margin: 0 0 8px;
   }
   .check {
-    margin: 8px 0;
+    margin: 10px 0;
+  }
+  /* The site's .cta: a large pill. */
+  .cta {
+    display: inline-block;
+    font-size: 16px;
+    padding: 12px 32px;
+    border-radius: var(--r-pill);
+    margin-top: 4px;
+  }
+  .download {
+    margin: 8px 0 20px;
   }
   .notice {
-    color: #a35b00;
+    color: var(--warning);
   }
   .muted {
-    color: #5b6475;
+    color: var(--text-secondary);
   }
   .small {
-    font-size: 14px;
+    font-size: 13.5px;
   }
 </style>

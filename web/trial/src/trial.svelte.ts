@@ -102,20 +102,26 @@ export async function openWindow(): Promise<boolean> {
   return true;
 }
 
-/** The page's stylesheets, copied into the floating window, which starts with none. */
+/**
+ * The page's stylesheets, copied into the floating window, which starts with none. A linked
+ * sheet goes across as a link, not as its text: its font files are named relative to the sheet
+ * (assets/), and copied text would look for them beside the page instead.
+ */
 function copyStyles(doc: Document) {
   for (const sheet of Array.from(document.styleSheets)) {
+    if (sheet.href) {
+      const link = doc.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = sheet.href;
+      doc.head.append(link);
+      continue;
+    }
     try {
       const style = doc.createElement('style');
       style.textContent = Array.from(sheet.cssRules, (r) => r.cssText).join('\n');
       doc.head.append(style);
     } catch {
-      if (sheet.href) {
-        const link = doc.createElement('link');
-        link.rel = 'stylesheet';
-        link.href = sheet.href;
-        doc.head.append(link);
-      }
+      /* a sheet we cannot read is one we did not write */
     }
   }
 }

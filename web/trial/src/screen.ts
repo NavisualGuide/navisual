@@ -115,7 +115,7 @@ export function drawZoom(canvas: HTMLCanvasElement, frame: HTMLCanvasElement, bb
   g.strokeStyle = 'rgba(0,0,0,.55)';
   g.strokeRect(rx, ry, rw, rh);
   g.lineWidth = 3;
-  g.strokeStyle = '#ffb020';
+  g.strokeStyle = '#ff6b35'; // the app's pointer colour (Overlay.svelte)
   g.strokeRect(rx, ry, rw, rh);
   return true;
 }
