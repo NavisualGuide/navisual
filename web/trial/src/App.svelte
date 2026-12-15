@@ -114,6 +114,7 @@
     </section>
   {:else if trial.phase === 'start'}
     <section class="card">
+      {#if trial.pending}<p class="handed">{t('handedTask', { task: trial.pending })}</p>{/if}
       <p>{t('startHow')}</p>
       <!-- Where "Entire screen" sits in the browser's own share box (drawn, not a screenshot:
            Chrome and Edge word their tabs a little differently). -->
@@ -244,6 +245,10 @@
   }
   .check {
     margin: 10px 0;
+  }
+  .handed {
+    font-weight: 600;
+    color: var(--text-primary);
   }
   .picker {
     display: flex;

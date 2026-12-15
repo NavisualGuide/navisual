@@ -12,6 +12,21 @@ import { TRIAL_STEPS } from './config';
 
 type Phase = 'start' | 'running' | 'ended';
 
+/**
+ * A task handed over by the home page's box (`/try/#task=...`). In the fragment, not the query, so
+ * what someone typed never reaches the web server's logs; it is sent only as a typed task is, once
+ * they press Start.
+ */
+function handedTask(): string {
+  const m = /(?:^#|&)task=([^&]*)/.exec(location.hash);
+  if (!m) return '';
+  try {
+    return decodeURIComponent(m[1].replace(/\+/g, ' ')).trim().slice(0, 500);
+  } catch {
+    return '';
+  }
+}
+
 export const trial = $state({
   phase: 'start' as Phase,
   /** The floating window is open. */
@@ -24,6 +39,8 @@ export const trial = $state({
   remaining: TRIAL_STEPS as number,
   busy: false,
   task: '',
+  /** The home page's task, run as the first step once the screen is shared. */
+  pending: handedTask(),
   steps: [] as Step[],
   idx: 0,
   summary: '',
@@ -80,6 +97,10 @@ export async function start(turnstileToken: string | null): Promise<void> {
   trial.phase = trial.phase === 'ended' ? 'ended' : 'running';
   await checked;
   await preload();
+  // The home page's task goes at once: the visitor already said what they want to do.
+  const handed = trial.pending;
+  trial.pending = '';
+  if (handed && trial.sharing && trial.phase === 'running') await go(handed);
 }
 
 export async function openWindow(): Promise<boolean> {

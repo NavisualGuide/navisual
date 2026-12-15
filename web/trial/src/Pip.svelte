@@ -10,7 +10,8 @@
   import { FISH } from './fish';
   import { DWELL_MS, TRIAL_STEPS } from './config';
 
-  let task = $state('');
+  // The home page's task, if any, stays in the box like a typed one.
+  let task = $state(trial.pending || trial.task);
   let answer = $state('');
   let zoom: HTMLCanvasElement | undefined = $state();
   let hasBox = $state(false);
