@@ -6,13 +6,9 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type AccountInfo = { email: string | null; is_anonymous: boolean; providers: string[] };
-export type AccountView =
-  | "signin"
-  | "signup"
-  | "verify_signup"
-  | "forgot"
-  | "verify_reset"
-  | "account";
+/** Since v0.8.2 email sign-in is by code only: one email box (`signin`), one code box
+ *  (`verify_code`), whether the email had an account or not. */
+export type AccountView = "signin" | "verify_code" | "account";
 
 class Account {
   info = $state<AccountInfo | null>(null);
@@ -22,11 +18,8 @@ class Account {
 
   /** Signed in with a real (non-anonymous) email account? */
   readonly signedIn = $derived(!!this.info && !this.info.is_anonymous && !!this.info.email);
-  /** How they authenticated — a Google (OAuth) account's password is managed by
-   *  Google, so "Change password" is only offered to email-credential accounts. */
+  /** Signed in through Google: the panel points at Google's own security page. */
   readonly isGoogle = $derived(!!this.info && this.info.providers.includes("google"));
-  readonly hasPassword = $derived(!!this.info && this.info.providers.includes("email"));
-  readonly showChangePw = $derived(this.hasPassword || !this.isGoogle);
 
   /**
    * Fetch the current identity and pick the right Account view. Called when the
@@ -40,7 +33,7 @@ class Account {
     } catch (_) {
       this.info = null;
     }
-    if (!force && (this.view === "verify_signup" || this.view === "verify_reset" || this.view === "forgot")) {
+    if (!force && this.view === "verify_code") {
       return;
     }
     const next = this.signedIn ? "account" : "signin";
@@ -49,8 +42,8 @@ class Account {
     // the top of the panel — directly above "Signed in as", contradicting it.
     // Reported live after a Google sign-in, whose only route back here is this
     // `account_changed` → load() path (the email flows clear it themselves).
-    // Scoped to the TRANSITION so a success notice set while already on the
-    // account view (e.g. "Password updated") is never clobbered.
+    // Scoped to the TRANSITION so a notice set while already on the account view
+    // is never clobbered.
     if (next === "account" && this.view !== "account") {
       this.error = "";
       this.notice = "";

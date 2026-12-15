@@ -24,7 +24,6 @@ export const en = {
   "common.cancel": "Cancel",
   "common.close": "Close",
   "common.email": "Email",
-  "common.password": "Password",
   "common.emailPlaceholder": "you@example.com",
   "common.or": "or",
 
@@ -36,44 +35,24 @@ export const en = {
   // ── Account ───────────────────────────────────────────────────────────────
   "acct.signedInAs": "Signed in as",
   "acct.coinsStayHere": "Your coins and purchases stay with this account.",
-  "acct.signInBlurb": "Sign in to keep your coins and purchases across devices.",
-  "acct.passwordPlaceholder": "Your password",
+  "acct.signInBlurb":
+    "Sign in or create an account with just your email: we send you a code, no password. Your coins and purchases stay with the account on any device.",
+  "acct.sendCode": "Email me a code",
   "acct.signIn": "Sign in",
-  "acct.signingIn": "Signing in…",
-  "acct.createAccount": "Create account",
-  "acct.forgotPassword": "Forgot password?",
-  "acct.neverVerified": "Signed up but never verified?",
-  "acct.resendVerification": "Resend verification code",
   "acct.continueGoogle": "Continue with Google",
   "acct.waitingGoogle": "Waiting for Google…",
   "acct.googleUnreachable":
-    "Nothing happening? The Google sign-in page may be unreachable from your network — the email and password above work either way.",
-  "acct.signUpBlurb": "Create an account — your current free requests and any coins carry over.",
-  "acct.minChars": "At least {n} characters",
+    "Nothing happening? The Google sign-in page may be unreachable from your network — the email code above works either way.",
   "acct.sendingCode": "Sending code…",
-  "acct.haveAccount": "Already have an account? Sign in",
   "acct.verificationCode": "Verification code",
   "acct.codeFromEmail": "Code from email",
   "acct.verifying": "Verifying…",
   "acct.verifyFinish": "Verify & finish",
   "acct.resendCode": "Resend code",
-  "acct.forgotBlurb": "Enter your account email and we'll send a reset code.",
-  "acct.sending": "Sending…",
-  "acct.sendResetCode": "Send reset code",
-  "acct.backToSignIn": "Back to sign in",
-  "acct.resetCode": "Reset code",
-  "acct.newPassword": "New password",
-  "acct.saving": "Saving…",
+  "acct.otherEmail": "Use a different email",
   "acct.signedOutNote": "Signed out \u2014 you're back on the free tier.",
   "acct.signedOutNoteByok": "Signed out.",
-  "acct.setNewPassword": "Set new password",
   "acct.billing": "Billing",
-  "acct.changePassword": "Change password",
-  "acct.currentPassword": "Current password",
-  "acct.currentPasswordPlaceholder": "Your current password",
-  "acct.savePassword": "Save password",
-  "acct.googleManaged":
-    "Signed in with Google — your password is managed by Google, not Navisual. Change it at",
   "acct.signOut": "Sign out",
   "acct.deleteAccount": "Delete account",
   "acct.deleteWarning":
@@ -82,24 +61,17 @@ export const en = {
   "acct.deletePermanently": "Delete permanently",
 
   // Account messages (script-side notices and errors)
-  "acct.msg.needEmailPassword": "Enter an email and a password of at least {n} characters.",
-  "acct.msg.codeSent":
-    "Enter the verification code we emailed to {email}. Already requested one? It's valid for 1 hour.",
-  "acct.msg.alreadyRegistered": "This email already has an account. Enter your password to sign in.",
+  "acct.msg.signInCodeSent": "We emailed a sign-in code to {email}. Enter it below; it's valid for 1 hour.",
+  "acct.msg.signUpCodeSent":
+    "{email} has no Navisual account yet, so this creates one. Enter the code we emailed; your free requests and any coins carry over.",
   "acct.msg.needEmail": "Enter your email first.",
   "acct.msg.newCodeSent": "New code sent to {email}. Enter it below.",
-  "acct.msg.passwordChanged": "Password changed.",
   "acct.msg.needCode": "Enter the code from your email.",
-  "acct.msg.needBoth": "Enter your email and password.",
-  "acct.msg.unverifiedResent":
-    "Your email isn't verified yet — we sent a new code to {email}. Enter it below.",
-  "acct.msg.unverified":
-    "Your email isn't verified yet. Enter the code we emailed to {email}, or tap Resend code.",
-  "acct.msg.needAccountEmail": "Enter your account email.",
-  "acct.msg.resetSent": "We sent a reset code to {email}. Enter it with your new password.",
-  "acct.msg.needCodeAndPassword":
-    "Enter the code from your email and a new password (min {n} characters).",
-  "acct.msg.passwordTooShort": "New password must be at least {n} characters.",
+  "acct.err.codeWrong": "That code is wrong or has expired. Check the newest email from us, or press Resend code.",
+  "acct.err.tooSoon": "Too many codes asked for just now. Wait a minute, then try again.",
+  "acct.err.emailInvalid": "That doesn't look like an email address.",
+  "acct.err.googleOnly": "This email signs in with Google. Use Continue with Google below.",
+  "acct.err.alreadySignedIn": "You're already signed in. Sign out first to use another email.",
 
   // ── Billing ───────────────────────────────────────────────────────────────
   "bill.wrongProvider":

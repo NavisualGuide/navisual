@@ -932,16 +932,102 @@ pub struct AccountInfo {
     pub providers: Vec<String>,
 }
 
-/// Add an email + password to the CURRENT (anonymous) user, upgrading the
-/// account **in place** — the user id and its `user_profiles` row (free-request
-/// count + any coins) are preserved. Triggers a confirmation email carrying the
-/// 6-digit OTP. The session stays anonymous until the OTP is verified.
-pub async fn sign_up_email(
+/// A failed GoTrue auth call, kept structured so the caller can tell "wrong code"
+/// from "too soon" from everything else without matching English prose. The panel
+/// translates `ui_code()`; anything without one is shown as GoTrue worded it.
+#[derive(Debug)]
+pub struct AuthError {
+    pub status: u16,
+    /// GoTrue's `error_code` (`otp_expired`, `otp_disabled`, `email_exists`, ...);
+    /// empty on the older servers that only send `msg`.
+    pub error_code: String,
+    pub msg: String,
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.msg, self.status)
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+impl AuthError {
+    /// The stable code the panel maps to a sentence in the user's language, if any.
+    pub fn ui_code(&self) -> Option<&'static str> {
+        classify_auth_error(self.status, &self.error_code, &self.msg)
+    }
+}
+
+/// GoTrue's failures that the sign-in screen words itself. Pure, so the matching is
+/// tested; a server that rewords a message still matches on `error_code`.
+pub fn classify_auth_error(status: u16, error_code: &str, msg: &str) -> Option<&'static str> {
+    let code = error_code.to_ascii_lowercase();
+    let low = msg.to_lowercase();
+    if status == 429 || code.starts_with("over_") || low.contains("only request this after") {
+        return Some("email_code_too_soon");
+    }
+    if code == "otp_expired" || (low.contains("token") && (low.contains("expired") || low.contains("invalid"))) {
+        return Some("email_code_wrong");
+    }
+    if code == "email_address_invalid" || low.contains("unable to validate email") || low.contains("invalid format") {
+        return Some("email_invalid");
+    }
+    if code == "email_exists" || (low.contains("already") && (low.contains("regist") || low.contains("exist"))) {
+        return Some("email_taken");
+    }
+    None
+}
+
+async fn auth_error(resp: reqwest::Response) -> AuthError {
+    let status = resp.status().as_u16();
+    let raw = resp.text().await.unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+    let error_code = body["error_code"].as_str().unwrap_or("").to_string();
+    let msg = ["error_description", "msg", "message", "error"]
+        .iter()
+        .filter_map(|k| body[*k].as_str())
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(raw);
+    AuthError { status, error_code, msg }
+}
+
+/// Ask GoTrue to email a sign-in code to an EXISTING account (the Magic Link
+/// template, which carries `{{ .Token }}`). `Ok(false)` means there is no account
+/// with this email: with `create_user: false` GoTrue answers 422 `otp_disabled`
+/// ("Signups not allowed for otp", checked against production 2026-12-15) and sends
+/// nothing. The caller then signs up in place instead.
+pub async fn send_sign_in_code(supabase_url: &str, anon_key: &str, email: &str) -> Result<bool> {
+    let client = Client::new();
+    let url = format!("{}/auth/v1/otp", supabase_url);
+    let resp = client
+        .post(&url)
+        .header("apikey", anon_key)
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({ "email": email, "create_user": false }))
+        .send()
+        .await?;
+    if resp.status().is_success() {
+        return Ok(true);
+    }
+    let e = auth_error(resp).await;
+    if e.error_code == "otp_disabled" || e.msg.to_lowercase().contains("signups not allowed") {
+        return Ok(false);
+    }
+    Err(e.into())
+}
+
+/// Add an email to the CURRENT (anonymous) user, upgrading the account **in place**:
+/// the user id and its `user_profiles` row (free-request count, any coins) are kept.
+/// No password: from v0.8.2 every email sign-in is by code. GoTrue emails the
+/// `email_change` code (8 digits, the "Change Email Address" template); the session
+/// stays anonymous until `verify_email_otp` confirms it.
+pub async fn add_email_to_anonymous(
     supabase_url: &str,
     anon_key: &str,
     access_token: &str,
     email: &str,
-    password: &str,
 ) -> Result<()> {
     let client = Client::new();
     let url = format!("{}/auth/v1/user", supabase_url);
@@ -950,27 +1036,11 @@ pub async fn sign_up_email(
         .header("apikey", anon_key)
         .header("Authorization", format!("Bearer {}", access_token))
         .header("Content-Type", "application/json")
-        .json(&serde_json::json!({ "email": email, "password": password }))
+        .json(&serde_json::json!({ "email": email }))
         .send()
         .await?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let msg = friendly_auth_error(resp).await;
-        let low = msg.to_lowercase();
-        // Repeat of an unverified sign-up: the first attempt already set this
-        // password on the anonymous user and queued the email-change OTP, so a
-        // second identical submit 422s on "password should be different from the
-        // old". The email is already pending and the code was already emailed —
-        // treat it as success so the UI advances to code entry instead of a
-        // dead-end error. (A genuinely new password would have been accepted.)
-        if low.contains("should be different") || low.contains("same password") {
-            return Ok(());
-        }
-        // The email belongs to a different, already-registered account.
-        if low.contains("already") && (low.contains("regist") || low.contains("exist")) {
-            bail!("This email already has an account — sign in instead.");
-        }
-        bail!("Sign-up failed ({}): {}", status, msg);
+        return Err(auth_error(resp).await.into());
     }
     Ok(())
 }
@@ -988,7 +1058,7 @@ pub async fn resend_signup_otp(
 ) -> Result<()> {
     let client = Client::new();
     let url = format!("{}/auth/v1/resend", supabase_url);
-    let mut last = String::from("resend failed");
+    let mut last: Option<AuthError> = None;
     for otp_type in ["email_change", "signup"] {
         let resp = client
             .post(&url)
@@ -1001,9 +1071,17 @@ pub async fn resend_signup_otp(
         if resp.status().is_success() {
             return Ok(());
         }
-        last = friendly_auth_error(resp).await;
+        let e = auth_error(resp).await;
+        // Too soon is the answer for every type; asking the next one only repeats it.
+        if e.ui_code() == Some("email_code_too_soon") {
+            return Err(e.into());
+        }
+        last = Some(e);
     }
-    bail!("Couldn't resend the code: {}", last)
+    match last {
+        Some(e) => Err(e.into()),
+        None => bail!("resend failed"),
+    }
 }
 
 /// Verify an email OTP. `otp_type` is one of `signup` / `email` / `email_change`
@@ -1027,51 +1105,7 @@ pub async fn verify_email_otp(
         .send()
         .await?;
     if !resp.status().is_success() {
-        bail!(
-            "OTP verification failed ({}): {}",
-            resp.status(),
-            friendly_auth_error(resp).await
-        );
-    }
-    let body: serde_json::Value = resp.json().await?;
-    parse_session(&body)
-}
-
-/// Convenience wrapper for the password-recovery OTP type.
-pub async fn verify_recovery_otp(
-    supabase_url: &str,
-    anon_key: &str,
-    email: &str,
-    token: &str,
-) -> Result<SupabaseSession> {
-    verify_email_otp(supabase_url, anon_key, email, token, "recovery").await
-}
-
-/// Sign in with email + password. Returns a session.
-pub async fn sign_in_email(
-    supabase_url: &str,
-    anon_key: &str,
-    email: &str,
-    password: &str,
-) -> Result<SupabaseSession> {
-    let client = Client::new();
-    let url = format!("{}/auth/v1/token?grant_type=password", supabase_url);
-    let resp = client
-        .post(&url)
-        .header("apikey", anon_key)
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({ "email": email, "password": password }))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        let msg = friendly_auth_error(resp).await;
-        // Account exists but its email was never confirmed. Surface a recognizable
-        // marker so the caller can route to the verification screen + resend a code
-        // instead of dead-ending on a raw "Email not confirmed" error.
-        if msg.to_lowercase().contains("not confirmed") {
-            bail!("EMAIL_NOT_CONFIRMED: verify your email to finish signing in.");
-        }
-        bail!("{}", msg);
+        return Err(auth_error(resp).await.into());
     }
     let body: serde_json::Value = resp.json().await?;
     parse_session(&body)
@@ -1089,58 +1123,6 @@ pub async fn sign_out(supabase_url: &str, anon_key: &str, access_token: &str) ->
         .await?;
     if !resp.status().is_success() {
         bail!("Sign-out failed ({})", resp.status());
-    }
-    Ok(())
-}
-
-/// Send a password-reset email containing the recovery OTP.
-pub async fn request_password_reset(
-    supabase_url: &str,
-    anon_key: &str,
-    email: &str,
-) -> Result<()> {
-    let client = Client::new();
-    let url = format!("{}/auth/v1/recover", supabase_url);
-    let resp = client
-        .post(&url)
-        .header("apikey", anon_key)
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({ "email": email }))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!(
-            "Password-reset request failed ({}): {}",
-            resp.status(),
-            friendly_auth_error(resp).await
-        );
-    }
-    Ok(())
-}
-
-/// Change the password of the CURRENT session (signed-in user).
-pub async fn change_password(
-    supabase_url: &str,
-    anon_key: &str,
-    access_token: &str,
-    new_password: &str,
-) -> Result<()> {
-    let client = Client::new();
-    let url = format!("{}/auth/v1/user", supabase_url);
-    let resp = client
-        .put(&url)
-        .header("apikey", anon_key)
-        .header("Authorization", format!("Bearer {}", access_token))
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({ "password": new_password }))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!(
-            "Change password failed ({}): {}",
-            resp.status(),
-            friendly_auth_error(resp).await
-        );
     }
     Ok(())
 }
@@ -1308,6 +1290,28 @@ pub fn migrate_session_to_vault(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::classify_auth_error as c;
+
+    /// GoTrue's answers as production gives them (the otp_disabled one was read off
+    /// production on 2026-12-15; the rest are GoTrue's documented error codes).
+    #[test]
+    fn gotrue_failures_map_to_the_codes_the_panel_words() {
+        assert_eq!(c(403, "otp_expired", "Token has expired or is invalid"), Some("email_code_wrong"));
+        // An older server with no error_code still says it in the message.
+        assert_eq!(c(401, "", "Token has expired or is invalid"), Some("email_code_wrong"));
+        assert_eq!(c(429, "over_email_send_rate_limit", "Email rate limit exceeded"), Some("email_code_too_soon"));
+        assert_eq!(
+            c(429, "over_request_rate_limit", "For security purposes, you can only request this after 41 seconds."),
+            Some("email_code_too_soon")
+        );
+        assert_eq!(c(400, "email_address_invalid", "Email address \"x\" is invalid"), Some("email_invalid"));
+        assert_eq!(c(422, "email_exists", "A user with this email address has already been registered"), Some("email_taken"));
+        // "No such account" is not an error the panel shows: send_sign_in_code turns it
+        // into the sign-up branch before anything is classified.
+        assert_eq!(c(422, "otp_disabled", "Signups not allowed for otp"), None);
+        assert_eq!(c(500, "unexpected_failure", "Error sending magic link email"), None);
+    }
+
     #[test]
     fn a_publishable_key_is_never_sent_as_a_bearer() {
         use super::postgrest_bearer;

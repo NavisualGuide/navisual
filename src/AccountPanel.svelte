@@ -5,12 +5,12 @@
   // account_changed listener write it too); form fields and busy flags are
   // local — nothing outside this panel ever needs them.
   import { invoke } from "@tauri-apps/api/core";
-  import { openUrl } from "@tauri-apps/plugin-opener";
   import { account } from "./lib/account.svelte";
   import { billing } from "./lib/billing.svelte";
   import PromoOffer from "./PromoOffer.svelte";
   import BillingPanel from "./BillingPanel.svelte";
   import { t } from "./lib/i18n.svelte";
+  import type { MessageKey } from "./locales/en";
 
   let {
     provider,
@@ -38,7 +38,7 @@
    * avoid. On `signin` the form sits above billing, so the old bounce is now just
    * scrolling up.
    *
-   * Hidden mid-flow (signup / verify_signup / forgot / verify_reset): a checkout
+   * Hidden mid-flow (verify_code): a checkout
    * button under an OTP field is a trap, since checkout needs a signed-in account
    * and would either fail or hijack the verification. Deliberately an INCLUSION
    * list — a future view added here shows no billing until it is listed, which is
@@ -47,118 +47,79 @@
   const showBilling = $derived(account.view === "account" || account.view === "signin");
 
   let acctEmail = $state("");
-  // 6 was the floor for both this UI and GoTrue's default, which is thin for an
-  // account carrying a coin balance. 8 is the usual modern minimum (NIST 800-63B);
-  // raising it here only tightens things, since the server minimum is a floor and
-  // this app is its only client. The complements are server-side and live in the
-  // Supabase dashboard: raise GoTrue's own minimum to match, and turn on leaked-
-  // password protection, which checks Have I Been Pwned WITHOUT the app ever
-  // talking to a third party itself.
-  const MIN_PASSWORD = 8;
-  let acctPassword = $state("");
-  let acctCode = $state(""); // 6-digit OTP
-  let acctNewPassword = $state("");
-  // Proof you are the account holder, not just someone at an unlocked machine.
-  // The backend verifies it against GoTrue; this field only collects it.
-  let acctCurrentPassword = $state("");
+  let acctCode = $state(""); // the emailed code: 6 digits for a sign-in, 8 for a sign-up
+  // What the code was sent for, as the backend decided: an email with an account gets
+  // a sign-in code; one without is added to this anonymous user in place.
+  let codeKind = $state<"sign_in" | "sign_up">("sign_in");
   let acctBusy = $state(false);
-  let showChangePw = $state(false);
   let showDeleteConfirm = $state(false);
 
   function resetAcctFields() {
-    acctPassword = "";
     acctCode = "";
-    acctNewPassword = "";
     account.error = "";
     account.notice = "";
   }
 
-  // Add an email + password to the current anonymous account (in-place upgrade),
-  // then move to the OTP-entry step.
-  async function acctSignUp() {
+  // The backend answers a failure it can name with a stable code (server.rs
+  // `classify_auth_error`); anything else is GoTrue's own words, shown as they are.
+  const AUTH_ERRORS: Record<string, MessageKey> = {
+    email_code_wrong: "acct.err.codeWrong",
+    email_code_too_soon: "acct.err.tooSoon",
+    email_invalid: "acct.err.emailInvalid",
+    email_google_only: "acct.err.googleOnly",
+    already_signed_in: "acct.err.alreadySignedIn",
+  };
+  function authError(e: unknown): string {
+    const raw = String(e);
+    const key = AUTH_ERRORS[raw];
+    return key ? t(key) : raw;
+  }
+
+  // One box for both cases: the backend finds out whether this email has an account.
+  async function acctSendCode() {
     if (acctBusy) return;
     account.error = ""; account.notice = "";
-    if (!acctEmail.trim() || acctPassword.length < MIN_PASSWORD) {
-      account.error = t("acct.msg.needEmailPassword", { n: MIN_PASSWORD });
-      return;
-    }
+    const email = acctEmail.trim();
+    if (!email) { account.error = t("acct.msg.needEmail"); return; }
     acctBusy = true;
     try {
-      await invoke("sign_up_email", { email: acctEmail.trim(), password: acctPassword });
-      account.notice = t("acct.msg.codeSent", { email: acctEmail.trim() });
-      account.view = "verify_signup";
+      codeKind = await invoke<"sign_in" | "sign_up">("send_email_code", { email });
+      acctCode = "";
+      account.notice = t(codeKind === "sign_in" ? "acct.msg.signInCodeSent" : "acct.msg.signUpCodeSent", { email });
+      account.view = "verify_code";
     } catch (e) {
-      const msg = String(e);
-      if (/sign in instead/i.test(msg)) {
-        // Email already belongs to a confirmed account — route to sign-in (email stays prefilled).
-        account.view = "signin";
-        account.notice = t("acct.msg.alreadyRegistered");
-      } else {
-        account.error = msg;
-      }
+      account.error = authError(e);
     } finally {
       acctBusy = false;
     }
   }
 
-  // Resend a fresh sign-up code (used by "Resend code" and the unverified-login path).
   async function acctResend() {
     if (acctBusy) return;
     account.error = ""; account.notice = "";
-    if (!acctEmail.trim()) { account.error = t("acct.msg.needEmail"); return; }
     acctBusy = true;
     try {
-      await invoke("resend_email_otp", { email: acctEmail.trim() });
+      await invoke("resend_email_code", { email: acctEmail.trim(), kind: codeKind });
       account.notice = t("acct.msg.newCodeSent", { email: acctEmail.trim() });
-      account.view = "verify_signup";
     } catch (e) {
-      account.error = String(e);
+      account.error = authError(e);
     } finally {
       acctBusy = false;
     }
   }
 
-  async function acctVerifySignup() {
+  async function acctVerify() {
     if (acctBusy) return;
     account.error = "";
     if (acctCode.trim().length < 6) { account.error = t("acct.msg.needCode"); return; }
     acctBusy = true;
     try {
-      await invoke("verify_email_otp", { email: acctEmail.trim(), token: acctCode.trim() });
+      await invoke("verify_email_code", { email: acctEmail.trim(), token: acctCode.trim(), kind: codeKind });
       resetAcctFields();
-      await account.load(true); // flow complete → leave the verify page for "account"
+      await account.load(true); // flow complete → leave the code page for "account"
       await onRefreshBalance();
     } catch (e) {
-      account.error = String(e);
-    } finally {
-      acctBusy = false;
-    }
-  }
-
-  async function acctSignIn() {
-    if (acctBusy) return;
-    account.error = ""; account.notice = "";
-    if (!acctEmail.trim() || !acctPassword) { account.error = t("acct.msg.needBoth"); return; }
-    acctBusy = true;
-    try {
-      await invoke("sign_in_email", { email: acctEmail.trim(), password: acctPassword });
-      resetAcctFields();
-      await account.load(); // → "account"
-      await onRefreshBalance();
-    } catch (e) {
-      const msg = String(e);
-      if (/EMAIL_NOT_CONFIRMED/i.test(msg)) {
-        // Account exists but its email was never verified → finish verification.
-        account.view = "verify_signup";
-        try {
-          await invoke("resend_email_otp", { email: acctEmail.trim() });
-          account.notice = t("acct.msg.unverifiedResent", { email: acctEmail.trim() });
-        } catch {
-          account.notice = t("acct.msg.unverified", { email: acctEmail.trim() });
-        }
-      } else {
-        account.error = msg;
-      }
+      account.error = authError(e);
     } finally {
       acctBusy = false;
     }
@@ -173,75 +134,10 @@
       acctEmail = "";
       resetAcctFields();
       account.view = "signin";
-      showChangePw = false;
       showDeleteConfirm = false;
       await account.load();
       await onRefreshBalance(); // re-derives billing.tier from the fresh anon session's real tier ('free')
       onSignedOut();
-    } catch (e) {
-      account.error = String(e);
-    } finally {
-      acctBusy = false;
-    }
-  }
-
-  async function acctForgot() {
-    if (acctBusy) return;
-    account.error = ""; account.notice = "";
-    if (!acctEmail.trim()) { account.error = t("acct.msg.needAccountEmail"); return; }
-    acctBusy = true;
-    try {
-      await invoke("request_password_reset", { email: acctEmail.trim() });
-      account.notice = t("acct.msg.resetSent", { email: acctEmail.trim() });
-      account.view = "verify_reset";
-    } catch (e) {
-      account.error = String(e);
-    } finally {
-      acctBusy = false;
-    }
-  }
-
-  async function acctVerifyReset() {
-    if (acctBusy) return;
-    account.error = "";
-    if (acctCode.trim().length < 6 || acctNewPassword.length < MIN_PASSWORD) {
-      account.error = t("acct.msg.needCodeAndPassword", { n: MIN_PASSWORD });
-      return;
-    }
-    acctBusy = true;
-    try {
-      await invoke("verify_password_reset", {
-        email: acctEmail.trim(),
-        token: acctCode.trim(),
-        newPassword: acctNewPassword,
-      });
-      resetAcctFields();
-      await account.load(true); // reset complete → leave the verify page for "account"
-      await onRefreshBalance();
-    } catch (e) {
-      account.error = String(e);
-    } finally {
-      acctBusy = false;
-    }
-  }
-
-  async function acctChangePassword() {
-    if (acctBusy) return;
-    account.error = ""; account.notice = "";
-    if (acctNewPassword.length < MIN_PASSWORD) {
-      account.error = t("acct.msg.passwordTooShort", { n: MIN_PASSWORD });
-      return;
-    }
-    acctBusy = true;
-    try {
-      await invoke("change_password", {
-        currentPassword: acctCurrentPassword,
-        newPassword: acctNewPassword,
-      });
-      acctNewPassword = "";
-      acctCurrentPassword = "";
-      showChangePw = false;
-      account.notice = t("acct.msg.passwordChanged");
     } catch (e) {
       account.error = String(e);
     } finally {
@@ -258,7 +154,6 @@
       acctEmail = "";
       resetAcctFields();
       showDeleteConfirm = false;
-      showChangePw = false;
       account.view = "signin";
       await account.load();
       await onRefreshBalance();
@@ -323,26 +218,17 @@
        renders nothing when no campaign is live or the user is already signed in, so
        there is no condition to keep in sync here. -->
   <PromoOffer />
+  <!-- One box for signing in and signing up (v0.8.2): there is no password, so the
+       two differ only in what the backend does, and it finds that out itself. -->
   <p class="setting-hint">{t("acct.signInBlurb")}</p>
   <div class="setting-group">
     <label class="setting-label" for="acct-email">{t("common.email")}</label>
-    <input id="acct-email" class="setting-input" type="email" autocomplete="username" bind:value={acctEmail} placeholder={t("common.emailPlaceholder")} />
-  </div>
-  <div class="setting-group">
-    <label class="setting-label" for="acct-pw">{t("common.password")}</label>
-    <input id="acct-pw" class="setting-input" type="password" autocomplete="current-password" bind:value={acctPassword} placeholder={t("acct.passwordPlaceholder")} />
+    <input id="acct-email" class="setting-input" type="email" autocomplete="email" bind:value={acctEmail}
+      placeholder={t("common.emailPlaceholder")} onkeydown={(e) => { if (e.key === "Enter") acctSendCode(); }} />
   </div>
   <div class="setting-group" style="margin-top: 10px;">
-    <button class="btn-primary" onclick={acctSignIn} disabled={acctBusy}>{acctBusy ? t("acct.signingIn") : t("acct.signIn")}</button>
+    <button class="btn-primary" onclick={acctSendCode} disabled={acctBusy}>{acctBusy ? t("acct.sendingCode") : t("acct.sendCode")}</button>
   </div>
-  <div class="acct-links">
-    <button class="legal-link" onclick={() => { resetAcctFields(); account.view = "signup"; }}>{t("acct.createAccount")}</button>
-    <button class="legal-link" onclick={() => { resetAcctFields(); account.view = "forgot"; }}>{t("acct.forgotPassword")}</button>
-  </div>
-  <p class="setting-hint" style="margin-top: 8px;">
-    {t("acct.neverVerified")}
-    <button class="legal-link" onclick={acctResend} disabled={acctBusy}>{t("acct.resendVerification")}</button>
-  </p>
   <!-- An "or", not a bare rule. This button is a second way to do the thing
        above it, but a plain separator detached it from the sign-in block and
        glued it to the Billing heading below — which has its own separator, so
@@ -364,64 +250,21 @@
     </p>
   {/if}
 
-{:else if account.view === "signup"}
-  <PromoOffer />
-  <p class="setting-hint">{t("acct.signUpBlurb")}</p>
-  <div class="setting-group">
-    <label class="setting-label" for="acct-email-up">{t("common.email")}</label>
-    <input id="acct-email-up" class="setting-input" type="email" autocomplete="username" bind:value={acctEmail} placeholder={t("common.emailPlaceholder")} />
-  </div>
-  <div class="setting-group">
-    <label class="setting-label" for="acct-pw-up">{t("common.password")}</label>
-    <input id="acct-pw-up" class="setting-input" type="password" autocomplete="new-password" bind:value={acctPassword} placeholder={t("acct.minChars", { n: MIN_PASSWORD })} />
-  </div>
-  <div class="setting-group" style="margin-top: 10px;">
-    <button class="btn-primary" onclick={acctSignUp} disabled={acctBusy}>{acctBusy ? t("acct.sendingCode") : t("acct.createAccount")}</button>
-  </div>
-  <div class="acct-links">
-    <button class="legal-link" onclick={() => { resetAcctFields(); account.view = "signin"; }}>{t("acct.haveAccount")}</button>
-  </div>
-
-{:else if account.view === "verify_signup"}
+{:else if account.view === "verify_code"}
   <div class="setting-group">
     <label class="setting-label" for="acct-code">{t("acct.verificationCode")}</label>
-    <input id="acct-code" class="setting-input" inputmode="numeric" maxlength="10" bind:value={acctCode} placeholder={t("acct.codeFromEmail")} />
+    <!-- maxlength 10: a sign-in code is 6 digits and a sign-up (email_change) code 8. -->
+    <input id="acct-code" class="setting-input" inputmode="numeric" autocomplete="one-time-code" maxlength="10"
+      bind:value={acctCode} placeholder={t("acct.codeFromEmail")} onkeydown={(e) => { if (e.key === "Enter") acctVerify(); }} />
   </div>
   <div class="setting-group" style="margin-top: 10px;">
-    <button class="btn-primary" onclick={acctVerifySignup} disabled={acctBusy}>{acctBusy ? t("acct.verifying") : t("acct.verifyFinish")}</button>
+    <button class="btn-primary" onclick={acctVerify} disabled={acctBusy}>
+      {acctBusy ? t("acct.verifying") : codeKind === "sign_in" ? t("acct.signIn") : t("acct.verifyFinish")}
+    </button>
   </div>
   <div class="acct-links">
     <button class="legal-link" onclick={acctResend} disabled={acctBusy}>{t("acct.resendCode")}</button>
-    <button class="legal-link" onclick={() => { resetAcctFields(); account.view = "signin"; }}>{t("common.cancel")}</button>
-  </div>
-
-{:else if account.view === "forgot"}
-  <p class="setting-hint">{t("acct.forgotBlurb")}</p>
-  <div class="setting-group">
-    <label class="setting-label" for="acct-email-fp">{t("common.email")}</label>
-    <input id="acct-email-fp" class="setting-input" type="email" autocomplete="username" bind:value={acctEmail} placeholder={t("common.emailPlaceholder")} />
-  </div>
-  <div class="setting-group" style="margin-top: 10px;">
-    <button class="btn-primary" onclick={acctForgot} disabled={acctBusy}>{acctBusy ? t("acct.sending") : t("acct.sendResetCode")}</button>
-  </div>
-  <div class="acct-links">
-    <button class="legal-link" onclick={() => { resetAcctFields(); account.view = "signin"; }}>{t("acct.backToSignIn")}</button>
-  </div>
-
-{:else if account.view === "verify_reset"}
-  <div class="setting-group">
-    <label class="setting-label" for="acct-code-r">{t("acct.resetCode")}</label>
-    <input id="acct-code-r" class="setting-input" inputmode="numeric" maxlength="10" bind:value={acctCode} placeholder={t("acct.codeFromEmail")} />
-  </div>
-  <div class="setting-group">
-    <label class="setting-label" for="acct-newpw-r">{t("acct.newPassword")}</label>
-    <input id="acct-newpw-r" class="setting-input" type="password" autocomplete="new-password" bind:value={acctNewPassword} placeholder={t("acct.minChars", { n: MIN_PASSWORD })} />
-  </div>
-  <div class="setting-group" style="margin-top: 10px;">
-    <button class="btn-primary" onclick={acctVerifyReset} disabled={acctBusy}>{acctBusy ? t("acct.saving") : t("acct.setNewPassword")}</button>
-  </div>
-  <div class="acct-links">
-    <button class="legal-link" onclick={() => { resetAcctFields(); account.view = "signin"; }}>{t("common.cancel")}</button>
+    <button class="legal-link" onclick={() => { resetAcctFields(); account.view = "signin"; }}>{t("acct.otherEmail")}</button>
   </div>
 {/if}
 
@@ -436,38 +279,6 @@
        action stays the floor of the page. Before the 2026-09-06 merge these were
        the end of the tab; appending billing under them buried "Delete account"
        mid-page, directly above a Buy button. -->
-  {#if account.showChangePw}
-    {#if !showChangePw}
-      <div class="setting-group" style="margin-top: 12px;">
-        <button class="btn-ghost" onclick={() => { showChangePw = true; account.error = ""; account.notice = ""; }}>{t("acct.changePassword")}</button>
-      </div>
-    {:else}
-      <div class="setting-group" style="margin-top: 12px;">
-        <!-- Proving you know the current one is what stops someone at an unlocked
-             machine taking the account. Only shown when there IS one to prove:
-             a Google account setting its first Navisual password has none, and
-             the backend applies the same rule rather than trusting this form. -->
-        {#if account.hasPassword}
-          <label class="setting-label" for="acct-curpw">{t("acct.currentPassword")}</label>
-          <input id="acct-curpw" class="setting-input" type="password" autocomplete="current-password"
-            bind:value={acctCurrentPassword} placeholder={t("acct.currentPasswordPlaceholder")} />
-        {/if}
-        <label class="setting-label" for="acct-newpw" style="margin-top:8px;">{t("acct.newPassword")}</label>
-        <input id="acct-newpw" class="setting-input" type="password" autocomplete="new-password"
-          bind:value={acctNewPassword} placeholder={t("acct.minChars", { n: MIN_PASSWORD })} />
-        <div style="display:flex; gap:8px; margin-top:8px;">
-          <button class="btn-primary" onclick={acctChangePassword} disabled={acctBusy}>{acctBusy ? t("acct.saving") : t("acct.savePassword")}</button>
-          <button class="btn-ghost" onclick={() => { showChangePw = false; acctNewPassword = ""; acctCurrentPassword = ""; }}>{t("common.cancel")}</button>
-        </div>
-      </div>
-    {/if}
-  {:else if account.isGoogle}
-    <p class="setting-hint" style="margin-top: 12px;">
-      {t("acct.googleManaged")}
-      <button class="legal-link" onclick={() => openUrl("https://myaccount.google.com/security")}>myaccount.google.com</button>.
-    </p>
-  {/if}
-
   <div class="setting-group" style="margin-top: 12px;">
     <button class="btn-ghost" onclick={acctSignOut} disabled={acctBusy}>{t("acct.signOut")}</button>
   </div>

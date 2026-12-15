@@ -9914,84 +9914,134 @@ fn emit_account_changed(app: &tauri::AppHandle) {
         .map(|w| w.emit("account_changed", ()));
 }
 
-/// Upgrade the current anonymous account in place by adding an email + password.
-/// Triggers a confirmation email with the 6-digit OTP; the session stays
-/// anonymous until `verify_email_otp` confirms it.
+/// A failed auth call as the panel receives it: the stable code it translates
+/// (`email_code_wrong`, `email_code_too_soon`, ...) when GoTrue's answer has one,
+/// otherwise GoTrue's own words.
+fn auth_err(e: anyhow::Error) -> String {
+    match e.downcast_ref::<server::AuthError>().and_then(|a| a.ui_code()) {
+        Some(code) => code.to_string(),
+        None => e.to_string(),
+    }
+}
+
+/// Email sign-in, one box for both cases (v0.8.2; there is no password any more).
+/// An email that has an account gets a sign-in code. One that does not is added to
+/// the current anonymous user in place -- the old sign-up, minus the password -- so
+/// the free-request count and anything else on that user stay. Returns which it was,
+/// `"sign_in"` or `"sign_up"`, for `verify_email_code` and `resend_email_code`.
+///
+/// An account made on the website (a code sign-up there, no anonymous user behind it)
+/// signs in here by the first branch; that is what lets the site offer sign-up at all.
 #[tauri::command]
-async fn sign_up_email(
+async fn send_email_code(state: State<'_, AppState>, email: String) -> Result<String, String> {
+    let email = email.trim().to_string();
+    if email.is_empty() || !email.contains('@') {
+        return Err("email_invalid".to_string());
+    }
+    let (url, key) = managed_url_key(&state).await?;
+    if server::send_sign_in_code(&url, &key, &email).await.map_err(auth_err)? {
+        log::info!("[auth] email code sent: sign_in");
+        return Ok("sign_in".to_string());
+    }
+    let (url, key, token) = managed_auth_ctx(&state).await?;
+    // The in-place upgrade writes the email onto whoever the session is. Only ever
+    // an anonymous user: on a signed-in account the same call would change its email.
+    let info = server::get_account_info(&url, &key, &token)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !info.is_anonymous {
+        log::warn!("[auth] email code refused: session is already an account");
+        return Err("already_signed_in".to_string());
+    }
+    match server::add_email_to_anonymous(&url, &key, &token, &email).await {
+        Ok(()) => {
+            log::info!("[auth] email code sent: sign_up");
+            Ok("sign_up".to_string())
+        }
+        Err(e) => {
+            let code = auth_err(e);
+            // GoTrue found no email account a moment ago, yet the address is taken:
+            // it belongs to an account that signs in with Google only.
+            let code = if code == "email_taken" { "email_google_only".to_string() } else { code };
+            log::warn!("[auth] email code not sent (sign_up): {}", code);
+            Err(code)
+        }
+    }
+}
+
+/// A fresh code for the same email and the same kind (the previous one is voided).
+#[tauri::command]
+async fn resend_email_code(
     state: State<'_, AppState>,
     email: String,
-    password: String,
+    kind: String,
 ) -> Result<(), String> {
+    let email = email.trim().to_string();
+    if kind == "sign_in" {
+        let (url, key) = managed_url_key(&state).await?;
+        return match server::send_sign_in_code(&url, &key, &email).await.map_err(auth_err)? {
+            true => Ok(()),
+            // The account went away between the two sends (deleted elsewhere).
+            false => Err("email_code_wrong".to_string()),
+        };
+    }
     let (url, key, token) = managed_auth_ctx(&state).await?;
-    server::sign_up_email(&url, &key, &token, email.trim(), &password)
+    server::resend_signup_otp(&url, &key, &token, &email)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(auth_err)
 }
 
-/// Resend the sign-up verification code (a fresh OTP; the previous one is voided).
-/// Used by the "Resend code" action and the unverified-login recovery path.
+/// Check the emailed code and adopt the session it returns. GoTrue's OTP `type`
+/// differs by flow and, historically, by version, so each kind tries its candidates
+/// in order (a failed verify does not consume the token):
+/// - `sign_in`: `email` (the Magic Link template's code), then `magiclink`, then
+///   `signup` (an account made on the website whose email was never confirmed gets
+///   the Confirm signup letter instead).
+/// - `sign_up`: `email_change` first -- the anonymous-to-email upgrade fires GoTrue's
+///   email-change flow (validated live 2026-06-19) -- then `signup` and `email`.
 #[tauri::command]
-async fn resend_email_otp(state: State<'_, AppState>, email: String) -> Result<(), String> {
-    let (url, key, token) = managed_auth_ctx(&state).await?;
-    server::resend_signup_otp(&url, &key, &token, email.trim())
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// Confirm a sign-up OTP. GoTrue's OTP `type` for an anonymous→email upgrade
-/// varies by version, so try the candidates in order (a failed verify does not
-/// consume the token). On success the (same-id) account is confirmed.
-///
-/// `email_change` is tried FIRST: live testing (2026-06-19) confirmed the
-/// anonymous→email upgrade fires GoTrue's email-change flow (the confirmation
-/// email is titled "Confirm Change of Email"), so its OTP type is `email_change`,
-/// not `signup`. The others remain as version fallbacks.
-#[tauri::command]
-async fn verify_email_otp(
+async fn verify_email_code(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
     email: String,
     token: String,
+    kind: String,
 ) -> Result<(), String> {
     let (url, key) = managed_url_key(&state).await?;
     let email = email.trim();
     let token = token.trim();
+    let types: [&str; 3] = if kind == "sign_in" {
+        ["email", "magiclink", "signup"]
+    } else {
+        ["email_change", "signup", "email"]
+    };
+    let mut codes: Vec<String> = Vec::new();
     let mut diags: Vec<String> = Vec::new();
-    for otp_type in ["email_change", "signup", "email"] {
+    for otp_type in types {
         match server::verify_email_otp(&url, &key, email, token, otp_type).await {
             Ok(session) => {
                 server::save_session(&state.supabase_session_path, &session);
                 save_app_session(&state, session).await;
                 emit_account_changed(&app);
+                log::info!("[auth] email code verified: {} (type {})", kind, otp_type);
                 return Ok(());
             }
-            Err(e) => diags.push(format!("{}={}", otp_type, e)),
+            Err(e) => {
+                diags.push(format!("{}={}", otp_type, e));
+                codes.push(auth_err(e));
+            }
         }
     }
-    // Surface the per-type breakdown: identical messages across all three ⇒ the
-    // token isn't stored for ANY type (stale/superseded/expired code), whereas a
-    // single differing message points at a type/flow mismatch.
-    log::warn!("[verify_email_otp] all types failed: {}", diags.join(" | "));
-    Err(format!("Verification failed — {}", diags.join("  |  ")))
-}
-
-/// Sign in with an existing email + password.
-#[tauri::command]
-async fn sign_in_email(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle,
-    email: String,
-    password: String,
-) -> Result<(), String> {
-    let (url, key) = managed_url_key(&state).await?;
-    let session = server::sign_in_email(&url, &key, email.trim(), &password)
-        .await
-        .map_err(|e| e.to_string())?;
-    server::save_session(&state.supabase_session_path, &session);
-    save_app_session(&state, session).await;
-    emit_account_changed(&app);
-    Ok(())
+    // Identical messages across all types mean the token is not stored for any of
+    // them (mistyped, superseded or expired); a differing one points at a flow mismatch.
+    log::warn!("[auth] email code not verified ({}): {}", kind, diags.join(" | "));
+    if codes.iter().any(|c| c == "email_code_too_soon") {
+        return Err("email_code_too_soon".to_string());
+    }
+    if codes.iter().all(|c| c == "email_code_wrong") {
+        return Err("email_code_wrong".to_string());
+    }
+    Err(diags.join("  |  "))
 }
 
 /// Sign out: revoke the session server-side (best-effort), clear it locally, and
@@ -10011,86 +10061,6 @@ async fn sign_out(
         signed_in: true,
         free_remaining,
     })
-}
-
-/// Send a password-reset email containing the recovery OTP.
-#[tauri::command]
-async fn request_password_reset(state: State<'_, AppState>, email: String) -> Result<(), String> {
-    let (url, key) = managed_url_key(&state).await?;
-    server::request_password_reset(&url, &key, email.trim())
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// Verify the recovery OTP and set a new password (forgot-password flow).
-#[tauri::command]
-async fn verify_password_reset(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle,
-    email: String,
-    token: String,
-    new_password: String,
-) -> Result<(), String> {
-    let (url, key) = managed_url_key(&state).await?;
-    let session = server::verify_recovery_otp(&url, &key, email.trim(), token.trim())
-        .await
-        .map_err(|e| e.to_string())?;
-    server::change_password(&url, &key, &session.access_token, &new_password)
-        .await
-        .map_err(|e| e.to_string())?;
-    server::save_session(&state.supabase_session_path, &session);
-    save_app_session(&state, session).await;
-    emit_account_changed(&app);
-    Ok(())
-}
-
-/// Change the password of the signed-in account.
-///
-/// Requires the CURRENT password, verified against GoTrue before the change is
-/// sent. Without it, a bearer token alone was enough to set a new password --
-/// and since a stored refresh token mints bearer tokens on demand, whoever could
-/// read the session could take the account and lock the owner out. The tokens now
-/// live in the Credential Manager, which is the main fix; this closes the other
-/// half, where someone simply walks up to an unlocked machine.
-///
-/// The check is here rather than only in the UI because the UI is not a security
-/// boundary -- every Tauri command is callable from the page.
-///
-/// Google-only accounts have no password to verify: GoTrue owns their
-/// credentials, and `providers` says so. They are setting one for the first time,
-/// so `current_password` is accepted as empty for them and rejected for everyone
-/// else.
-#[tauri::command]
-async fn change_password(
-    state: State<'_, AppState>,
-    current_password: String,
-    new_password: String,
-) -> Result<(), String> {
-    let (url, key, token) = managed_auth_ctx(&state).await?;
-
-    let info = server::get_account_info(&url, &key, &token)
-        .await
-        .map_err(|e| e.to_string())?;
-    let has_password = info.providers.iter().any(|p| p == "email");
-
-    if has_password {
-        let email = info
-            .email
-            .clone()
-            .ok_or("This account has no email address to verify against.")?;
-        if current_password.is_empty() {
-            return Err("Enter your current password.".to_string());
-        }
-        // A sign-in is the verification. It mints a throwaway session that is
-        // deliberately NOT saved -- the live one keeps its own tokens.
-        server::sign_in_email(&url, &key, &email, &current_password)
-            .await
-            .map_err(|_| "Current password is incorrect.".to_string())?;
-    }
-
-    server::change_password(&url, &key, &token, &new_password)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 /// Current account email + anonymous flag, for the Account UI.
@@ -10361,7 +10331,7 @@ async fn submit_feedback(
     //
     // All of it lives here rather than in App.svelte because the UI is not a
     // security boundary -- every Tauri command is callable from the page, which
-    // is the same reasoning that moved the change_password check server-side in
+    // is the same reasoning that moved the (since removed) change_password check server-side in
     // v0.7.26. A frontend that forgets the toggle, or a page that calls this
     // command directly, still cannot send more than the user allowed.
     let (training_enabled, log_request_text, ai_local) = {
@@ -10686,14 +10656,10 @@ pub fn run() {
             start_google_oauth,
             cancel_google_oauth,
             create_checkout,
-            sign_up_email,
-            resend_email_otp,
-            verify_email_otp,
-            sign_in_email,
+            send_email_code,
+            resend_email_code,
+            verify_email_code,
             sign_out,
-            request_password_reset,
-            verify_password_reset,
-            change_password,
             get_account_info,
             delete_account,
             submit_feedback,
