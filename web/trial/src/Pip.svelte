@@ -32,6 +32,42 @@
     hasBox = !!(zoom && f && s && drawZoom(zoom, f, s.target_bbox));
   });
 
+  // A dwell starts only when the user moves the mouse onto Next: never because the pointer was
+  // already resting there when a step came in, nor because the layout moved Next under a still
+  // pointer (founder, 2026-12-15). `armed` drops with every new step and comes back once the
+  // mouse moves somewhere else in this window, or comes into it from outside.
+  let nextBtn: HTMLButtonElement | undefined = $state();
+  let armed = false;
+
+  $effect(() => {
+    void trial.shown;
+    void trial.idx;
+    void trial.busy;
+    stopDwell();
+    armed = false;
+  });
+
+  $effect(() => {
+    const btn = nextBtn;
+    const doc = btn?.ownerDocument;
+    if (!btn || !doc) return;
+    const onMove = (e: PointerEvent) => {
+      // A pointer event the browser makes up after a layout change has no movement.
+      if (!e.movementX && !e.movementY) return;
+      if (!btn.contains(e.target as Node)) armed = true;
+      else if (armed && !dwelling) startDwell();
+    };
+    const onOver = (e: PointerEvent) => {
+      if (e.relatedTarget === null) armed = true;
+    };
+    doc.addEventListener('pointermove', onMove);
+    doc.addEventListener('pointerover', onOver);
+    return () => {
+      doc.removeEventListener('pointermove', onMove);
+      doc.removeEventListener('pointerover', onOver);
+    };
+  });
+
   function startDwell() {
     if (trial.busy || !step) return;
     dwelling = true;
@@ -124,8 +160,8 @@
         </section>
 
         <div class="actions">
-          <button class="action next" class:dwell={dwelling} disabled={trial.busy || !step}
-            onclick={() => { stopDwell(); next(); }} onpointerenter={startDwell} onpointerleave={stopDwell}>{t('next')}</button>
+          <button class="action next" class:dwell={dwelling} disabled={trial.busy || !step} bind:this={nextBtn}
+            onclick={() => { stopDwell(); next(); }} onpointerleave={stopDwell}>{t('next')}</button>
           <button class="action icon" disabled={!step} onclick={speakAgain} title={t('speak')} aria-label={t('speak')}>🔊</button>
         </div>
         <p class="hint">{t('dwellHint')}</p>

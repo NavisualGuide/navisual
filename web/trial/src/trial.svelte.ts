@@ -51,6 +51,9 @@ export const trial = $state({
   shot: '',
   /** Bumped on every new step so the window redraws its zoom picture. */
   shown: 0,
+  /** Start found this browser cannot do it after all (no floating window, or no screen share):
+   * the page then shows the browsers that can, as for one turned away at once. */
+  unsupported: false,
 });
 
 let core: PromptCore | null = null;
@@ -69,6 +72,9 @@ export const shotUrl = () => trial.shot;
 export const currentStep = (): Step | undefined => trial.steps[trial.idx];
 
 export function supported(): boolean {
+  // A browser built into another app (Electron: VS Code's, seen 2026-12-15) can have both and use
+  // neither: its screen share fails unless the app wires it up, which none we know of does.
+  if (/\bElectron\//.test(navigator.userAgent)) return false;
   return 'documentPictureInPicture' in window && !!navigator.mediaDevices?.getDisplayMedia;
 }
 
@@ -92,8 +98,15 @@ export async function start(turnstileToken: string | null): Promise<void> {
       trial.notice = errorText(e);
       if (e instanceof RelayError && e.code === 'web_trial_exhausted') end();
     });
-  await openWindow();
+  if (!(await openWindow())) {
+    trial.unsupported = true;
+    return;
+  }
   await share();
+  if (trial.unsupported) {
+    pipWin?.close();
+    return;
+  }
   trial.phase = trial.phase === 'ended' ? 'ended' : 'running';
   await checked;
   await preload();
@@ -161,7 +174,16 @@ export async function share(): Promise<boolean> {
     const s = await shareScreen(video);
     stream = s.stream;
     trial.surface = s.surface;
-  } catch {
+  } catch (e) {
+    // NotAllowedError is a choice: the picker cancelled, or permission refused. Anything else
+    // (NotSupportedError, a TypeError) is a browser that cannot share at all.
+    const name = e instanceof Error ? e.name : '';
+    if (name && name !== 'NotAllowedError' && name !== 'AbortError') {
+      console.warn('[trial] screen share unavailable:', name);
+      trial.unsupported = true;
+      trial.notice = t('shareUnsupported');
+      return false;
+    }
     trial.notice = t('shareFailed');
     return false;
   }

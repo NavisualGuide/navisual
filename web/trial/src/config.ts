@@ -18,7 +18,7 @@ export const MAX_H = 768;
 export const JPEG_Q = 0.75;
 
 // Shown before the relay answers; the relay's count (WEB_TRIAL_STEPS) is the one that holds.
-export const TRIAL_STEPS = 5;
+export const TRIAL_STEPS = 10;
 
 // The home page, not the installer: it carries the SmartScreen note and the rest.
 export const SITE = 'https://navisualguide.com';

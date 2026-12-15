@@ -103,9 +103,10 @@
   </table>
   {#if isMac}<p class="muted">{t('macNote')}</p>{/if}
 
-  {#if !ok}
+  {#if !ok || trial.unsupported}
+    <!-- Turned away at once, or found out at Start (trial.unsupported): the browsers that can. -->
     <section class="card">
-      <p class="notice">{onPhone ? t('onPhone') : `${t('unsupported')} ${t('watchDemo')}`}</p>
+      <p class="notice">{onPhone ? t('onPhone') : `${trial.unsupported && trial.notice ? trial.notice : t('unsupported')} ${t('watchDemo')}`}</p>
       <div class="demo">
         <iframe src={demoSrc} title="Navisual" loading="lazy" allowfullscreen
           allow="accelerometer; encrypted-media; gyroscope; picture-in-picture"></iframe>
