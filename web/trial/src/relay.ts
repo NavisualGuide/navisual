@@ -120,7 +120,9 @@ export function downloadClick(where: 'start' | 'window' | 'ended') {
 }
 
 /** One step request: the app's system prompt and tool, this turn's text, one screenshot. */
-export async function ask(core: PromptCore, userText: string, jpegBase64: string, kind: TrialKind): Promise<Answer> {
+/** What the step's picture was of (the share's displaySurface): the relay counts how many share
+ * only a window or a tab, whose pictures leave out the menus they open. */
+export async function ask(core: PromptCore, userText: string, jpegBase64: string, kind: TrialKind, surface: string): Promise<Answer> {
   const r = await post({
     model: 'managed',
     tier: 'speed',
@@ -137,7 +139,7 @@ export async function ask(core: PromptCore, userText: string, jpegBase64: string
     ],
     tools: [core.tool],
     tool_choice: { type: 'function', function: { name: 'navigate_step' } },
-  }, { 'X-Trial-Kind': kind });
+  }, { 'X-Trial-Kind': kind, 'X-Trial-Surface': surface });
   if (!r.ok) throw await refusal(r);
   const left = r.headers.get('X-Trial-Remaining');
   const model = r.headers.get('X-Model-Used') ?? '';

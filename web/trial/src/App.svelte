@@ -4,12 +4,32 @@
   import { onMount } from 'svelte';
   import { trial, start, openWindow, supported, preload } from './trial.svelte';
   import { t, lang, siteUrl, downloadLabel } from './i18n';
+  import { osName } from './os';
   import { FISH } from './fish';
   import { downloadClick } from './relay';
   import { TRIAL_STEPS, TURNSTILE_SITE_KEY } from './config';
 
   const ok = supported();
-  const isMac = /Mac/i.test(navigator.platform) || /Mac OS X/.test(navigator.userAgent);
+  const isMac = osName() === 'macOS';
+  // A phone or tablet cannot share its screen with a page at all; it gets the demo and the link.
+  const onPhone =
+    (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile === true ||
+    /Android|iPhone|iPad|Mobi/i.test(navigator.userAgent);
+  // The home page's demo: YouTube for English, the Chinese cut on Bilibili (YouTube is not reached
+  // from the mainland). Same videos as index.html and zh/index.html.
+  const demoSrc =
+    lang === 'zh'
+      ? 'https://player.bilibili.com/player.html?isOutside=true&bvid=BV11VkkzQEaZ&p=1&autoplay=0&danmaku=0&high_quality=1'
+      : 'https://www.youtube-nocookie.com/embed/_C-3g769eig?rel=0';
+  let copied = $state(false);
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(location.href.split('#')[0]);
+      copied = true;
+    } catch {
+      /* no clipboard: the address bar still has it */
+    }
+  }
   let token: string | null = $state(null);
   let starting = $state(false);
   let widget: HTMLDivElement | undefined = $state();
@@ -84,10 +104,27 @@
   {#if isMac}<p class="muted">{t('macNote')}</p>{/if}
 
   {#if !ok}
-    <p class="notice">{t('unsupported')}</p>
+    <section class="card">
+      <p class="notice">{onPhone ? t('onPhone') : `${t('unsupported')} ${t('watchDemo')}`}</p>
+      <div class="demo">
+        <iframe src={demoSrc} title="Navisual" loading="lazy" allowfullscreen
+          allow="accelerometer; encrypted-media; gyroscope; picture-in-picture"></iframe>
+      </div>
+      <button class="btn-ghost" onclick={copyLink}>{copied ? t('copied') : t('copyLink')}</button>
+    </section>
   {:else if trial.phase === 'start'}
     <section class="card">
       <p>{t('startHow')}</p>
+      <!-- Where "Entire screen" sits in the browser's own share box (drawn, not a screenshot:
+           Chrome and Edge word their tabs a little differently). -->
+      <div class="picker" aria-hidden="true">
+        <span class="picker-title">{t('pickerTitle')}</span>
+        <span class="tabs">
+          <span class="tab">{t('pickerTab')}</span>
+          <span class="tab">{t('pickerWindow')}</span>
+          <span class="tab on">{t('pickerScreen')} <em>{t('pickerBest')}</em></span>
+        </span>
+      </div>
       <p class="muted">{t('closeFirst')}</p>
       {#if needsCheck}<div class="check" bind:this={widget}></div>{/if}
       <button class="btn-primary cta" disabled={!ready || starting} onclick={onStart}>
@@ -207,6 +244,55 @@
   }
   .check {
     margin: 10px 0;
+  }
+  .picker {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin: 4px 0 12px;
+    font-size: 13.5px;
+  }
+  .picker-title {
+    color: var(--text-secondary);
+  }
+  .tabs {
+    display: inline-flex;
+    gap: 2px;
+    padding: 3px;
+    background: var(--surface-2);
+    border-radius: var(--r-sm);
+  }
+  .tab {
+    padding: 4px 12px;
+    border-radius: 6px;
+    color: var(--text-tertiary);
+  }
+  .tab.on {
+    color: var(--text-primary);
+    background: var(--surface-4);
+    box-shadow: 0 0 0 2px var(--accent-500);
+  }
+  .tab em {
+    font-style: normal;
+    font-size: 11.5px;
+    color: var(--accent-400);
+    margin-left: 4px;
+  }
+  .demo {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    margin: 10px 0 12px;
+    border-radius: var(--r-sm);
+    overflow: hidden;
+    background: var(--surface-0);
+  }
+  .demo iframe {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border: 0;
   }
   /* The site's .cta: a large pill. */
   .cta {

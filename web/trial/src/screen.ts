@@ -12,7 +12,7 @@ export interface Capture {
 }
 
 /** Ask the browser to share a screen. Throws when the user cancels. */
-export async function shareScreen(video: HTMLVideoElement): Promise<{ stream: MediaStream; wholeScreen: boolean }> {
+export async function shareScreen(video: HTMLVideoElement): Promise<{ stream: MediaStream; surface: string }> {
   const stream = await navigator.mediaDevices.getDisplayMedia({
     video: { displaySurface: 'monitor' },
     audio: false,
@@ -23,7 +23,8 @@ export async function shareScreen(video: HTMLVideoElement): Promise<{ stream: Me
   video.srcObject = stream;
   await video.play();
   const surface = stream.getVideoTracks()[0]?.getSettings().displaySurface;
-  return { stream, wholeScreen: surface === undefined || surface === 'monitor' };
+  // A browser that does not say is taken as a screen: nothing to warn about that we know of.
+  return { stream, surface: surface ?? 'monitor' };
 }
 
 /**

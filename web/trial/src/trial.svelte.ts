@@ -18,6 +18,8 @@ export const trial = $state({
   pipOpen: false,
   /** A screen is being shared. */
   sharing: false,
+  /** What is shared, as the browser says: 'monitor', 'window' or 'browser' (a tab). */
+  surface: 'monitor' as string,
   /** Steps this browser has left, as the relay last said. */
   remaining: TRIAL_STEPS as number,
   busy: false,
@@ -132,17 +134,12 @@ function copyStyles(doc: Document) {
 export async function share(): Promise<boolean> {
   if (stream) return true;
   try {
+    // A window or a tab is allowed (founder, 2026-12-14, after first refusing one): its picture
+    // leaves out the menus and lists that open from it (Word's Styles gallery, seen live), so the
+    // window says so for as long as it lasts and offers the entire screen instead.
     const s = await shareScreen(video);
-    if (!s.wholeScreen) {
-      // Only the entire screen (founder, 2026-12-14): a window's picture leaves out the menus
-      // and lists that open from it (Word's Styles gallery, seen live), and the AI then says they
-      // are not there. The browser's picker cannot hide windows and tabs, so refuse one here.
-      s.stream.getTracks().forEach((tr) => tr.stop());
-      video.srcObject = null;
-      trial.notice = t('notWholeScreen');
-      return false;
-    }
     stream = s.stream;
+    trial.surface = s.surface;
   } catch {
     trial.notice = t('shareFailed');
     return false;
@@ -165,6 +162,22 @@ export function stopSharing() {
   video.srcObject = null;
   trial.sharing = false;
   trial.notice = t('shareStopped');
+}
+
+/** Only a window or tab is shared: share again, on the user's click, so the screen can be picked.
+ * The old share is kept until the new one is chosen, so a cancelled picker leaves things as they
+ * were. */
+export async function shareWholeScreen() {
+  const old = stream;
+  stream = null;
+  if (await share()) {
+    old?.getTracks().forEach((tr) => tr.stop());
+  } else {
+    // Cancelled: the old share goes on (the picker threw before the video changed source).
+    stream = old;
+    trial.sharing = !!old;
+    if (old) trial.notice = '';
+  }
 }
 
 /** A new task typed in the window. */
@@ -220,7 +233,7 @@ async function run(userText: string, kind: TrialKind) {
     const shot = capture(video, pipWin);
     lastFrame = shot.frame;
     trial.shot = `data:image/jpeg;base64,${shot.jpegBase64}`;
-    const a = await ask(core!, userText, shot.jpegBase64, kind);
+    const a = await ask(core!, userText, shot.jpegBase64, kind, trial.surface);
     if (a.remaining !== null) trial.remaining = a.remaining;
     trial.summary = a.state_summary ?? trial.summary;
     trial.steps = a.steps;
