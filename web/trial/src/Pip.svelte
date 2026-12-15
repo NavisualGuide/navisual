@@ -3,7 +3,7 @@
   // picture, and the buttons. It lives in its own document, so focus, timers and events here
   // belong to that window. Laid out like the app's panel (src/App.svelte): titlebar with the
   // goldfish, the task box over the orange button, the step in a card, the action row.
-  import { trial, go, next, wrong, reply, share, shareWholeScreen, stopSharing, speakAgain, currentStep, frame, shotUrl } from './trial.svelte';
+  import { trial, go, next, wrong, reply, share, stopSharing, speakAgain, currentStep, frame, shotUrl } from './trial.svelte';
   import { downloadClick } from './relay';
   import { drawZoom } from './screen';
   import { t, siteUrl } from './i18n';
@@ -85,10 +85,6 @@
             <p class="idle">{t('idle')}</p>
           {/if}
           {#if trial.notice}<p class="warn">{trial.notice}</p>{/if}
-          {#if !trial.wholeScreen && !trial.busy}
-            <p class="warn">{t('notWholeScreen')}</p>
-            <button class="link" onclick={shareWholeScreen}>{t('shareWhole')}</button>
-          {/if}
 
           <canvas bind:this={zoom} width="720" height="400" class:hidden={!step || !hasBox || trial.busy || whole}></canvas>
           {#if whole && !trial.busy && shotUrl()}

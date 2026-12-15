@@ -18,7 +18,6 @@ export const trial = $state({
   pipOpen: false,
   /** A screen is being shared. */
   sharing: false,
-  wholeScreen: true,
   /** Steps this browser has left, as the relay last said. */
   remaining: TRIAL_STEPS as number,
   busy: false,
@@ -134,8 +133,16 @@ export async function share(): Promise<boolean> {
   if (stream) return true;
   try {
     const s = await shareScreen(video);
+    if (!s.wholeScreen) {
+      // Only the entire screen (founder, 2026-12-14): a window's picture leaves out the menus
+      // and lists that open from it (Word's Styles gallery, seen live), and the AI then says they
+      // are not there. The browser's picker cannot hide windows and tabs, so refuse one here.
+      s.stream.getTracks().forEach((tr) => tr.stop());
+      video.srcObject = null;
+      trial.notice = t('notWholeScreen');
+      return false;
+    }
     stream = s.stream;
-    trial.wholeScreen = s.wholeScreen;
   } catch {
     trial.notice = t('shareFailed');
     return false;
@@ -158,21 +165,6 @@ export function stopSharing() {
   video.srcObject = null;
   trial.sharing = false;
   trial.notice = t('shareStopped');
-}
-
-/** Only a window was shared: share again, on the user's click, so the screen can be picked. The old
- * share is kept until the new one is chosen, so a cancelled picker leaves things as they were. */
-export async function shareWholeScreen() {
-  const old = stream;
-  stream = null;
-  if (await share()) {
-    old?.getTracks().forEach((tr) => tr.stop());
-  } else {
-    // Cancelled: the window share goes on (share() left the video on it).
-    stream = old;
-    trial.sharing = !!old;
-    if (old) trial.notice = '';
-  }
 }
 
 /** A new task typed in the window. */
