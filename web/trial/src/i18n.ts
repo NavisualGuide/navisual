@@ -7,6 +7,7 @@
 // (CLAUDE.md rule 8; web-trial-plan.md 3.1): no model names, no percentages.
 
 import { SITE } from './config';
+import { osName } from './os';
 
 const en = {
   pageTitle: 'Navisual web trial',
@@ -39,6 +40,8 @@ const en = {
     'This browser cannot open the floating Navisual window the trial needs. Open this page in Chrome or Edge on a computer, or download the app.',
   macNote: 'The app is Windows-only for now.',
   download: 'Download the app (Windows)',
+  downloadMac: 'The Mac app is coming soon. About Navisual',
+  downloadOther: 'The app is for Windows for now. About Navisual',
   running: 'The trial is running in the floating Navisual window.',
   reopen: 'Open the Navisual window again',
   endedTitle: 'That was the trial',
@@ -105,6 +108,8 @@ const zh: Record<Key, string> = {
   unsupported: '这个浏览器打不开网页版 Navisual 需要的浮动窗口。请在电脑上用 Chrome 或 Edge 打开本页，或者直接下载正式版。',
   macNote: '正式版目前只有 Windows 版。',
   download: '下载正式版（Windows）',
+  downloadMac: 'Mac 版即将推出 · 了解 Navisual',
+  downloadOther: '正式版目前只有 Windows 版 · 了解 Navisual',
   running: '网页版 Navisual 已经在浮动窗口里打开了。',
   reopen: '重新打开网页版 Navisual',
   endedTitle: '试用结束了',
@@ -158,3 +163,10 @@ export function t(key: Key, vars: Record<string, string | number> = {}): string 
 }
 
 export const siteUrl = (path: string) => `${SITE}${lang === 'zh' ? '/zh' : ''}${path}`;
+
+/** The download link's words: on a Mac or anything else not Windows, that the app is not there yet
+ * (founder, 2026-12-14: a Mac user finished the trial and clicked a Windows download). */
+export const downloadLabel = (): string => {
+  const os = osName();
+  return t(os === 'Windows' || os === '' ? 'download' : os === 'macOS' ? 'downloadMac' : 'downloadOther');
+};

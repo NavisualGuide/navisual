@@ -3,7 +3,7 @@
   // Start, and the download. The steps themselves happen in the floating window (Pip.svelte).
   import { onMount } from 'svelte';
   import { trial, start, openWindow, supported, preload } from './trial.svelte';
-  import { t, lang, siteUrl } from './i18n';
+  import { t, lang, siteUrl, downloadLabel } from './i18n';
   import { FISH } from './fish';
   import { downloadClick } from './relay';
   import { TRIAL_STEPS, TURNSTILE_SITE_KEY } from './config';
@@ -108,7 +108,7 @@
     <!-- A new tab while a trial runs: leaving this page would close the floating window with it. -->
     <a class={trial.phase === 'ended' ? 'btn-primary cta' : 'btn-ghost cta'} href={siteUrl('/')}
       target={trial.phase === 'running' ? '_blank' : undefined} rel="noopener"
-      onclick={() => downloadClick(trial.phase === 'ended' ? 'ended' : 'start')}>{t('download')}</a>
+      onclick={() => downloadClick(trial.phase === 'ended' ? 'ended' : 'start')}>{downloadLabel()}</a>
   </p>
   <p class="muted small">{t('privacy')} <a href={siteUrl('/privacy.html')}>{t('privacyLink')}</a></p>
 </main>

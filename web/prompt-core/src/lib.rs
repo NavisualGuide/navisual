@@ -36,16 +36,25 @@ pub mod locator {
     }
 }
 
-/// The first turn's user text: `prompts::turn1_prompt` with no window context (a browser cannot
-/// read a window title).
-pub fn turn1_text(task: &str, voice_language: &str) -> String {
-    prompts::turn1_prompt(task, "", None, voice_language)
+/// What stands where the app puts its window context: only the `[System]` line, as the app sends
+/// it for a whole-screen capture (lib.rs `window_context_text`: no window header, no element list
+/// in a browser). `os` is what the page read from the browser ("Windows 11", "macOS 15.1"); empty
+/// sends nothing, as the app does when it cannot read the version.
+fn system_line(os: &str) -> String {
+    let os = os.trim();
+    if os.is_empty() { String::new() } else { prompts::os_context(os) }
 }
 
-/// A Next or Wrong turn's user text: `prompts::continuation_prompt` with no window context.
+/// The first turn's user text: `prompts::turn1_prompt` with no window context (a browser cannot
+/// read a window title) beyond the `[System]` line.
+pub fn turn1_text(task: &str, os: &str, voice_language: &str) -> String {
+    prompts::turn1_prompt(task, &system_line(os), None, voice_language)
+}
+
+/// A Next or Wrong turn's user text: `prompts::continuation_prompt`, the same window context.
 /// `task_line` is the machine-built `[User completed: "…"]` line, or `prompts::CORRECTION_CONTEXT`.
-pub fn continuation_text(task_line: &str, summary: &str, original_task: &str, voice_language: &str) -> String {
-    prompts::continuation_prompt(task_line, summary, "", original_task, None, voice_language)
+pub fn continuation_text(task_line: &str, summary: &str, original_task: &str, os: &str, voice_language: &str) -> String {
+    prompts::continuation_prompt(task_line, summary, &system_line(os), original_task, None, voice_language)
 }
 
 // ---- The browser's door: plain C-ABI exports, no wasm-bindgen (spike only). ----
@@ -104,10 +113,15 @@ pub extern "C" fn tool_out() -> usize {
 /// # Safety
 /// Both strings must come from `alloc` (ownership passes back here and they are freed).
 #[no_mangle]
-pub unsafe extern "C" fn turn1_out(task: *mut u8, task_len: usize, lang: *mut u8, lang_len: usize) -> usize {
+pub unsafe extern "C" fn turn1_out(
+    task: *mut u8, task_len: usize,
+    os: *mut u8, os_len: usize,
+    lang: *mut u8, lang_len: usize,
+) -> usize {
     let task = read_str(task, task_len);
+    let os = read_str(os, os_len);
     let lang = read_str(lang, lang_len);
-    set_out(turn1_text(&task, &lang))
+    set_out(turn1_text(&task, &os, &lang))
 }
 
 /// # Safety
@@ -117,11 +131,13 @@ pub unsafe extern "C" fn continuation_out(
     line: *mut u8, line_len: usize,
     summary: *mut u8, summary_len: usize,
     goal: *mut u8, goal_len: usize,
+    os: *mut u8, os_len: usize,
     lang: *mut u8, lang_len: usize,
 ) -> usize {
     let line = read_str(line, line_len);
     let summary = read_str(summary, summary_len);
     let goal = read_str(goal, goal_len);
+    let os = read_str(os, os_len);
     let lang = read_str(lang, lang_len);
-    set_out(continuation_text(&line, &summary, &goal, &lang))
+    set_out(continuation_text(&line, &summary, &goal, &os, &lang))
 }

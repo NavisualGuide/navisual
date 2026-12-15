@@ -6,7 +6,7 @@
   import { trial, go, next, wrong, reply, share, stopSharing, speakAgain, currentStep, frame, shotUrl } from './trial.svelte';
   import { downloadClick } from './relay';
   import { drawZoom } from './screen';
-  import { t, siteUrl } from './i18n';
+  import { t, siteUrl, downloadLabel } from './i18n';
   import { FISH } from './fish';
   import { DWELL_MS, TRIAL_STEPS } from './config';
 
@@ -61,7 +61,7 @@
         <p class="text">{t('errExhausted', { n: TRIAL_STEPS })}</p>
         <p class="note">{t('ended')}</p>
       </section>
-      <a class="btn-primary full big" href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('ended')}>{t('download')}</a>
+      <a class="btn-primary full big" href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('ended')}>{downloadLabel()}</a>
     {:else}
       <section class="task">
         <textarea bind:value={task} placeholder={t('taskPlaceholder')} rows="2"
@@ -126,7 +126,7 @@
         <p class="hint">{t('dwellHint')}</p>
       {/if}
       <p class="foot">
-        <a href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('window')}>{t('download')}</a>
+        <a href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('window')}>{downloadLabel()}</a>
         {#if trial.sharing}<button class="link stop" onclick={stopSharing}>{t('stopSharing')}</button>{/if}
       </p>
     {/if}
