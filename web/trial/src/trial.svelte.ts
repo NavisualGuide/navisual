@@ -141,7 +141,7 @@ export async function share(): Promise<boolean> {
     return false;
   }
   trial.sharing = true;
-  trial.notice = trial.wholeScreen ? '' : t('notWholeScreen');
+  trial.notice = '';
   stream.getVideoTracks()[0].addEventListener('ended', () => {
     stream = null;
     trial.sharing = false;
@@ -158,6 +158,21 @@ export function stopSharing() {
   video.srcObject = null;
   trial.sharing = false;
   trial.notice = t('shareStopped');
+}
+
+/** Only a window was shared: share again, on the user's click, so the screen can be picked. The old
+ * share is kept until the new one is chosen, so a cancelled picker leaves things as they were. */
+export async function shareWholeScreen() {
+  const old = stream;
+  stream = null;
+  if (await share()) {
+    old?.getTracks().forEach((tr) => tr.stop());
+  } else {
+    // Cancelled: the window share goes on (share() left the video on it).
+    stream = old;
+    trial.sharing = !!old;
+    if (old) trial.notice = '';
+  }
 }
 
 /** A new task typed in the window. */
