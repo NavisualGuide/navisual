@@ -29,6 +29,8 @@ export const trial = $state({
   needsInput: false,
   /** A line under the step: an error or a hint, already in the page's language. */
   notice: '',
+  /** The JPEG the model got for the last request, as a data URL: the window can show it whole. */
+  shot: '',
   /** Bumped on every new step so the window redraws its zoom picture. */
   shown: 0,
 });
@@ -40,10 +42,12 @@ let pipWin: Window | null = null;
 let pipApp: Record<string, unknown> | null = null;
 let sessionId = '';
 let lastFrame: HTMLCanvasElement | null = null;
+
 const video = document.createElement('video');
 video.muted = true;
 
 export const frame = () => lastFrame;
+export const shotUrl = () => trial.shot;
 export const currentStep = (): Step | undefined => trial.steps[trial.idx];
 
 export function supported(): boolean {
@@ -146,6 +150,16 @@ export async function share(): Promise<boolean> {
   return true;
 }
 
+/** Stop sharing from our own button: the browser's bar can be hidden, and then it is hard to find.
+ * A track stopped by the page fires no 'ended', so the state is set here. */
+export function stopSharing() {
+  stream?.getTracks().forEach((tr) => tr.stop());
+  stream = null;
+  video.srcObject = null;
+  trial.sharing = false;
+  trial.notice = t('shareStopped');
+}
+
 /** A new task typed in the window. */
 export async function go(task: string) {
   task = task.trim();
@@ -198,6 +212,7 @@ async function run(userText: string, kind: TrialKind) {
   try {
     const shot = capture(video, pipWin);
     lastFrame = shot.frame;
+    trial.shot = `data:image/jpeg;base64,${shot.jpegBase64}`;
     const a = await ask(core!, userText, shot.jpegBase64, kind);
     if (a.remaining !== null) trial.remaining = a.remaining;
     trial.summary = a.state_summary ?? trial.summary;

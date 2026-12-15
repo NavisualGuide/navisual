@@ -3,7 +3,7 @@
   // picture, and the buttons. It lives in its own document, so focus, timers and events here
   // belong to that window. Laid out like the app's panel (src/App.svelte): titlebar with the
   // goldfish, the task box over the orange button, the step in a card, the action row.
-  import { trial, go, next, wrong, reply, share, speakAgain, currentStep, frame } from './trial.svelte';
+  import { trial, go, next, wrong, reply, share, stopSharing, speakAgain, currentStep, frame, shotUrl } from './trial.svelte';
   import { downloadClick } from './relay';
   import { drawZoom } from './screen';
   import { t, siteUrl } from './i18n';
@@ -15,6 +15,8 @@
   let zoom: HTMLCanvasElement | undefined = $state();
   let hasBox = $state(false);
   let dwelling = $state(false);
+  /** Showing the whole picture the AI got, in place of the zoom. */
+  let whole = $state(false);
   let dwellTimer: ReturnType<typeof setTimeout> | null = null;
 
   const step = $derived(trial.steps[trial.idx]);
@@ -23,6 +25,7 @@
   // Redraw the picture for every new step.
   $effect(() => {
     void trial.shown;
+    whole = false;
     const f = frame();
     const s = currentStep();
     hasBox = !!(zoom && f && s && drawZoom(zoom, f, s.target_bbox));
@@ -83,13 +86,21 @@
           {/if}
           {#if trial.notice}<p class="warn">{trial.notice}</p>{/if}
 
-          <canvas bind:this={zoom} width="720" height="400" class:hidden={!step || !hasBox || trial.busy}></canvas>
-          {#if step && !trial.busy}
+          <canvas bind:this={zoom} width="720" height="400" class:hidden={!step || !hasBox || trial.busy || whole}></canvas>
+          {#if whole && !trial.busy && shotUrl()}
+            <button class="shot" onclick={() => (whole = false)} title={t('hideShot')}>
+              <img src={shotUrl()} alt={t('seeShot')} />
+            </button>
+            <p class="note">{t('shotNote')}</p>
+          {:else if step && !trial.busy}
             {#if hasBox}
               <p class="note">{t('estimate')}</p>
             {:else if step.target_text}
               <p class="note">{t('noBox')}</p>
             {/if}
+          {/if}
+          {#if !trial.busy && shotUrl() && (step || trial.notice)}
+            <button class="link" onclick={() => (whole = !whole)}>{whole ? t('hideShot') : t('seeShot')}</button>
           {/if}
 
           {#if trial.needsInput && step && !trial.busy}
@@ -114,7 +125,10 @@
         </div>
         <p class="hint">{t('dwellHint')}</p>
       {/if}
-      <p class="foot"><a href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('window')}>{t('download')}</a></p>
+      <p class="foot">
+        <a href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('window')}>{t('download')}</a>
+        {#if trial.sharing}<button class="link stop" onclick={stopSharing}>{t('stopSharing')}</button>{/if}
+      </p>
     {/if}
   </main>
 </div>
@@ -324,5 +338,40 @@
   .foot {
     margin: 4px 0 0;
     font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  /* Text buttons: the base pill style off. */
+  .link {
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--accent-400);
+    cursor: pointer;
+    align-self: flex-start;
+  }
+  .link:hover {
+    text-decoration: underline;
+  }
+  .stop {
+    margin-left: auto;
+    color: var(--text-secondary);
+  }
+  /* The whole picture: click it to go back to the zoom. */
+  .shot {
+    padding: 0;
+    border: none;
+    background: none;
+    border-radius: var(--r-sm);
+    cursor: zoom-out;
+  }
+  .shot img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: var(--r-sm);
   }
 </style>
