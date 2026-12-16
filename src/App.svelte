@@ -1224,6 +1224,12 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   const FREE_LOW = 5;
   let freeLowOffer = $state(false);
   let freeLowSeen = false;
+  // The same banner, earlier, while a signup offer is live and the user is signed out: of the
+  // 13 devices active 2026-12-03..16 about 4 ever reached FREE_LOW, so the offer to register
+  // reached almost nobody (web-trial-plan.md 8.5). Once per install, after five requests; it
+  // does not pause Autopilot, since nothing is about to run out.
+  const FREE_EARLY_LEFT = 25;
+  const EARLY_OFFER_KEY = "navisual.earlySignupOfferShown";
   // What to run again once the user has fixed the scope. The three callers fail in
   // different ways -- a fresh task, an advance, a correction -- and re-running the wrong
   // one is worse than not re-running at all, so each hands in its own closure.
@@ -4736,6 +4742,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
         freeLowSeen = true;
         freeLowOffer = true;
         pauseAutopilot(t("msg.autopilotPausedFreeLow", { n: event.payload }));
+      } else if (
+        event.payload <= FREE_EARLY_LEFT &&
+        billing.promoOffer &&
+        !account.signedIn &&
+        !localStorage.getItem(EARLY_OFFER_KEY)
+      ) {
+        localStorage.setItem(EARLY_OFFER_KEY, "1");
+        freeLowOffer = true;
       }
     });
 
