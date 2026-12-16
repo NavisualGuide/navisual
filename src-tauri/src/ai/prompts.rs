@@ -767,6 +767,32 @@ pub fn planned_route_block(plan_outline: &[String], completed: usize) -> String 
     out
 }
 
+/// Exchanges of earlier conversation sent with each request (router.rs, where the reason for
+/// counting exchanges rather than turns is written down).
+pub const CONVERSATION_EXCHANGES: usize = 5;
+/// Slack above the budget before anything is dropped. 6 is about three exchanges. What it does,
+/// and why it does not re-arm, is written at its `use` in session.rs.
+pub const EVICTION_BATCH: usize = 6;
+/// Ceiling on pinned turns: the most recent stay pinned (session.rs `enforce_pin_cap`).
+pub const MAX_PINNED_TURNS: usize = 5;
+
+/// Which turns of a conversation go to the model as earlier messages, by index, oldest first:
+/// everything while the conversation fits in the budget plus `EVICTION_BATCH`, past that the
+/// last `max_exchanges` exchanges, and the pinned turns (the user's own words: the task and
+/// typed replies) wherever they fall, the latest `MAX_PINNED_TURNS` of them. `pinned` has one
+/// entry per turn. `Session::get_conversation_for_api_exchanges` and the web trial both use it.
+pub fn conversation_window(pinned: &[bool], max_exchanges: usize) -> Vec<usize> {
+    let budget = max_exchanges.saturating_mul(2).max(2);
+    let len = pinned.len();
+    // Overflow runs to `budget + EVICTION_BATCH` before anything is dropped, so the retained
+    // slice is identical across that whole span instead of shifting every turn.
+    let keep = if len > budget + EVICTION_BATCH { budget } else { len };
+    let start = len.saturating_sub(keep);
+    let pins: Vec<usize> = (0..len).filter(|&i| pinned[i]).collect();
+    let live = &pins[pins.len().saturating_sub(MAX_PINNED_TURNS)..];
+    (0..len).filter(|&i| i >= start || live.contains(&i)).collect()
+}
+
 /// The window context with the session's memory after it, in the order `with_session_memory`
 /// (lib.rs) puts them: kept notes, the tutorial, the planned route, the earlier screens. Each
 /// only when it has anything in it.

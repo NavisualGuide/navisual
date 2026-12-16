@@ -18,7 +18,7 @@ use crate::ai::types::{NavigateStepResponse, Role, UsageDetail};
 /// exchanges rather than turns: the old constant was `10` turns, which is five exchanges, and
 /// reading it as "ten steps" is what hid the fact that the goal was being evicted around step
 /// five (memory-management-plan.md §1).
-const CONVERSATION_EXCHANGES: usize = 5;
+use crate::ai::prompts::CONVERSATION_EXCHANGES;
 
 pub enum ApiClient {
     Anthropic(AnthropicClient),

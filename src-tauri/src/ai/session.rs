@@ -6,32 +6,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// Slack above the budget before anything is dropped. 6 ≈ three exchanges.
-///
-/// **Read `get_conversation_for_api_exchanges` for what this actually does — it is not a
-/// sawtooth.** The name, and the comment that used to sit here, described dropping a chunk
-/// and then holding still, re-arming each time. It does not re-arm. Two regimes:
-///
-/// * **up to `budget + EVICTION_BATCH` turns** — the whole conversation is sent and the front
-///   stays at turn 0, so the prefix only ever grows by appending. This is where the slack
-///   earns its place, and it covers most sessions: of 20 real ones measured 2026-09-18, 16
-///   never exceeded 16 turns (lengths 2–70, median 8).
-/// * **past that** — exactly `budget` turns, every request, with the front advancing by one
-///   each time. The prefix changes on every request from then on.
-///
-/// The second regime is the one the old comment denied. Left in place deliberately on
-/// 2026-09-18 rather than fixed: quantising the start to whole batches restores the sawtooth,
-/// but also raises average history from 10 to ~13 turns, and prompt caching on the managed
-/// path is returning ~0% anyway (111 requests at `cached=0` against 3 hits). Paying tokens
-/// for a cache that is not paying out is the wrong trade. Revisit together with that, not
-/// before — `memory-management-plan.md` §8.
-const EVICTION_BATCH: usize = 6;
+// `EVICTION_BATCH` (prompts.rs, which the web trial builds too): slack above the budget before
+// anything is dropped. 6 ≈ three exchanges.
+//
+// **Read `get_conversation_for_api_exchanges` for what this actually does — it is not a
+// sawtooth.** The name, and the comment that used to sit here, described dropping a chunk
+// and then holding still, re-arming each time. It does not re-arm. Two regimes:
+//
+// * **up to `budget + EVICTION_BATCH` turns** — the whole conversation is sent and the front
+//   stays at turn 0, so the prefix only ever grows by appending. This is where the slack
+//   earns its place, and it covers most sessions: of 20 real ones measured 2026-09-18, 16
+//   never exceeded 16 turns (lengths 2–70, median 8).
+// * **past that** — exactly `budget` turns, every request, with the front advancing by one
+//   each time. The prefix changes on every request from then on.
+//
+// The second regime is the one the old comment denied. Left in place deliberately on
+// 2026-09-18 rather than fixed: quantising the start to whole batches restores the sawtooth,
+// but also raises average history from 10 to ~13 turns, and prompt caching on the managed
+// path is returning ~0% anyway (111 requests at `cached=0` against 3 hits). Paying tokens
+// for a cache that is not paying out is the wrong trade. Revisit together with that, not
+// before — `memory-management-plan.md` §8.
 
-/// Ceiling on pinned turns. Pins are a backstop against the model's summary drifting, not an
-/// archive of everything the user ever said — uncapped they would grow the prompt without
-/// bound in a chatty session. Oldest-first eviction: if the goal has been restated since, the
-/// first phrasing is the stale one.
-const MAX_PINNED_TURNS: usize = 5;
+// Ceiling on pinned turns. Pins are a backstop against the model's summary drifting, not an
+// archive of everything the user ever said — uncapped they would grow the prompt without
+// bound in a chatty session. Oldest-first eviction: if the goal has been restated since, the
+// first phrasing is the stale one.
+use crate::ai::prompts::MAX_PINNED_TURNS;
 /// Screenshots kept in memory for `recall` (H6), newest last.
 const MAX_RECALL_SCREENS: usize = 12;
 /// Kept notes held at most; past this the oldest goes. About 15 tokens each.
@@ -491,36 +491,18 @@ impl Session {
     ///   not fixed; see `EVICTION_BATCH` for why, and do not re-describe this as a sawtooth
     ///   without changing the code first.
     pub fn get_conversation_for_api_exchanges(&self, max_exchanges: usize) -> Vec<Message> {
-        let budget = max_exchanges.saturating_mul(2).max(2);
-        // Overflow is allowed to run to `budget + EVICTION_BATCH` before anything is dropped, so
-        // the retained slice is identical across that whole span instead of shifting every turn.
-        let keep = if self.conversation.len() > budget + EVICTION_BATCH {
-            // Drop whole batches, then keep the most recent `budget`.
-            budget
-        } else {
-            self.conversation.len()
-        };
-        let start = self.conversation.len().saturating_sub(keep);
-
-        let mut messages = Vec::new();
-        for (i, turn) in self.conversation.iter().enumerate() {
-            // Pinned turns are emitted wherever they fall, in order, even from before the window.
-            if i < start && !turn.pinned {
-                continue;
-            }
-            match turn.role.as_str() {
-                "correction" | "user" => messages.push(Message {
-                    role: Role::User,
-                    content: turn.replayed_content(),
-                }),
-                "assistant" => messages.push(Message {
-                    role: Role::Assistant,
-                    content: turn.content.clone(),
-                }),
-                _ => {}
-            }
-        }
-        messages
+        let pinned: Vec<bool> = self.conversation.iter().map(|t| t.pinned).collect();
+        crate::ai::prompts::conversation_window(&pinned, max_exchanges)
+            .into_iter()
+            .filter_map(|i| {
+                let turn = &self.conversation[i];
+                match turn.role.as_str() {
+                    "correction" | "user" => Some(Message { role: Role::User, content: turn.replayed_content() }),
+                    "assistant" => Some(Message { role: Role::Assistant, content: turn.content.clone() }),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 }
 
@@ -1097,7 +1079,7 @@ mod tests {
 
         // Past budget + EVICTION_BATCH, a whole batch is dropped at once.
         let mut c = Session::new("task".into());
-        fill(&mut c, budget + EVICTION_BATCH + 1);
+        fill(&mut c, budget + crate::ai::prompts::EVICTION_BATCH + 1);
         let first = &c.get_conversation_for_api_exchanges(5)[0].content;
         assert_ne!(first, "turn 0", "overflow past the batch must finally evict");
     }

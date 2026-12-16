@@ -58,9 +58,11 @@ pub struct Memory {
     /// The model's `plan_outline`, and how many of it are done (`plan_completed_count`).
     pub plan: Vec<String>,
     pub done: usize,
-    /// The user-side turns so far, oldest first: `user` (a typed task or reply, or the
-    /// `[User completed: ...]` line of a Next) or `correction` (a Wrong).
-    pub turns: Vec<UserTurn>,
+    /// The conversation so far, oldest first, as `Session::conversation` holds it: `user` (a
+    /// typed task or reply, or the `[User completed: ...]` line of a Next), `correction` (a
+    /// Wrong's own text) and `assistant` (the answer's instructions, one per line). `pinned`
+    /// marks the user's own words: the task and typed replies.
+    pub conversation: Vec<Turn>,
     /// Steps marked ✗ Wrong on the screen the user is still on (lib.rs `rejected_steps`): kept
     /// through a typed reply, dropped on a Next or a new task. The trial's Wrong has no reason.
     pub rejected: Vec<Rejected>,
@@ -82,9 +84,10 @@ pub struct KeptNote {
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
-pub struct UserTurn {
+pub struct Turn {
     pub role: String,
     pub content: String,
+    pub pinned: bool,
 }
 
 impl Memory {
@@ -97,8 +100,9 @@ impl Memory {
     /// tool, and follows no tutorial: the list of earlier screens names turns by what was said.
     fn join(&self, context: String) -> String {
         let turns: Vec<prompts::EarlierTurn> = self
-            .turns
+            .conversation
             .iter()
+            .filter(|t| matches!(t.role.as_str(), "user" | "correction"))
             .map(|t| prompts::EarlierTurn { role: &t.role, window_title: None, content: &t.content })
             .collect();
         prompts::join_memory(
@@ -108,6 +112,40 @@ impl Memory {
             prompts::planned_route_block(&self.plan, self.done),
             prompts::earlier_screens_block(&turns, false),
         )
+    }
+}
+
+impl Memory {
+    /// The earlier turns sent as messages before this turn's, as the app sends them
+    /// (`Session::get_conversation_for_api_exchanges` with `CONVERSATION_EXCHANGES`): a JSON list
+    /// of `{role, content}`.
+    pub fn history(&self) -> serde_json::Value {
+        let pinned: Vec<bool> = self.conversation.iter().map(|t| t.pinned).collect();
+        let list: Vec<serde_json::Value> = prompts::conversation_window(&pinned, prompts::CONVERSATION_EXCHANGES)
+            .into_iter()
+            .filter_map(|i| {
+                let t = &self.conversation[i];
+                let role = match t.role.as_str() {
+                    "user" | "correction" => "user",
+                    "assistant" => "assistant",
+                    _ => return None,
+                };
+                Some(serde_json::json!({ "role": role, "content": t.content }))
+            })
+            .collect();
+        serde_json::Value::Array(list)
+    }
+
+    /// What a Wrong turn keeps as its own text in the conversation (`correction_text`).
+    pub fn correction(&self) -> String {
+        prompts::correction_text(&self.rejected_steps(), None)
+    }
+
+    fn rejected_steps(&self) -> Vec<prompts::RejectedStep> {
+        self.rejected
+            .iter()
+            .map(|r| prompts::RejectedStep { instruction: r.instruction.clone(), target: r.target.clone(), reason: None })
+            .collect()
     }
 }
 
@@ -140,13 +178,7 @@ pub fn reply_text(text: &str, goal: &str, os: &str, voice_language: &str, memory
 /// A ✗ Wrong turn: `prompts::correction_text` with the steps already rejected, then
 /// `prompts::correction_prompt`, as `send_correction` builds it. The summary goes as `[Context]`.
 pub fn wrong_text(goal: &str, os: &str, voice_language: &str, memory: &Memory) -> String {
-    let rejected: Vec<prompts::RejectedStep> = memory
-        .rejected
-        .iter()
-        .map(|r| prompts::RejectedStep { instruction: r.instruction.clone(), target: r.target.clone(), reason: None })
-        .collect();
-    let text = prompts::correction_text(&rejected, None);
-    prompts::correction_prompt(&text, &window_context(os, memory), goal, None, voice_language)
+    prompts::correction_prompt(&memory.correction(), &window_context(os, memory), goal, None, voice_language)
 }
 
 // ---- The browser's door: plain C-ABI exports, no wasm-bindgen (spike only). ----
@@ -263,4 +295,18 @@ pub unsafe extern "C" fn wrong_out(
     let lang = read_str(lang, lang_len);
     let memory = Memory::parse(&read_str(memory, memory_len));
     set_out(wrong_text(&goal, &os, &lang, &memory))
+}
+
+/// # Safety
+/// The string must come from `alloc` (ownership passes back here and it is freed).
+#[no_mangle]
+pub unsafe extern "C" fn history_out(memory: *mut u8, memory_len: usize) -> usize {
+    set_out(Memory::parse(&read_str(memory, memory_len)).history().to_string())
+}
+
+/// # Safety
+/// The string must come from `alloc` (ownership passes back here and it is freed).
+#[no_mangle]
+pub unsafe extern "C" fn correction_text_out(memory: *mut u8, memory_len: usize) -> usize {
+    set_out(Memory::parse(&read_str(memory, memory_len)).correction())
 }

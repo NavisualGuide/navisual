@@ -58,7 +58,8 @@ fn the_memory_comes_back_as_the_apps_blocks() {
     let m = Memory::parse(
         r#"{"kept":[{"turn":2,"text":"Intel Core i7-7700K, 24576MB RAM"}],
             "plan":["Open dxdiag","Read the GPU","Compare"],"done":1,
-            "turns":[{"role":"user","content":"Can my PC run the game?"},
+            "conversation":[{"role":"user","content":"Can my PC run the game?","pinned":true},
+                     {"role":"assistant","content":"Press Win+R."},
                      {"role":"correction","content":"The user pressed the 'wrong' button on the previous instruction. Re-examine the current screen carefully and provide a corrected instruction that resolves the problem."}]}"#,
     );
     let t = continuation_text("[User completed: \"a\"]", "S", "G", "", "auto", &m);
@@ -75,4 +76,25 @@ fn the_os_the_browser_reports_rides_as_the_apps_system_line() {
     let c = continuation_text("[User completed: \"Click File.\"]", "S", "Use Numbers", "Windows 11", "auto", &none());
     assert!(c.contains("[System] Windows 11."), "{c}");
     assert!(!turn1_text("x", " ", "auto").contains("[System]"), "nothing read, nothing said");
+}
+
+#[test]
+fn earlier_turns_go_as_the_apps_messages() {
+    let turn = |role: &str, content: String, pinned: bool| serde_json::json!({"role": role, "content": content, "pinned": pinned});
+    let mut conv = vec![turn("user", "the task".into(), true)];
+    for i in 0..9 {
+        conv.push(turn("assistant", format!("step {i}"), false));
+        conv.push(turn("user", format!("[User completed: \"step {i}\"]"), false));
+    }
+    conv.push(turn("assistant", "last".into(), false));
+    let m = Memory::parse(&serde_json::json!({ "conversation": conv }).to_string());
+    let h = m.history();
+    let h = h.as_array().unwrap();
+    // 20 turns is past 10 + 6: the last ten go, with the pinned task in front.
+    assert_eq!(h.len(), 11, "{h:?}");
+    assert_eq!(h[0]["content"], "the task");
+    assert_eq!(h[0]["role"], "user");
+    assert_eq!(h[10]["role"], "assistant");
+    let short = Memory::parse(&serde_json::json!({ "conversation": [turn("user", "t".into(), true), turn("assistant", "a".into(), false), turn("correction", "c".into(), false)] }).to_string());
+    assert_eq!(short.history().as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "assistant", "user"]);
 }

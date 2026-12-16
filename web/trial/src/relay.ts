@@ -3,7 +3,7 @@
 // task that the app also writes (kind 'request').
 
 import { APP_VERSION, PUBLISHABLE_KEY, SUPABASE_URL } from './config';
-import type { PromptCore } from './prompt';
+import type { HistoryMessage, PromptCore } from './prompt';
 
 interface Session {
   access_token: string;
@@ -127,14 +127,16 @@ export function downloadClick(where: 'start' | 'window' | 'ended') {
 /** One step request: the app's system prompt and tool, this turn's text, one screenshot. */
 /** What the step's picture was of (the share's displaySurface): the relay counts how many share
  * only a window or a tab, whose pictures leave out the menus they open. */
-/** `context`: the state summary, sent as the app sends it beside a typed reply or a Wrong
- * (managed.rs `build_messages`: a `[Context]` part before the picture). */
+/** `history`: the earlier turns, as messages between the system prompt and this turn's, as
+ * managed.rs `build_messages` puts them. `context`: the state summary, sent as the app sends it
+ * beside a typed reply or a Wrong (a `[Context]` part before the picture). */
 export async function ask(
   core: PromptCore,
   userText: string,
   jpegBase64: string,
   kind: TrialKind,
   surface: string,
+  history: HistoryMessage[] = [],
   context = '',
 ): Promise<Answer> {
   const r = await post({
@@ -143,6 +145,7 @@ export async function ask(
     max_tokens: 1024,
     messages: [
       { role: 'system', content: core.system },
+      ...history,
       {
         role: 'user',
         content: [

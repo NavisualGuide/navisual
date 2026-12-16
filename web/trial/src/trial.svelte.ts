@@ -4,7 +4,7 @@
 
 import { mount, unmount } from 'svelte';
 import Pip from './Pip.svelte';
-import { loadPromptCore, type Memory, type PromptCore } from './prompt';
+import { loadPromptCore, type Memory, type PromptCore, type Turn } from './prompt';
 import { ask, logRequest, RelayError, verify, type Answer, type Step, type TrialKind } from './relay';
 import { capture, say, shareScreen, stopSpeaking } from './screen';
 import { t, type Key } from './i18n';
@@ -71,7 +71,7 @@ let lastFrame: HTMLCanvasElement | null = null;
 
 /** Kept notes held at most, as the app holds them (session.rs MAX_KEPT_NOTES). */
 const MAX_KEPT_NOTES = 15;
-const emptyMemory = (): Memory => ({ kept: [], plan: [], done: 0, turns: [], rejected: [] });
+const emptyMemory = (): Memory => ({ kept: [], plan: [], done: 0, conversation: [], rejected: [] });
 /** The session's memory, as the app's `Session` holds it; prompt-core words it on every turn. */
 let memory: Memory = emptyMemory();
 
@@ -271,7 +271,7 @@ export async function go(task: string) {
   memory = emptyMemory();
   sessionId = crypto.randomUUID();
   const c = await preload();
-  await run(c.turn1(task), 'task', { role: 'user', content: task });
+  await run(c.turn1(task), 'task', { role: 'user', content: task, pinned: true });
 }
 
 /** → Next: the next step of this answer, or a new request once a checkpoint is done. */
@@ -288,7 +288,7 @@ export async function next() {
   memory.rejected = [];
   // Worded exactly as the app's panel words it (App.svelte, the Next completion).
   const line = `[User completed: "${cur?.instruction ?? ''}"]`;
-  await run(c.continuation(line, trial.summary, trial.goal, memory), 'next', { role: 'user', content: line });
+  await run(c.continuation(line, trial.summary, trial.goal, memory), 'next', { role: 'user', content: line, pinned: false });
 }
 
 /** ✗ Wrong: the app's own correction text, with the steps already rejected on this screen. */
@@ -297,9 +297,9 @@ export async function wrong() {
   const cur = currentStep();
   if (cur) memory.rejected.push({ instruction: cur.instruction, target: cur.target_text ?? '' });
   const c = await preload();
-  const text = c.wrong(trial.goal, memory);
-  // What the list of earlier screens reads: the correction's own first line ("✗ Wrong").
-  await run(text, 'wrong', { role: 'correction', content: text.split('\n')[0] }, trial.summary);
+  // The turn keeps the correction's own text, as the app's does (lib.rs `send_correction`).
+  const turn = { role: 'correction' as const, content: c.correctionText(memory), pinned: false };
+  await run(c.wrong(trial.goal, memory), 'wrong', turn, trial.summary);
 }
 
 /** Words typed while a task is under way: an answer to the AI's question, or a follow-up. */
@@ -307,10 +307,10 @@ export async function reply(text: string) {
   text = text.trim();
   if (!text || trial.busy) return;
   const c = await preload();
-  await run(c.reply(text, trial.goal, memory), 'reply', { role: 'user', content: text }, trial.summary);
+  await run(c.reply(text, trial.goal, memory), 'reply', { role: 'user', content: text, pinned: true }, trial.summary);
 }
 
-async function run(userText: string, kind: TrialKind, turn: Memory['turns'][number], context = '') {
+async function run(userText: string, kind: TrialKind, turn: Turn, context = '') {
   if (trial.remaining <= 0) {
     end();
     return;
@@ -323,7 +323,7 @@ async function run(userText: string, kind: TrialKind, turn: Memory['turns'][numb
     const shot = capture(video, pipWin);
     lastFrame = shot.frame;
     trial.shot = `data:image/jpeg;base64,${shot.jpegBase64}`;
-    const a = await ask(core!, userText, shot.jpegBase64, kind, trial.surface, context);
+    const a = await ask(core!, userText, shot.jpegBase64, kind, trial.surface, core!.history(memory), context);
     if (a.remaining !== null) trial.remaining = a.remaining;
     trial.summary = a.state_summary ?? trial.summary;
     remember(a, turn);
@@ -341,21 +341,24 @@ async function run(userText: string, kind: TrialKind, turn: Memory['turns'][numb
   }
 }
 
-/** What the app keeps from an answer (lib.rs, after each answer): the user's turn, then the facts
- * to keep numbered with it, the route and how far along it is, the goal. */
-function remember(a: Answer, turn: Memory['turns'][number]) {
-  memory.turns.push(turn);
+/** What the app keeps from an answer (lib.rs, after each answer): the user's turn, the facts to
+ * keep numbered with it, the route and how far along it is, the goal, then the answer's
+ * instructions as the assistant's turn. */
+function remember(a: Answer, turn: Turn) {
+  memory.conversation.push(turn);
+  const userTurns = memory.conversation.filter((t) => t.role !== 'assistant').length;
   const norm = (s: string) => s.split(/\s+/).filter(Boolean).join(' ').toLowerCase();
   for (const k of a.keep) {
     const text = k.trim();
     if (!text || memory.kept.some((m) => norm(m.text) === norm(text))) continue;
-    memory.kept.push({ turn: memory.turns.length, text });
+    memory.kept.push({ turn: userTurns, text });
   }
   memory.kept = memory.kept.slice(-MAX_KEPT_NOTES);
   if (a.plan_outline.length) memory.plan = a.plan_outline;
   if (a.plan_completed_count !== undefined) memory.done = a.plan_completed_count;
   memory.done = Math.max(0, Math.min(memory.done, memory.plan.length));
   if (a.goal?.trim()) trial.goal = a.goal.trim();
+  memory.conversation.push({ role: 'assistant', content: a.steps.map((s) => s.instruction).join('\n'), pinned: false });
 }
 
 /**
