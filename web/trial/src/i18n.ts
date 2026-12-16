@@ -28,9 +28,9 @@ const en = {
   rowSteps: 'Steps',
   rowStepsTrial: '{n}',
   rowStepsApp: '30 free, then pay as you go',
-  start: 'Start',
+  start: 'Start Navisual Web',
   startHow:
-    'After Start, choose what to share, then type what you want to do in the Navisual window. Choose "Entire screen" if you can: with a single window or tab, the menus that open from it and other apps are not in the picture.',
+    'After you press Start Navisual Web, choose what to share, then type what you want to do in the Navisual window. Choose "Entire screen" if you can: with a single window or tab, the menus that open from it and other apps are not in the picture.',
   checking: 'Checking that you are not a robot…',
   privacy:
     'Your screen goes only to the AI and is not kept on our servers. We log the task you type (up to 500 characters) to improve Navisual.',
@@ -118,8 +118,8 @@ const zh: Record<Key, string> = {
   rowSteps: '能用几步',
   rowStepsTrial: '{n} 步',
   rowStepsApp: '免费 30 次，之后按次付费',
-  start: '开始',
-  startHow: '点开始后，选要共享的画面，再在网页版 Navisual 里写下你想做的事。最好选「整个屏幕」：只共享一个窗口或标签页的话，从它弹出的菜单和别的应用都不在画面里。',
+  start: '启动网页版 Navisual',
+  startHow: '点「启动网页版 Navisual」后，选要共享的画面，再在网页版 Navisual 里写下你想做的事。最好选「整个屏幕」：只共享一个窗口或标签页的话，从它弹出的菜单和别的应用都不在画面里。',
   checking: '正在确认你不是机器人……',
   privacy: '屏幕画面只发给 AI，不存在我们的服务器上。我们会记录你输入的任务（最多 500 字），用来改进 Navisual。',
   privacyLink: '隐私说明',
