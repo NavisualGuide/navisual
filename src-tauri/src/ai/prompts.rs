@@ -648,9 +648,11 @@ pub fn os_context(os: &str) -> String {
 /// (rule 21). Its first wording ("that tab must stay open") was repeated to the user on nearly
 /// every step of a live run the same day, a Win+I step included, so it now says to keep quiet
 /// about the tab unless a step would touch it.
+/// The last sentence: from the home page the first picture showed the trial's start card, and the
+/// model sent the user to its start button, renamed or not (2026-12-15, English run).
 #[allow(dead_code)] // read by web/prompt-core only
 pub const WEB_TRIAL_NOTE: &str = "
-[Web trial] The user is following you in Navisual's web trial: a browser tab titled \"Navisual\" with a small floating window (left out of the screenshot). Closing, reloading or typing an address into that tab ends the guidance, so anything to open in a browser goes in a new tab. This is for you to know, not to repeat: say nothing about that tab unless a step would otherwise touch it.
+[Web trial] The user is following you in Navisual's web trial: a browser tab titled \"Navisual\" with a small floating window (left out of the screenshot). Closing, reloading or typing an address into that tab ends the guidance, so anything to open in a browser goes in a new tab. This is for you to know, not to repeat: say nothing about that tab unless a step would otherwise touch it. If that page is in the screenshot, the guidance is already running: never send the user to its buttons.
 ";
 
 /// `[Keyboard]`: key combos a step named that another program on this computer holds for itself,

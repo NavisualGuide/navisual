@@ -6,7 +6,7 @@ import { mount, unmount } from 'svelte';
 import Pip from './Pip.svelte';
 import { loadPromptCore, type Memory, type PromptCore, type Turn } from './prompt';
 import { ask, logRequest, RelayError, verify, type Answer, type Step, type TrialKind } from './relay';
-import { capture, say, shareScreen, stopSpeaking } from './screen';
+import { capture, freshFrame, say, shareScreen, stopSpeaking } from './screen';
 import { t, type Key } from './i18n';
 import { TRIAL_STEPS } from './config';
 
@@ -125,7 +125,11 @@ export async function start(turnstileToken: string | null): Promise<void> {
   // The home page's task goes at once: the visitor already said what they want to do.
   const handed = trial.pending;
   trial.pending = '';
-  if (handed && trial.sharing && trial.phase === 'running') await go(handed);
+  // The page has just switched from its start card: let the shared screen show that first.
+  if (handed && trial.sharing && trial.phase === 'running') {
+    await freshFrame(video);
+    await go(handed);
+  }
 }
 
 export async function openWindow(): Promise<boolean> {

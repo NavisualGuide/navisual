@@ -28,6 +28,34 @@ export async function shareScreen(video: HTMLVideoElement): Promise<{ stream: Me
 }
 
 /**
+ * Resolves once the video shows a frame presented at least `afterMs` from now, or after `maxMs`.
+ * A shared screen sends a frame only when something on it changes, so a capture taken the moment
+ * the page switches is the picture from before: from the home page, the model's first picture
+ * was still the start card with its start button, and it told the user to press it (2026-12-15,
+ * in Chinese and English). Waited for only there: on a still screen no frame comes, and every
+ * step would wait the whole `maxMs`.
+ */
+export function freshFrame(video: HTMLVideoElement, afterMs = 300, maxMs = 1500): Promise<void> {
+  const since = performance.now() + afterMs;
+  const v = video as HTMLVideoElement & {
+    requestVideoFrameCallback?: (cb: (now: number) => void) => number;
+  };
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, maxMs);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (!v.requestVideoFrameCallback) {
+      setTimeout(done, afterMs);
+      return;
+    }
+    const wait = (now: number) => (now >= since ? done() : v.requestVideoFrameCallback!(wait));
+    v.requestVideoFrameCallback(wait);
+  });
+}
+
+/**
  * Where the floating window sits in a frame of `fw` x `fh`, or null when it cannot be told (a
  * different screen shared than the one the window is on: the scale check fails). Measured on the
  * founder's screen 2026-12-13: the rect lined up exactly at scale 1.
