@@ -645,10 +645,12 @@ pub fn os_context(os: &str) -> String {
 /// never sends it. The trial runs in a browser tab, and a step that sent that tab somewhere else
 /// (the address bar's Ctrl+L, seen live 2026-12-15 on a "turn off these pop-up ads" task) closed
 /// its floating window and ended the guidance. Says what must not happen, not which route to take
-/// (rule 21).
+/// (rule 21). Its first wording ("that tab must stay open") was repeated to the user on nearly
+/// every step of a live run the same day, a Win+I step included, so it now says to keep quiet
+/// about the tab unless a step would touch it.
 #[allow(dead_code)] // read by web/prompt-core only
 pub const WEB_TRIAL_NOTE: &str = "
-[Web trial] The user is following you in Navisual's web trial: a browser tab titled \"Navisual\" with a small floating window (left out of the screenshot). That tab must stay open, or the guidance ends: never have the user type an address into it, reload it or close it. Anything to open in a browser goes in a new tab.
+[Web trial] The user is following you in Navisual's web trial: a browser tab titled \"Navisual\" with a small floating window (left out of the screenshot). Closing, reloading or typing an address into that tab ends the guidance, so anything to open in a browser goes in a new tab. This is for you to know, not to repeat: say nothing about that tab unless a step would otherwise touch it.
 ";
 
 /// `[Keyboard]`: key combos a step named that another program on this computer holds for itself,
