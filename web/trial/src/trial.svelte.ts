@@ -4,8 +4,8 @@
 
 import { mount, unmount } from 'svelte';
 import Pip from './Pip.svelte';
-import { loadPromptCore, type PromptCore } from './prompt';
-import { ask, logRequest, RelayError, verify, type Step, type TrialKind } from './relay';
+import { loadPromptCore, type Memory, type PromptCore } from './prompt';
+import { ask, logRequest, RelayError, verify, type Answer, type Step, type TrialKind } from './relay';
 import { capture, say, shareScreen, stopSpeaking } from './screen';
 import { t, type Key } from './i18n';
 import { TRIAL_STEPS } from './config';
@@ -38,7 +38,12 @@ export const trial = $state({
   /** Steps this browser has left, as the relay last said. */
   remaining: TRIAL_STEPS as number,
   busy: false,
+  /** The task under way, as typed; empty when there is none (a new task's words start one). */
   task: '',
+  /** What the AI calls the task (its `goal`), restated on every later turn as the app does. */
+  goal: '',
+  /** The window's text box. Here, not in the window, so a task the page runs can clear it. */
+  draft: handedTask(),
   /** The home page's task, run as the first step once the screen is shared. */
   pending: handedTask(),
   steps: [] as Step[],
@@ -63,6 +68,12 @@ let pipWin: Window | null = null;
 let pipApp: Record<string, unknown> | null = null;
 let sessionId = '';
 let lastFrame: HTMLCanvasElement | null = null;
+
+/** Kept notes held at most, as the app holds them (session.rs MAX_KEPT_NOTES). */
+const MAX_KEPT_NOTES = 15;
+const emptyMemory = (): Memory => ({ kept: [], plan: [], done: 0, turns: [], rejected: [] });
+/** The session's memory, as the app's `Session` holds it; prompt-core words it on every turn. */
+let memory: Memory = emptyMemory();
 
 const video = document.createElement('video');
 video.muted = true;
@@ -108,6 +119,7 @@ export async function start(turnstileToken: string | null): Promise<void> {
     return;
   }
   trial.phase = trial.phase === 'ended' ? 'ended' : 'running';
+  guardTab();
   await checked;
   await preload();
   // The home page's task goes at once: the visitor already said what they want to do.
@@ -223,15 +235,43 @@ export async function shareWholeScreen() {
   }
 }
 
-/** A new task typed in the window. */
+/** The window's box sent: words that continue the task under way, or start one (App.svelte
+ * `guide`: a reply while guiding keeps the session; from idle it is a new task). */
+export async function submit(text: string) {
+  text = text.trim();
+  if (!text || trial.busy) return;
+  trial.draft = '';
+  if (trial.task) await reply(text);
+  else await go(text);
+}
+
+/** ＋ New task: the task under way and everything remembered about it are dropped. */
+export function newTask() {
+  if (trial.busy) return;
+  stopSpeaking();
+  trial.task = '';
+  trial.goal = '';
+  trial.summary = '';
+  trial.steps = [];
+  trial.idx = 0;
+  trial.needsInput = false;
+  trial.notice = '';
+  trial.shown++;
+  memory = emptyMemory();
+}
+
+/** A new task. */
 export async function go(task: string) {
   task = task.trim();
   if (!task || trial.busy) return;
+  trial.draft = '';
   trial.task = task;
+  trial.goal = task;
   trial.summary = '';
+  memory = emptyMemory();
   sessionId = crypto.randomUUID();
   const c = await preload();
-  await run(c.turn1(task), 'task');
+  await run(c.turn1(task), 'task', { role: 'user', content: task });
 }
 
 /** → Next: the next step of this answer, or a new request once a checkpoint is done. */
@@ -244,26 +284,33 @@ export async function next() {
     return;
   }
   const c = await preload();
+  // The user moved on: what they rejected on the last screen no longer applies (lib.rs).
+  memory.rejected = [];
   // Worded exactly as the app's panel words it (App.svelte, the Next completion).
-  await run(c.continuation(`[User completed: "${cur?.instruction ?? ''}"]`, trial.summary, trial.task), 'next');
+  const line = `[User completed: "${cur?.instruction ?? ''}"]`;
+  await run(c.continuation(line, trial.summary, trial.goal, memory), 'next', { role: 'user', content: line });
 }
 
-/** ✗ Wrong: the app's own correction text (prompts.rs CORRECTION_CONTEXT). */
+/** ✗ Wrong: the app's own correction text, with the steps already rejected on this screen. */
 export async function wrong() {
   if (trial.busy) return;
+  const cur = currentStep();
+  if (cur) memory.rejected.push({ instruction: cur.instruction, target: cur.target_text ?? '' });
   const c = await preload();
-  await run(c.continuation(c.correction, trial.summary, trial.task), 'wrong');
+  const text = c.wrong(trial.goal, memory);
+  // What the list of earlier screens reads: the correction's own first line ("✗ Wrong").
+  await run(text, 'wrong', { role: 'correction', content: text.split('\n')[0] }, trial.summary);
 }
 
-/** The model asked a question; the user's answer goes back as this turn's text. */
+/** Words typed while a task is under way: an answer to the AI's question, or a follow-up. */
 export async function reply(text: string) {
   text = text.trim();
   if (!text || trial.busy) return;
   const c = await preload();
-  await run(c.continuation(text, trial.summary, trial.task), 'reply');
+  await run(c.reply(text, trial.goal, memory), 'reply', { role: 'user', content: text }, trial.summary);
 }
 
-async function run(userText: string, kind: TrialKind) {
+async function run(userText: string, kind: TrialKind, turn: Memory['turns'][number], context = '') {
   if (trial.remaining <= 0) {
     end();
     return;
@@ -276,9 +323,10 @@ async function run(userText: string, kind: TrialKind) {
     const shot = capture(video, pipWin);
     lastFrame = shot.frame;
     trial.shot = `data:image/jpeg;base64,${shot.jpegBase64}`;
-    const a = await ask(core!, userText, shot.jpegBase64, kind, trial.surface);
+    const a = await ask(core!, userText, shot.jpegBase64, kind, trial.surface, context);
     if (a.remaining !== null) trial.remaining = a.remaining;
     trial.summary = a.state_summary ?? trial.summary;
+    remember(a, turn);
     trial.steps = a.steps;
     trial.idx = 0;
     trial.needsInput = a.needs_input === true;
@@ -291,6 +339,39 @@ async function run(userText: string, kind: TrialKind) {
   } finally {
     trial.busy = false;
   }
+}
+
+/** What the app keeps from an answer (lib.rs, after each answer): the user's turn, then the facts
+ * to keep numbered with it, the route and how far along it is, the goal. */
+function remember(a: Answer, turn: Memory['turns'][number]) {
+  memory.turns.push(turn);
+  const norm = (s: string) => s.split(/\s+/).filter(Boolean).join(' ').toLowerCase();
+  for (const k of a.keep) {
+    const text = k.trim();
+    if (!text || memory.kept.some((m) => norm(m.text) === norm(text))) continue;
+    memory.kept.push({ turn: memory.turns.length, text });
+  }
+  memory.kept = memory.kept.slice(-MAX_KEPT_NOTES);
+  if (a.plan_outline.length) memory.plan = a.plan_outline;
+  if (a.plan_completed_count !== undefined) memory.done = a.plan_completed_count;
+  memory.done = Math.max(0, Math.min(memory.done, memory.plan.length));
+  if (a.goal?.trim()) trial.goal = a.goal.trim();
+}
+
+/**
+ * The trial's tab stays open while it guides: leaving it closes the floating window and ends the
+ * trial. A step once had the user type an address into this tab's own address bar (2026-12-15);
+ * the model is now told not to ([Web trial], prompts.rs), and the browser asks before the tab goes.
+ */
+let guarded = false;
+function guardTab() {
+  if (guarded) return;
+  guarded = true;
+  window.addEventListener('beforeunload', (e) => {
+    if (trial.phase !== 'running' || !trial.pipOpen || !trial.task) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
 }
 
 function show() {

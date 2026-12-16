@@ -36,25 +36,117 @@ pub mod locator {
     }
 }
 
-/// What stands where the app puts its window context: only the `[System]` line, as the app sends
-/// it for a whole-screen capture (lib.rs `window_context_text`: no window header, no element list
-/// in a browser). `os` is what the page read from the browser ("Windows 11", "macOS 15.1"); empty
-/// sends nothing, as the app does when it cannot read the version.
-fn system_line(os: &str) -> String {
+/// What stands where the app puts its window context: the `[System]` line, as the app sends it
+/// for a whole-screen capture (lib.rs `window_context_text`: no window header, no element list in
+/// a browser), then the trial's own `[Web trial]` line, then the session's memory as
+/// `with_session_memory` (lib.rs) adds it. `os` is what the page read from the browser
+/// ("Windows 11", "macOS 15.1"); empty sends no `[System]` line, as the app does when it cannot
+/// read the version.
+fn window_context(os: &str, memory: &Memory) -> String {
     let os = os.trim();
-    if os.is_empty() { String::new() } else { prompts::os_context(os) }
+    let system = if os.is_empty() { String::new() } else { prompts::os_context(os) };
+    memory.join(format!("{system}{}", prompts::WEB_TRIAL_NOTE))
+}
+
+/// The session the page holds (trial.svelte.ts), sent in as JSON: what `Session` holds in the
+/// app for the three memory blocks. Missing fields are empty.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Memory {
+    /// Facts the model asked to keep (`keep`), each with the user turn it was kept on.
+    pub kept: Vec<KeptNote>,
+    /// The model's `plan_outline`, and how many of it are done (`plan_completed_count`).
+    pub plan: Vec<String>,
+    pub done: usize,
+    /// The user-side turns so far, oldest first: `user` (a typed task or reply, or the
+    /// `[User completed: ...]` line of a Next) or `correction` (a Wrong).
+    pub turns: Vec<UserTurn>,
+    /// Steps marked ✗ Wrong on the screen the user is still on (lib.rs `rejected_steps`): kept
+    /// through a typed reply, dropped on a Next or a new task. The trial's Wrong has no reason.
+    pub rejected: Vec<Rejected>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Rejected {
+    pub instruction: String,
+    pub target: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct KeptNote {
+    pub turn: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct UserTurn {
+    pub role: String,
+    pub content: String,
+}
+
+impl Memory {
+    /// Read from the page's JSON; anything unreadable is an empty memory, never a failed turn.
+    pub fn parse(json: &str) -> Self {
+        serde_json::from_str(json).unwrap_or_default()
+    }
+
+    /// The context with the memory blocks after it. A browser has no window title and no recall
+    /// tool, and follows no tutorial: the list of earlier screens names turns by what was said.
+    fn join(&self, context: String) -> String {
+        let turns: Vec<prompts::EarlierTurn> = self
+            .turns
+            .iter()
+            .map(|t| prompts::EarlierTurn { role: &t.role, window_title: None, content: &t.content })
+            .collect();
+        prompts::join_memory(
+            context,
+            prompts::kept_notes_block(self.kept.iter().map(|k| (k.turn, k.text.as_str()))),
+            String::new(),
+            prompts::planned_route_block(&self.plan, self.done),
+            prompts::earlier_screens_block(&turns, false),
+        )
+    }
 }
 
 /// The first turn's user text: `prompts::turn1_prompt` with no window context (a browser cannot
-/// read a window title) beyond the `[System]` line.
+/// read a window title) beyond the `[System]` and `[Web trial]` lines. A new task has no memory.
 pub fn turn1_text(task: &str, os: &str, voice_language: &str) -> String {
-    prompts::turn1_prompt(task, &system_line(os), None, voice_language)
+    prompts::turn1_prompt(task, &window_context(os, &Memory::default()), None, voice_language)
 }
 
-/// A Next or Wrong turn's user text: `prompts::continuation_prompt`, the same window context.
-/// `task_line` is the machine-built `[User completed: "…"]` line, or `prompts::CORRECTION_CONTEXT`.
-pub fn continuation_text(task_line: &str, summary: &str, original_task: &str, os: &str, voice_language: &str) -> String {
-    prompts::continuation_prompt(task_line, summary, &system_line(os), original_task, None, voice_language)
+/// A Next, Wrong or typed-reply turn's user text: `prompts::continuation_prompt`, the same window
+/// context with the session's memory. `task_line` is the machine-built `[User completed: "…"]`
+/// line, `prompts::CORRECTION_CONTEXT`, or the user's own words.
+pub fn continuation_text(
+    task_line: &str,
+    summary: &str,
+    goal: &str,
+    os: &str,
+    voice_language: &str,
+    memory: &Memory,
+) -> String {
+    prompts::continuation_prompt(task_line, summary, &window_context(os, memory), goal, None, voice_language)
+}
+
+/// A typed reply mid-task: `prompts::reply_prompt`, as the app sends one (`guide`, `is_reply`).
+/// The state summary is not in this text; the page sends it beside, as `[Context]`.
+pub fn reply_text(text: &str, goal: &str, os: &str, voice_language: &str, memory: &Memory) -> String {
+    prompts::reply_prompt(text, &window_context(os, memory), goal, None, voice_language)
+}
+
+/// A ✗ Wrong turn: `prompts::correction_text` with the steps already rejected, then
+/// `prompts::correction_prompt`, as `send_correction` builds it. The summary goes as `[Context]`.
+pub fn wrong_text(goal: &str, os: &str, voice_language: &str, memory: &Memory) -> String {
+    let rejected: Vec<prompts::RejectedStep> = memory
+        .rejected
+        .iter()
+        .map(|r| prompts::RejectedStep { instruction: r.instruction.clone(), target: r.target.clone(), reason: None })
+        .collect();
+    let text = prompts::correction_text(&rejected, None);
+    prompts::correction_prompt(&text, &window_context(os, memory), goal, None, voice_language)
 }
 
 // ---- The browser's door: plain C-ABI exports, no wasm-bindgen (spike only). ----
@@ -101,11 +193,6 @@ pub extern "C" fn system_prompt_out() -> usize {
 }
 
 #[no_mangle]
-pub extern "C" fn correction_out() -> usize {
-    set_out(prompts::CORRECTION_CONTEXT.to_string())
-}
-
-#[no_mangle]
 pub extern "C" fn tool_out() -> usize {
     set_out(prompts::navigate_step_tool().to_string())
 }
@@ -133,11 +220,47 @@ pub unsafe extern "C" fn continuation_out(
     goal: *mut u8, goal_len: usize,
     os: *mut u8, os_len: usize,
     lang: *mut u8, lang_len: usize,
+    memory: *mut u8, memory_len: usize,
 ) -> usize {
     let line = read_str(line, line_len);
     let summary = read_str(summary, summary_len);
     let goal = read_str(goal, goal_len);
     let os = read_str(os, os_len);
     let lang = read_str(lang, lang_len);
-    set_out(continuation_text(&line, &summary, &goal, &os, &lang))
+    let memory = Memory::parse(&read_str(memory, memory_len));
+    set_out(continuation_text(&line, &summary, &goal, &os, &lang, &memory))
+}
+
+/// # Safety
+/// Every string must come from `alloc` (ownership passes back here and they are freed).
+#[no_mangle]
+pub unsafe extern "C" fn reply_out(
+    text: *mut u8, text_len: usize,
+    goal: *mut u8, goal_len: usize,
+    os: *mut u8, os_len: usize,
+    lang: *mut u8, lang_len: usize,
+    memory: *mut u8, memory_len: usize,
+) -> usize {
+    let text = read_str(text, text_len);
+    let goal = read_str(goal, goal_len);
+    let os = read_str(os, os_len);
+    let lang = read_str(lang, lang_len);
+    let memory = Memory::parse(&read_str(memory, memory_len));
+    set_out(reply_text(&text, &goal, &os, &lang, &memory))
+}
+
+/// # Safety
+/// Every string must come from `alloc` (ownership passes back here and they are freed).
+#[no_mangle]
+pub unsafe extern "C" fn wrong_out(
+    goal: *mut u8, goal_len: usize,
+    os: *mut u8, os_len: usize,
+    lang: *mut u8, lang_len: usize,
+    memory: *mut u8, memory_len: usize,
+) -> usize {
+    let goal = read_str(goal, goal_len);
+    let os = read_str(os, os_len);
+    let lang = read_str(lang, lang_len);
+    let memory = Memory::parse(&read_str(memory, memory_len));
+    set_out(wrong_text(&goal, &os, &lang, &memory))
 }

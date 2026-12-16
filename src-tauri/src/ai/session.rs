@@ -32,13 +32,8 @@ const EVICTION_BATCH: usize = 6;
 /// bound in a chatty session. Oldest-first eviction: if the goal has been restated since, the
 /// first phrasing is the stale one.
 const MAX_PINNED_TURNS: usize = 5;
-/// Earlier turns the list of earlier screens names at most, most recent kept. Each line is about
-/// 20 tokens; past this the oldest are counted rather than listed.
-const MAX_EARLIER_SCREENS: usize = 40;
 /// Screenshots kept in memory for `recall` (H6), newest last.
 const MAX_RECALL_SCREENS: usize = 12;
-/// What the user said, cut to this many characters per line of that list.
-const EARLIER_SAID_CHARS: usize = 80;
 /// Kept notes held at most; past this the oldest goes. About 15 tokens each.
 const MAX_KEPT_NOTES: usize = 15;
 
@@ -391,42 +386,17 @@ impl Session {
     /// model on its own turn; this only says which turn it belonged to. `offer_recall` names the
     /// H6 tool in the heading when that tool is offered. Empty before the second turn.
     pub fn earlier_screens(&self, offer_recall: bool) -> String {
-        let turns: Vec<&Turn> = self
+        let turns: Vec<crate::ai::prompts::EarlierTurn> = self
             .conversation
             .iter()
             .filter(|t| matches!(t.role.as_str(), "user" | "correction"))
+            .map(|t| crate::ai::prompts::EarlierTurn {
+                role: &t.role,
+                window_title: t.window_title.as_deref(),
+                content: &t.content,
+            })
             .collect();
-        if turns.is_empty() {
-            return String::new();
-        }
-        let mut out = String::from(if offer_recall {
-            "[Earlier screens] Screenshots from earlier turns of this session; recall(turn) shows one again."
-        } else {
-            "[Earlier screens] The window and what the user said on each earlier turn of this session."
-        });
-        let skip = turns.len().saturating_sub(MAX_EARLIER_SCREENS);
-        if skip > 0 {
-            out.push_str(&format!("\n({skip} earlier turns not listed)"));
-        }
-        for (i, t) in turns.iter().enumerate().skip(skip) {
-            // A correction's content opens with the app's own wording ("The user pressed the
-            // 'wrong' button..."), which cut at 80 characters left out the one part that
-            // differs: the user's note. List it as what the user said.
-            let note = t.content.rsplit_once("User note: ").map(|(_, n)| n.trim()).filter(|n| !n.is_empty());
-            let said_full = match note {
-                Some(note) if t.role == "correction" => format!("\u{2717} Wrong: {note}"),
-                None if t.role == "correction" && t.content.starts_with(crate::ai::prompts::CORRECTION_CONTEXT) => {
-                    "\u{2717} Wrong".to_string()
-                }
-                _ => t.content.clone(),
-            };
-            let said: String = said_full.chars().take(EARLIER_SAID_CHARS).collect();
-            match t.window_title.as_deref() {
-                Some(title) => out.push_str(&format!("\nturn {}: {title} -- \"{said}\"", i + 1)),
-                None => out.push_str(&format!("\nturn {}: \"{said}\"", i + 1)),
-            }
-        }
-        out
+        crate::ai::prompts::earlier_screens_block(&turns, offer_recall)
     }
 
     /// Add the facts a turn asked to keep, numbered with the latest user turn. A fact already kept
@@ -454,14 +424,7 @@ impl Session {
     /// The kept notes as the model reads them back, word for word, with the turn each was kept
     /// on. Empty when there are none.
     pub fn kept_notes(&self) -> String {
-        if self.kept.is_empty() {
-            return String::new();
-        }
-        let mut out = String::from("[Kept notes] Facts kept on earlier turns of this session, word for word:");
-        for k in &self.kept {
-            out.push_str(&format!("\n- (turn {}) {}", k.turn, k.text));
-        }
-        out
+        crate::ai::prompts::kept_notes_block(self.kept.iter().map(|k| (k.turn, k.text.as_str())))
     }
 
     /// The plan the model set on earlier turns and how far along it is, as the user sees it in
@@ -469,23 +432,7 @@ impl Session {
     /// its summary: on the founder's 23-call K2 session it rewrote the list nine times, between
     /// four and seven milestones, and the progress bar ran backwards. Empty until a plan exists.
     pub fn planned_route(&self) -> String {
-        if self.plan_outline.is_empty() {
-            return String::new();
-        }
-        let done = self.plan_completed_count.min(self.plan_outline.len());
-        let mut out = format!(
-            "[Planned route] The plan_outline you set earlier, as the user sees it: {done} of {} done.",
-            self.plan_outline.len()
-        );
-        for (i, m) in self.plan_outline.iter().enumerate() {
-            let mark = match i.cmp(&done) {
-                std::cmp::Ordering::Less => " (done)",
-                std::cmp::Ordering::Equal => " (current)",
-                std::cmp::Ordering::Greater => "",
-            };
-            out.push_str(&format!("\n{}. {m}{mark}", i + 1));
-        }
-        out
+        crate::ai::prompts::planned_route_block(&self.plan_outline, self.plan_completed_count)
     }
 
     /// Record what was drawn for this turn's step, once the locator has decided it.

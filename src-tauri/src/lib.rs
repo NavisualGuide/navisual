@@ -3297,12 +3297,8 @@ fn with_session_memory(
     if !tutorial.is_empty() {
         log::info!("[tutorial] this turn carries the list ({} chars)", tutorial.chars().count());
     }
-    let mut parts = vec![window_context, s.kept_notes(), tutorial, s.planned_route()];
-    if list_on {
-        parts.push(s.earlier_screens(offer_recall));
-    }
-    parts.retain(|p| !p.is_empty());
-    parts.join("\n")
+    let earlier = if list_on { s.earlier_screens(offer_recall) } else { String::new() };
+    crate::ai::prompts::join_memory(window_context, s.kept_notes(), tutorial, s.planned_route(), earlier)
 }
 
 /// What the panel is told of a failed request: a code it translates where one fits, else the
@@ -6858,17 +6854,7 @@ async fn send_correction_inner(
     };
 
     let rejected = state.guidance.lock().rejected_steps.clone();
-    let mut user_text_owned = crate::ai::prompts::CORRECTION_CONTEXT.to_string();
-    let rejected_block = crate::ai::prompts::rejected_steps_block(&rejected);
-    if !rejected_block.is_empty() {
-        user_text_owned.push('\n');
-        user_text_owned.push_str(&rejected_block);
-    }
-    // The note stays last: the list of earlier screens reads it from after "User note: ".
-    if let Some(n) = note.as_deref().filter(|n| !n.trim().is_empty()) {
-        user_text_owned.push_str(if rejected_block.is_empty() { " User note: " } else { "\nUser note: " });
-        user_text_owned.push_str(n);
-    }
+    let user_text_owned = crate::ai::prompts::correction_text(&rejected, note.as_deref());
 
     let info = new_hwnd.map(capture::get_window_prompt_info);
     let focus = guide_focus(note.as_deref().unwrap_or(""), router.session_manager.current_session.as_ref());
@@ -6917,17 +6903,13 @@ async fn send_correction_inner(
         .unwrap_or_default();
     // Honor the sticky session language sample here too (a correction is a continuation).
     let reply_sample = state.guidance.lock().reply_lang_sample.clone();
-    let anchor = crate::ai::prompts::reply_language_directive(
-        reply_sample.as_deref(),
+    let final_user_text = crate::ai::prompts::correction_prompt(
+        &user_text_owned,
+        &window_context,
         &original_task,
+        reply_sample.as_deref(),
         &router.config.voice_language,
     );
-
-    let final_user_text = if !window_context.is_empty() {
-        format!("{user_text_owned}\n{window_context}{anchor}")
-    } else {
-        format!("{user_text_owned}{anchor}")
-    };
     let user_text = final_user_text.as_str();
 
     // Streaming-first surfacing: as the instruction streams in token-by-token,

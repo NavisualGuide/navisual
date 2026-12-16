@@ -102,6 +102,11 @@ export interface Answer {
   steps: Step[];
   state_summary?: string;
   needs_input?: boolean;
+  /** The session-memory fields the app reads back (lib.rs, after each answer). */
+  keep: string[];
+  plan_outline: string[];
+  plan_completed_count?: number;
+  goal?: string;
   model: string;
   remaining: number | null;
 }
@@ -122,7 +127,16 @@ export function downloadClick(where: 'start' | 'window' | 'ended') {
 /** One step request: the app's system prompt and tool, this turn's text, one screenshot. */
 /** What the step's picture was of (the share's displaySurface): the relay counts how many share
  * only a window or a tab, whose pictures leave out the menus they open. */
-export async function ask(core: PromptCore, userText: string, jpegBase64: string, kind: TrialKind, surface: string): Promise<Answer> {
+/** `context`: the state summary, sent as the app sends it beside a typed reply or a Wrong
+ * (managed.rs `build_messages`: a `[Context]` part before the picture). */
+export async function ask(
+  core: PromptCore,
+  userText: string,
+  jpegBase64: string,
+  kind: TrialKind,
+  surface: string,
+  context = '',
+): Promise<Answer> {
   const r = await post({
     model: 'managed',
     tier: 'speed',
@@ -132,6 +146,7 @@ export async function ask(core: PromptCore, userText: string, jpegBase64: string
       {
         role: 'user',
         content: [
+          ...(context ? [{ type: 'text', text: `[Context] ${context}` }] : []),
           { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${jpegBase64}` } },
           { type: 'text', text: userText },
         ],
@@ -152,9 +167,18 @@ export async function ask(core: PromptCore, userText: string, jpegBase64: string
     steps,
     state_summary: typeof args.state_summary === 'string' ? args.state_summary : undefined,
     needs_input: args.needs_input === true,
+    keep: strings(args.keep),
+    plan_outline: strings(args.plan_outline),
+    plan_completed_count: typeof args.plan_completed_count === 'number' ? args.plan_completed_count : undefined,
+    goal: typeof args.goal === 'string' ? args.goal : undefined,
     model: model || (typeof body.model === 'string' ? body.model : ''),
     remaining: left !== null && left !== '' ? Number(left) : null,
   };
+}
+
+/** A list of strings from a lax field: anything else is dropped, as the app's lax parse does. */
+function strings(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && !!x.trim()) : [];
 }
 
 /** The tool call's arguments, from a Chat Completions or a Responses answer (the relay sends

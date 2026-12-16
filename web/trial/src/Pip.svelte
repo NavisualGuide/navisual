@@ -3,16 +3,15 @@
   // picture, and the buttons. It lives in its own document, so focus, timers and events here
   // belong to that window. Laid out like the app's panel (src/App.svelte): titlebar with the
   // goldfish, the task box over the orange button, the step in a card, the action row.
-  import { trial, go, next, wrong, reply, share, shareWholeScreen, stopSharing, speakAgain, currentStep, frame, shotUrl } from './trial.svelte';
+  import { trial, submit, newTask, next, wrong, share, shareWholeScreen, stopSharing, speakAgain, currentStep, frame, shotUrl } from './trial.svelte';
   import { downloadClick } from './relay';
   import { drawZoom } from './screen';
   import { t, siteUrl, downloadLabel } from './i18n';
   import { FISH } from './fish';
   import { DWELL_MS, TRIAL_STEPS } from './config';
 
-  // The home page's task, if any, stays in the box like a typed one.
-  let task = $state(trial.pending || trial.task);
-  let answer = $state('');
+  /** The step's text to paste was copied (the button says so until the next step). */
+  let copied = $state(false);
   let zoom: HTMLCanvasElement | undefined = $state();
   let hasBox = $state(false);
   let dwelling = $state(false);
@@ -27,6 +26,7 @@
   $effect(() => {
     void trial.shown;
     whole = false;
+    copied = false;
     const f = frame();
     const s = currentStep();
     hasBox = !!(zoom && f && s && drawZoom(zoom, f, s.target_bbox));
@@ -68,6 +68,20 @@
     };
   });
 
+  /** Copy the step's `clipboard` text, which the app puts on the clipboard itself. A page may
+   * write the clipboard only on a click, and only from the window clicked: this one. */
+  async function copyClip(text: string, el: HTMLElement) {
+    try {
+      await el.ownerDocument.defaultView!.navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      // Refused: select the text, so Ctrl+C copies it.
+      const sel = el.ownerDocument.getSelection();
+      const code = el.parentElement?.querySelector('code');
+      if (sel && code) sel.selectAllChildren(code);
+    }
+  }
+
   function startDwell() {
     if (trial.busy || !step) return;
     dwelling = true;
@@ -101,9 +115,17 @@
       <a class="btn-primary full big" href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('ended')}>{downloadLabel()}</a>
     {:else}
       <section class="task">
-        <textarea bind:value={task} placeholder={t('taskPlaceholder')} rows="2"
-          onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(task); } }}></textarea>
-        <button class="btn-primary full" disabled={trial.busy || !task.trim()} onclick={() => go(task)}>{t('go')}</button>
+        <textarea bind:value={trial.draft} rows="2"
+          placeholder={!trial.task ? t('taskPlaceholder') : trial.needsInput ? t('answerPlaceholder') : t('followUpPlaceholder')}
+          onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(trial.draft); } }}></textarea>
+        <div class="send-row">
+          <button class="btn-primary grow" disabled={trial.busy || !trial.draft.trim()} onclick={() => submit(trial.draft)}>
+            {!trial.task ? t('go') : trial.needsInput ? t('sendAnswer') : t('followUp')}
+          </button>
+          {#if trial.task}
+            <button class="new-task" disabled={trial.busy} onclick={newTask}>{t('newTask')}</button>
+          {/if}
+        </div>
       </section>
 
       {#if !trial.sharing}
@@ -118,6 +140,13 @@
           {:else if step}
             {#if multi}<span class="counter">{t('stepOf', { i: trial.idx + 1, n: trial.steps.length })}</span>{/if}
             <p class="text">{step.instruction}</p>
+            {#if step.clipboard?.trim()}
+              <div class="paste">
+                <span class="paste-label">{t('pasteLabel')}</span>
+                <code>{step.clipboard}</code>
+                <button class="copy" onclick={(e) => copyClip(step.clipboard ?? '', e.currentTarget)}>{copied ? t('copied') : t('copy')}</button>
+              </div>
+            {/if}
           {:else}
             <p class="idle">{t('idle')}</p>
           {/if}
@@ -142,14 +171,6 @@
           {/if}
           {#if !trial.busy && shotUrl() && (step || trial.notice)}
             <button class="link" onclick={() => (whole = !whole)}>{whole ? t('hideShot') : t('seeShot')}</button>
-          {/if}
-
-          {#if trial.needsInput && step && !trial.busy}
-            <div class="answer">
-              <input bind:value={answer} placeholder={t('answerPlaceholder')}
-                onkeydown={(e) => { if (e.key === 'Enter') { reply(answer); answer = ''; } }} />
-              <button class="btn-primary" onclick={() => { reply(answer); answer = ''; }} disabled={!answer.trim()}>{t('answer')}</button>
-            </div>
           {/if}
 
           {#if step && !trial.busy}
@@ -222,8 +243,7 @@
     flex-direction: column;
     gap: 6px;
   }
-  textarea,
-  input {
+  textarea {
     width: 100%;
     box-sizing: border-box;
     font-family: inherit;
@@ -240,8 +260,7 @@
       border-color 120ms ease-out,
       box-shadow 120ms ease-out;
   }
-  textarea:focus,
-  input:focus {
+  textarea:focus {
     border-color: var(--accent-500);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
@@ -303,9 +322,48 @@
   canvas.hidden {
     display: none;
   }
-  .answer {
+  .send-row {
     display: flex;
     gap: 6px;
+  }
+  .grow {
+    flex: 1;
+  }
+  /* ＋ New task: quiet, like ✗ Wrong, so the orange button stays the one to press. */
+  .new-task,
+  .copy {
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid var(--border-strong);
+    font-size: 12px;
+    padding: 5px 12px;
+    white-space: nowrap;
+  }
+  .new-task:hover:not(:disabled),
+  .copy:hover {
+    color: var(--text-primary);
+    border-color: var(--accent-500);
+  }
+  /* The text the step says to paste, which the app would have put on the clipboard. */
+  .paste {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+  }
+  .paste-label {
+    color: var(--text-secondary);
+  }
+  .paste code {
+    flex: 1 1 160px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    user-select: all;
+    background: var(--surface-0);
+    border-radius: var(--r-sm);
+    padding: 4px 8px;
+    font-family: ui-monospace, Consolas, monospace;
   }
   .wrong-row {
     margin-top: 4px;

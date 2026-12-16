@@ -437,6 +437,40 @@ again, however it is worded:",
     out
 }
 
+/// A ✗ Wrong turn's own text: `CORRECTION_CONTEXT`, the steps already rejected on this screen,
+/// then the user's note. The note stays last: the list of earlier screens reads it from after
+/// "User note: ".
+pub fn correction_text(rejected: &[RejectedStep], note: Option<&str>) -> String {
+    let mut out = CORRECTION_CONTEXT.to_string();
+    let rejected_block = rejected_steps_block(rejected);
+    if !rejected_block.is_empty() {
+        out.push('\n');
+        out.push_str(&rejected_block);
+    }
+    if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
+        out.push_str(if rejected_block.is_empty() { " User note: " } else { "\nUser note: " });
+        out.push_str(n);
+    }
+    out
+}
+
+/// A ✗ Wrong turn's user message: its text, the window context under it, the reply-language
+/// anchor at the tail. The state summary rides separately, as on a typed reply.
+pub fn correction_prompt(
+    correction: &str,
+    window_context: &str,
+    original_task: &str,
+    reply_sample: Option<&str>,
+    voice_language: &str,
+) -> String {
+    let anchor = reply_language_directive(reply_sample, original_task, voice_language);
+    if window_context.is_empty() {
+        format!("{correction}{anchor}")
+    } else {
+        format!("{correction}\n{window_context}{anchor}")
+    }
+}
+
 /// Whether a corrected step gives back one the user ruled out: the same target after "already
 /// done" or "wrong action", or the same instruction after any reason that bars a repeat. The
 /// local guard behind `rejected_steps_block` -- a model that repeats itself anyway is not shown
@@ -607,6 +641,16 @@ pub fn os_context(os: &str) -> String {
     )
 }
 
+/// The web trial's own line (web/prompt-core), under the `[System]` line on every turn. The app
+/// never sends it. The trial runs in a browser tab, and a step that sent that tab somewhere else
+/// (the address bar's Ctrl+L, seen live 2026-12-15 on a "turn off these pop-up ads" task) closed
+/// its floating window and ended the guidance. Says what must not happen, not which route to take
+/// (rule 21).
+#[allow(dead_code)] // read by web/prompt-core only
+pub const WEB_TRIAL_NOTE: &str = "
+[Web trial] The user is following you in Navisual's web trial: a browser tab titled \"Navisual\" with a small floating window (left out of the screenshot). That tab must stay open, or the guidance ends: never have the user type an address into it, reload it or close it. Anything to open in a browser goes in a new tab.
+";
+
 /// `[Keyboard]`: key combos a step named that another program on this computer holds for itself,
 /// found by `held_keys::probe`. In L1 step 3 NVIDIA's overlay took Word's Alt+F9 and opened its
 /// Record dialog; the screenshot cannot show who receives a key. The line says what to avoid, not
@@ -635,6 +679,101 @@ pub fn goal_anchor(task_description: &str) -> String {
          If the current screen shows it is already achieved, say so instead of inventing \
          another step."
     )
+}
+
+// ---- The session's memory, as the model reads it back (session.rs keeps the facts). ----
+// Here rather than in session.rs so the web trial (web/prompt-core) words them the same way:
+// it holds its session in the page and has no `Session`.
+
+/// Earlier turns the list of earlier screens names at most, most recent kept. Each line is about
+/// 20 tokens; past this the oldest are counted rather than listed.
+pub const MAX_EARLIER_SCREENS: usize = 40;
+/// What the user said, cut to this many characters per line of that list.
+pub const EARLIER_SAID_CHARS: usize = 80;
+
+/// One earlier user-side turn for the list of earlier screens: `correction` or `user`, the
+/// window it was on when one is known, and what the turn's text was.
+pub struct EarlierTurn<'a> {
+    pub role: &'a str,
+    pub window_title: Option<&'a str>,
+    pub content: &'a str,
+}
+
+/// The list of earlier screens: one line per earlier user turn -- its number, the window it was
+/// on, what the user said. `offer_recall` names the recall tool in the heading when it is
+/// offered. Empty when there are no earlier turns. See `Session::earlier_screens`.
+pub fn earlier_screens_block(turns: &[EarlierTurn], offer_recall: bool) -> String {
+    if turns.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(if offer_recall {
+        "[Earlier screens] Screenshots from earlier turns of this session; recall(turn) shows one again."
+    } else {
+        "[Earlier screens] The window and what the user said on each earlier turn of this session."
+    });
+    let skip = turns.len().saturating_sub(MAX_EARLIER_SCREENS);
+    if skip > 0 {
+        out.push_str(&format!("\n({skip} earlier turns not listed)"));
+    }
+    for (i, t) in turns.iter().enumerate().skip(skip) {
+        // A correction's content opens with the app's own wording ("The user pressed the
+        // 'wrong' button..."), which cut at 80 characters left out the one part that
+        // differs: the user's note. List it as what the user said.
+        let note = t.content.rsplit_once("User note: ").map(|(_, n)| n.trim()).filter(|n| !n.is_empty());
+        let said_full = match note {
+            Some(note) if t.role == "correction" => format!("\u{2717} Wrong: {note}"),
+            None if t.role == "correction" && t.content.starts_with(CORRECTION_CONTEXT) => "\u{2717} Wrong".to_string(),
+            _ => t.content.to_string(),
+        };
+        let said: String = said_full.chars().take(EARLIER_SAID_CHARS).collect();
+        match t.window_title.filter(|w| !w.trim().is_empty()) {
+            Some(title) => out.push_str(&format!("\nturn {}: {title} -- \"{said}\"", i + 1)),
+            None => out.push_str(&format!("\nturn {}: \"{said}\"", i + 1)),
+        }
+    }
+    out
+}
+
+/// The kept notes, word for word, each with the turn it was kept on. Empty when there are none.
+pub fn kept_notes_block<'a>(notes: impl IntoIterator<Item = (usize, &'a str)>) -> String {
+    let mut out = String::from("[Kept notes] Facts kept on earlier turns of this session, word for word:");
+    let mut any = false;
+    for (turn, text) in notes {
+        out.push_str(&format!("\n- (turn {turn}) {text}"));
+        any = true;
+    }
+    if any { out } else { String::new() }
+}
+
+/// The plan the model set on earlier turns and how far along it is, as the user sees it. Empty
+/// until a plan exists. See `Session::planned_route`.
+pub fn planned_route_block(plan_outline: &[String], completed: usize) -> String {
+    if plan_outline.is_empty() {
+        return String::new();
+    }
+    let done = completed.min(plan_outline.len());
+    let mut out = format!(
+        "[Planned route] The plan_outline you set earlier, as the user sees it: {done} of {} done.",
+        plan_outline.len()
+    );
+    for (i, m) in plan_outline.iter().enumerate() {
+        let mark = match i.cmp(&done) {
+            std::cmp::Ordering::Less => " (done)",
+            std::cmp::Ordering::Equal => " (current)",
+            std::cmp::Ordering::Greater => "",
+        };
+        out.push_str(&format!("\n{}. {m}{mark}", i + 1));
+    }
+    out
+}
+
+/// The window context with the session's memory after it, in the order `with_session_memory`
+/// (lib.rs) puts them: kept notes, the tutorial, the planned route, the earlier screens. Each
+/// only when it has anything in it.
+pub fn join_memory(window_context: String, kept: String, tutorial: String, route: String, earlier: String) -> String {
+    let mut parts = vec![window_context, kept, tutorial, route, earlier];
+    parts.retain(|p| !p.is_empty());
+    parts.join("\n")
 }
 
 pub fn initial_context_template(task_description: &str) -> String {
