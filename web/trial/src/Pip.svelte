@@ -5,6 +5,8 @@
   // goldfish, the task box over the orange button, the step in a card, the action row.
   import { trial, submit, newTask, next, wrong, share, shareWholeScreen, stopSharing, speakAgain, currentStep, frame, shotUrl } from './trial.svelte';
   import { downloadClick } from './relay';
+  import Register from './Register.svelte';
+  import { offerLive } from './signup.svelte';
   import { drawZoom } from './screen';
   import { t, siteUrl, downloadLabel } from './i18n';
   import { FISH } from './fish';
@@ -112,6 +114,7 @@
         <p class="text">{t('errExhausted', { n: TRIAL_STEPS })}</p>
         <p class="note">{t('ended')}</p>
       </section>
+      {#if offerLive()}<section class="card"><Register compact /></section>{/if}
       <a class="btn-primary full big" href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('ended')}>{downloadLabel()}</a>
     {:else}
       <section class="task">
@@ -133,6 +136,8 @@
           <p class="warn">{trial.notice || t('shareFailed')}</p>
         </section>
         <button class="btn-primary full" onclick={share}>{t('shareAgain')}</button>
+        <!-- Sharing stopped: often the end of a task, a moment to register (8.5). -->
+        {#if trial.shown > 0 && offerLive()}<section class="card"><Register compact /></section>{/if}
       {:else}
         <section class="card" aria-live="polite">
           {#if trial.busy}

@@ -8,6 +8,8 @@
   import { FISH } from './fish';
   import { downloadClick } from './relay';
   import { TRIAL_STEPS, TURNSTILE_SITE_KEY } from './config';
+  import Register from './Register.svelte';
+  import { offerLive } from './signup.svelte';
 
   const ok = supported();
   const isMac = osName() === 'macOS';
@@ -140,6 +142,12 @@
       {#if !trial.pipOpen}<button class="btn-primary" onclick={openWindow}>{t('reopen')}</button>{/if}
       {#if trial.notice && !trial.pipOpen}<p class="notice">{trial.notice}</p>{/if}
     </section>
+  {/if}
+
+  <!-- Registering (web-trial-plan.md 8.5): once a step has been shown, or the steps are used up.
+       Here as well as in the window, since closing the window brings the user back to this page. -->
+  {#if ok && !trial.unsupported && (trial.shown > 0 || trial.phase === 'ended') && offerLive()}
+    <section class="card"><Register /></section>
   {/if}
 
   <!-- One orange action on the page: Start while there is one, the download once it has ended. -->

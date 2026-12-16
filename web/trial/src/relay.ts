@@ -9,7 +9,7 @@ interface Session {
   access_token: string;
   refresh_token: string;
   expires_at: number;
-  user?: { id?: string };
+  user?: { id?: string; email?: string; is_anonymous?: boolean };
 }
 
 const SESSION_KEY = 'navisual_trial_session';
@@ -230,4 +230,79 @@ export async function logRequest(task: string, model: string, targetText: string
   } catch {
     // best effort
   }
+}
+
+// ── Registering (web-trial-plan.md 8.5) ──────────────────────────────────────────────────────
+// The anonymous user this browser is gets an email in place, as the app's sign-up does
+// (server.rs add_email_to_anonymous): GoTrue mails an email_change code, and verifying it makes
+// the same user id a registered account. The trial's step count is kept by user id, so it carries
+// on. No coins here: the claim needs the app's device hash.
+
+/** Why registering failed, in words the page has (i18n reg* keys); 'other' carries the message. */
+export class RegisterError extends Error {
+  constructor(
+    public code: 'tooSoon' | 'wrong' | 'badEmail' | 'taken' | 'other',
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** GoTrue's answer, sorted as the app sorts it (server.rs classify_auth_error). */
+async function registerError(r: Response): Promise<RegisterError> {
+  let code = '';
+  let msg = `${r.status}`;
+  try {
+    const b = await r.json();
+    code = String(b?.error_code ?? '').toLowerCase();
+    msg = String(b?.msg ?? b?.error_description ?? b?.message ?? b?.error ?? msg);
+  } catch {
+    // not JSON
+  }
+  const low = msg.toLowerCase();
+  if (r.status === 429 || code.startsWith('over_') || low.includes('only request this after'))
+    return new RegisterError('tooSoon', msg);
+  if (code === 'otp_expired' || (low.includes('token') && (low.includes('expired') || low.includes('invalid'))))
+    return new RegisterError('wrong', msg);
+  if (code === 'email_address_invalid' || low.includes('unable to validate email') || low.includes('invalid format'))
+    return new RegisterError('badEmail', msg);
+  if (code === 'email_exists' || (low.includes('already') && (low.includes('regist') || low.includes('exist'))))
+    return new RegisterError('taken', msg);
+  return new RegisterError('other', msg);
+}
+
+/** The email this browser registered with, or '' while it is anonymous. */
+export function registeredEmail(): string {
+  try {
+    const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null') as Session | null;
+    return s?.user && s.user.is_anonymous === false && s.user.email ? s.user.email : '';
+  } catch {
+    return '';
+  }
+}
+
+async function authCall(method: string, path: string, body: unknown, bearer = true): Promise<Response> {
+  const headers: Record<string, string> = { apikey: PUBLISHABLE_KEY, 'Content-Type': 'application/json' };
+  if (bearer) headers.Authorization = `Bearer ${(await session()).access_token}`;
+  return fetch(SUPABASE_URL + path, { method, headers, body: JSON.stringify(body) });
+}
+
+/** Send a code to `email`, to be added to this browser's anonymous user. */
+export async function sendRegisterCode(email: string): Promise<void> {
+  const r = await authCall('PUT', '/auth/v1/user', { email });
+  if (!r.ok) throw await registerError(r);
+}
+
+export async function resendRegisterCode(email: string): Promise<void> {
+  const r = await authCall('POST', '/auth/v1/resend', { type: 'email_change', email });
+  if (!r.ok) throw await registerError(r);
+}
+
+/** Check the code. The session GoTrue answers with is the same user, now registered: it replaces
+ * the stored one. */
+export async function verifyRegisterCode(email: string, code: string): Promise<void> {
+  const r = await authCall('POST', '/auth/v1/verify', { type: 'email_change', email, token: code }, false);
+  if (!r.ok) throw await registerError(r);
+  const s = (await r.json()) as Session;
+  if (s?.access_token) localStorage.setItem(SESSION_KEY, JSON.stringify(s));
 }

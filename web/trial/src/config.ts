@@ -26,3 +26,13 @@ export const SITE = 'https://navisualguide.com';
 // Resting the mouse on Next continues: a hover does not make the small window the active one,
 // so a menu open in the guided app stays open (web-trial-plan.md 7.1).
 export const DWELL_MS = 1000;
+
+// The registration offer (web-trial-plan.md 8.5): the NEWYEAR2027 campaign, written down here as
+// the home page's strip writes it. The page cannot ask the relay (its offer needs a device hash),
+// so retuning or closing the campaign means changing this too (run-promotion skill, section 6).
+// Past ENDS_AT the card is not shown. ENDS_AT is Beijing 23:59:59 on 31 March, as the campaign row.
+export const PROMO = {
+  coins: 500,
+  endsAt: Date.parse('2027-03-31T15:59:59Z'),
+  ends: { en: '31 March 2027', zh: '2027 年 3 月 31 日' },
+};
