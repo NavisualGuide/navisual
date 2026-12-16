@@ -1,6 +1,6 @@
 [package]
 name = "navisual-backend"
-version = "0.8.1"
+version = "0.8.2"
 description = "Navisual — Rust/Tauri backend"
 authors = ["Navisual"]
 license = "FSL-1.1-ALv2"
