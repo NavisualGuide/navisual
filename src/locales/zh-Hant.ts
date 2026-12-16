@@ -47,6 +47,7 @@ export const zhHant: Partial<Record<MessageKey, string>> = {
   "acct.verifying": "驗證中…",
   "acct.verifyFinish": "驗證並完成",
   "acct.resendCode": "重新寄送驗證碼",
+  "acct.codeHelp": "沒收到郵件？可能要等一兩分鐘。也看看垃圾郵件資料夾，再按「重新寄送驗證碼」。",
   "acct.otherEmail": "改用其他電子郵件",
   "acct.signedOutNote": "已登出 —— 你回到了免費檔。",
   "acct.signedOutNoteByok": "已登出。",

@@ -10065,11 +10065,27 @@ async fn sign_out(
 
 /// Current account email + anonymous flag, for the Account UI.
 #[tauri::command]
-async fn get_account_info(state: State<'_, AppState>) -> Result<server::AccountInfo, String> {
+async fn get_account_info(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<server::AccountInfo, String> {
     let (url, key, token) = managed_auth_ctx(&state).await?;
-    server::get_account_info(&url, &key, &token)
-        .await
-        .map_err(|e| e.to_string())
+    match server::get_account_info(&url, &key, &token).await {
+        Ok(info) => Ok(info),
+        Err(e) if e.downcast_ref::<server::AuthError>().is_some_and(|a| a.session_gone()) => {
+            // Ended elsewhere: every call with it fails, signing out included, and the
+            // panel could neither send a code nor sign out (2026-12-16). Start over as
+            // a fresh anonymous user, as signing out here would have.
+            log::warn!("[auth] this device's session was ended elsewhere ({e}); starting over signed out");
+            reset_to_anonymous(&state, &url, &key).await?;
+            emit_account_changed(&app);
+            let token = acct_session_token(&state).await?;
+            server::get_account_info(&url, &key, &token)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Permanently delete the account (service-role Edge Function), then fall back to

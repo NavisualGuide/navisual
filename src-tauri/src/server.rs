@@ -953,10 +953,23 @@ impl std::fmt::Display for AuthError {
 impl std::error::Error for AuthError {}
 
 impl AuthError {
+    /// The session this device holds no longer exists on the server: ended from another
+    /// device (a sign-out there used to be global), or its account deleted. Nothing this
+    /// device can do with it, the refresh token included, so the caller starts over.
+    pub fn session_gone(&self) -> bool {
+        session_gone(self.status, &self.error_code)
+    }
+
     /// The stable code the panel maps to a sentence in the user's language, if any.
     pub fn ui_code(&self) -> Option<&'static str> {
         classify_auth_error(self.status, &self.error_code, &self.msg)
     }
+}
+
+/// Pure half of [`AuthError::session_gone`], so it is tested.
+pub fn session_gone(status: u16, error_code: &str) -> bool {
+    matches!(status, 401 | 403 | 404)
+        && matches!(error_code, "session_not_found" | "user_not_found")
 }
 
 /// GoTrue's failures that the sign-in screen words itself. Pure, so the matching is
@@ -1114,7 +1127,11 @@ pub async fn verify_email_otp(
 /// Revoke the current session server-side (best-effort).
 pub async fn sign_out(supabase_url: &str, anon_key: &str, access_token: &str) -> Result<()> {
     let client = Client::new();
-    let url = format!("{}/auth/v1/logout", supabase_url);
+    // `scope=local`: this device only. GoTrue's default is `global`, which ended the
+    // account's session on every other computer too: signing out of the installed app
+    // left a dev build on the same account answering 403 `session_not_found` to every
+    // call (2026-12-16, read off the auth logs).
+    let url = format!("{}/auth/v1/logout?scope=local", supabase_url);
     let resp = client
         .post(&url)
         .header("apikey", anon_key)
@@ -1142,7 +1159,7 @@ pub async fn get_account_info(
         .send()
         .await?;
     if !resp.status().is_success() {
-        bail!("get_account_info failed ({})", resp.status());
+        return Err(auth_error(resp).await.into());
     }
     let body: serde_json::Value = resp.json().await?;
     let email = body["email"]
@@ -1291,6 +1308,19 @@ pub fn migrate_session_to_vault(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::classify_auth_error as c;
+
+    /// The 403 production gave a device whose session was ended from another computer
+    /// (2026-12-16 auth logs: `session_not_found`, "Session not found") is a dead session;
+    /// a wrong code or a rate limit is not.
+    #[test]
+    fn a_session_ended_elsewhere_is_told_from_other_failures() {
+        assert!(super::session_gone(403, "session_not_found"));
+        assert!(super::session_gone(404, "user_not_found"));
+        assert!(!super::session_gone(403, "otp_expired"));
+        assert!(!super::session_gone(429, "over_request_rate_limit"));
+        assert!(!super::session_gone(500, "session_not_found"));
+        assert_eq!(c(403, "session_not_found", "Session not found"), None);
+    }
 
     /// GoTrue's answers as production gives them (the otp_disabled one was read off
     /// production on 2026-12-15; the rest are GoTrue's documented error codes).

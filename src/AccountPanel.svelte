@@ -262,6 +262,7 @@
       {acctBusy ? t("acct.verifying") : codeKind === "sign_in" ? t("acct.signIn") : t("acct.verifyFinish")}
     </button>
   </div>
+  <p class="setting-hint" style="margin-top: 8px;">{t("acct.codeHelp")}</p>
   <div class="acct-links">
     <button class="legal-link" onclick={acctResend} disabled={acctBusy}>{t("acct.resendCode")}</button>
     <button class="legal-link" onclick={() => { resetAcctFields(); account.view = "signin"; }}>{t("acct.otherEmail")}</button>

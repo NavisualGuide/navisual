@@ -46,6 +46,7 @@ export const zhHans: Partial<Record<MessageKey, string>> = {
   "acct.verifying": "正在验证…",
   "acct.verifyFinish": "验证并完成",
   "acct.resendCode": "重新发送验证码",
+  "acct.codeHelp": "没收到邮件？可能要等一两分钟。也看看垃圾邮件文件夹，再点“重新发送验证码”。",
   "acct.otherEmail": "换一个邮箱",
   "acct.signedOutNote": "已退出登录 —— 你回到了免费档。",
   "acct.signedOutNoteByok": "已退出登录。",

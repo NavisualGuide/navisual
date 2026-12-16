@@ -49,6 +49,7 @@ export const en = {
   "acct.verifying": "Verifying…",
   "acct.verifyFinish": "Verify & finish",
   "acct.resendCode": "Resend code",
+  "acct.codeHelp": "No email? It can take a minute or two. Look in your spam or junk folder, then press Resend code.",
   "acct.otherEmail": "Use a different email",
   "acct.signedOutNote": "Signed out \u2014 you're back on the free tier.",
   "acct.signedOutNoteByok": "Signed out.",
