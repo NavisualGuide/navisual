@@ -6,7 +6,8 @@
   import { trial, submit, newTask, next, wrong, share, shareWholeScreen, stopSharing, speakAgain, currentStep, frame, shotUrl } from './trial.svelte';
   import { downloadClick } from './relay';
   import Register from './Register.svelte';
-  import { offerLive } from './signup.svelte';
+  import { offerLive, reg } from './signup.svelte';
+  import { PROMO } from './config';
   import { drawZoom } from './screen';
   import { t, siteUrl, downloadLabel } from './i18n';
   import { FISH } from './fish';
@@ -19,6 +20,9 @@
   let dwelling = $state(false);
   /** Showing the whole picture the AI got, in place of the zoom. */
   let whole = $state(false);
+  // The registration offer while steps go on (web-trial-plan.md 8.5): one line, opened only by
+  // the user, so the steps keep the window. The page may be minimized, so it is offered here too.
+  let regOpen = $state(false);
   let dwellTimer: ReturnType<typeof setTimeout> | null = null;
 
   const step = $derived(trial.steps[trial.idx]);
@@ -191,6 +195,14 @@
           <button class="action icon" disabled={!step} onclick={speakAgain} title={t('speak')} aria-label={t('speak')}>🔊</button>
         </div>
         <p class="hint">{t('dwellHint')}</p>
+      {/if}
+      {#if trial.sharing && trial.shown > 0 && offerLive() && (reg.step !== 'done' || regOpen)}
+        {#if regOpen}
+          <section class="card"><Register compact /></section>
+          <button class="link" onclick={() => (regOpen = false)}>{t('regHide')}</button>
+        {:else}
+          <button class="link" onclick={() => (regOpen = true)}>🎁 {t('regTitle', { coins: PROMO.coins })}</button>
+        {/if}
       {/if}
       <p class="foot">
         <a href={siteUrl('/')} target="_blank" rel="noopener" onclick={() => downloadClick('window')}>{downloadLabel()}</a>

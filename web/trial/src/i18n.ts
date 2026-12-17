@@ -119,6 +119,7 @@ const en = {
   regAnd: 'and',
   regPrivacy: 'Privacy Policy',
   regEnd: '.',
+  regHide: 'Hide',
 } as const;
 
 export type Key = keyof typeof en;
@@ -225,6 +226,7 @@ const zh: Record<Key, string> = {
   regAnd: '和',
   regPrivacy: '隐私政策',
   regEnd: '。',
+  regHide: '收起',
 };
 
 export type Lang = 'en' | 'zh';
