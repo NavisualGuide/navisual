@@ -24,6 +24,8 @@ export interface BalanceInfo {
   promo_coins_granted?: number;
   /** The live signup offer, or null when no campaign is running. */
   promo_offer?: { coins: number; ends_at: string | null } | null;
+  /** Ever bought coins; null/absent when the relay did not say. */
+  purchased?: boolean | null;
 }
 
 /** 1 coin = $0.005 = 5,000 µ$ — fixed forever (S.2 coin model). */
@@ -86,6 +88,8 @@ class Billing {
    * lying the moment it was -- in front of exactly the people being asked to sign up.
    */
   promoOffer = $state<{ coins: number; ends_at: string | null } | null>(null);
+  /** Ever bought coins, as the relay last said; null = unknown (the low-coins banner waits). */
+  purchased = $state<boolean | null>(null);
   /**
    * Coins a promo grant just added, for a one-time confirmation. The relay reports this
    * on the single response that granted, so it is latched here rather than mirrored:
@@ -126,6 +130,7 @@ class Billing {
     // is latched, because it is reported once and losing it loses the only moment the
     // user is told the coins arrived.
     this.promoOffer = bal.promo_offer ?? null;
+    this.purchased = bal.purchased ?? null;
     if ((bal.promo_coins_granted ?? 0) > 0) {
       this.promoJustGranted = bal.promo_coins_granted!;
     }

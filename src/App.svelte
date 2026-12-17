@@ -1230,6 +1230,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   // does not pause Autopilot, since nothing is about to run out.
   const FREE_EARLY_LEFT = 25;
   const EARLY_OFFER_KEY = "navisual.earlySignupOfferShown";
+  // Paid coins, the same way (founder, 2026-12-16): with this many requests or fewer left at
+  // the chosen tier, a banner says how many, with Buy coins and Contact us, and Autopilot stands
+  // down. Only for an account that never bought coins (coins from a promotion or a comp; the
+  // relay says `purchased`, and unknown shows nothing). Once per crossing: a top-up that lifts
+  // the balance above it arms it again.
+  const COINS_LOW = 5;
+  let coinsLowOffer = $state(false);
+  let coinsLowLeft = $state(0);
+  let coinsLowSeen = false;
   // What to run again once the user has fixed the scope. The three callers fail in
   // different ways -- a fresh task, an advance, a correction -- and re-running the wrong
   // one is worse than not re-running at all, so each hands in its own closure.
@@ -4366,6 +4375,23 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     );
   }
 
+  // The low-coins banner's Contact us: the same mailbox as Send feedback, with what we need
+  // to answer (version, tier, balance) prefilled under the user's own words.
+  function openContactEmail() {
+    const subject = `Navisual coins (v${appVersion})`;
+    const body = [
+      "",
+      "",
+      "—",
+      `App version: v${appVersion}`,
+      `Tier: ${settingsForm.managed_tier}`,
+      `Coins: ${billing.coins ?? "?"}`,
+    ].join("\n");
+    openUrl(
+      `mailto:feedback@navisualguide.com?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`,
+    );
+  }
+
   // Textarea submit: while the Wrong picker is open, a typed message is itself a
   // "wrong" report (logged as wrong_other) rather than a normal follow-up.
   function submitTask() {
@@ -4773,6 +4799,22 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     });
     listen<number>("coin_balance_update", (event) => {
       billing.applyCoinBalance(event.payload);
+      const price = TIER_COINS[settingsForm.managed_tier] ?? 0;
+      if (event.payload > 0 && price > 0 && settingsForm.api_provider === "managed" && billing.purchased === false) {
+        const left = Math.floor(event.payload / MICRO_PER_COIN / price);
+        if (left <= COINS_LOW && !coinsLowSeen) {
+          coinsLowSeen = true;
+          coinsLowLeft = left;
+          coinsLowOffer = true;
+          pauseAutopilot(t("msg.autopilotPausedCoinsLow", { n: left }));
+          invoke("log_update", { line: `[billing] coins low: ${left} request(s) left at ${settingsForm.managed_tier}` }).catch(() => {});
+        } else if (left > COINS_LOW) {
+          coinsLowSeen = false;
+          coinsLowOffer = false;
+        } else {
+          coinsLowLeft = left;
+        }
+      }
       // Balance just hit zero on a paid account — the modal's copy must say
       // "not enough coins", not the default "free trial used" (audit F6: this
       // used to open the modal without setting the reason, showing whichever
@@ -5818,6 +5860,21 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 
     <!-- Before the wall, not at it: the exhausted modal arrives mid-task, when the user has
          a problem half solved and is least able to stop and read it. -->
+    {#if coinsLowOffer && settingsForm.api_provider === "managed" && billing.purchased === false && (billing.coinBalanceMicro ?? 0) > 0}
+      <div class="stale-banner notarget-banner" role="status">
+        <span class="stale-icon">🪙</span>
+        <span class="stale-text">
+          {coinsLowLeft > 0
+            ? t("panel.coinsLow", { n: coinsLowLeft, tier: tierLabel(settingsForm.managed_tier), coins: fmtNum(billing.coins ?? 0) })
+            : t("panel.coinsLowNone", { tier: tierLabel(settingsForm.managed_tier), coins: fmtNum(billing.coins ?? 0) })}
+        </span>
+        <button class="stale-dismiss" onclick={() => { coinsLowOffer = false; }} title={t("panel.dismiss")}>✕</button>
+        <div class="notarget-actions">
+          <button class="stale-action" onclick={() => { coinsLowOffer = false; openSettings("account"); }}>{t("panel.buyCoins")}</button>
+          <button class="stale-action" onclick={() => { coinsLowOffer = false; openContactEmail(); }}>{t("panel.contactUs")}</button>
+        </div>
+      </div>
+    {/if}
     {#if freeLowOffer && billing.tier === "free" && settingsForm.api_provider === "managed" && (billing.freeRemaining ?? 0) > 0}
       <div class="stale-banner notarget-banner" role="status">
         <span class="stale-icon">🎁</span>

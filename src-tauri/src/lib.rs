@@ -9522,7 +9522,7 @@ async fn get_balance(state: State<'_, AppState>) -> Result<server::BalanceRespon
     // The decision itself is the relay's, so this reports what came back rather than why:
     // the offer that was advertised, and the grant if there was one.
     log::info!(
-        "[promo] balance: tier={} offer={} granted={}",
+        "[promo] balance: tier={} offer={} granted={} purchased={:?}",
         balance.tier,
         balance
             .promo_offer
@@ -9530,6 +9530,7 @@ async fn get_balance(state: State<'_, AppState>) -> Result<server::BalanceRespon
             .map(|o| format!("{} coins", o.coins))
             .unwrap_or_else(|| "none live".to_string()),
         balance.promo_coins_granted,
+        balance.purchased,
     );
     Ok(balance)
 }

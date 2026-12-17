@@ -44,6 +44,11 @@ pub struct BalanceResponse {
     /// time it changed.
     #[serde(default)]
     pub promo_offer: Option<PromoOffer>,
+    /// The account has bought coins at least once (relay, from 2026-12-16). `None` from an
+    /// older relay or a failed check: the panel's low-coins banner, which is only for those
+    /// who never bought, then stays hidden.
+    #[serde(default)]
+    pub purchased: Option<bool>,
 }
 
 /// A live signup promotion, exactly as the relay reports it.
