@@ -88,7 +88,7 @@ class Billing {
    * lying the moment it was -- in front of exactly the people being asked to sign up.
    */
   promoOffer = $state<{ coins: number; ends_at: string | null } | null>(null);
-  /** Ever bought coins, as the relay last said; null = unknown (the low-coins banner waits). */
+  /** Ever bought coins, as the relay last said; null = unknown (no Contact us on the low-coins banner). */
   purchased = $state<boolean | null>(null);
   /**
    * Coins a promo grant just added, for a one-time confirmation. The relay reports this

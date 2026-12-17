@@ -1232,9 +1232,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
   const EARLY_OFFER_KEY = "navisual.earlySignupOfferShown";
   // Paid coins, the same way (founder, 2026-12-16): with this many requests or fewer left at
   // the chosen tier, a banner says how many, with Buy coins and Contact us, and Autopilot stands
-  // down. Only for an account that never bought coins (coins from a promotion or a comp; the
-  // relay says `purchased`, and unknown shows nothing). Once per crossing: a top-up that lifts
-  // the balance above it arms it again.
+  // down. Everyone gets Buy coins; Contact us only an account that never bought coins (coins
+  // from a promotion or a comp; the relay says `purchased`, and unknown leaves it out) -- the
+  // founder, 2026-12-16. Once per crossing: a top-up that lifts the balance above it arms it
+  // again.
   const COINS_LOW = 5;
   let coinsLowOffer = $state(false);
   let coinsLowLeft = $state(0);
@@ -4800,7 +4801,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
     listen<number>("coin_balance_update", (event) => {
       billing.applyCoinBalance(event.payload);
       const price = TIER_COINS[settingsForm.managed_tier] ?? 0;
-      if (event.payload > 0 && price > 0 && settingsForm.api_provider === "managed" && billing.purchased === false) {
+      if (event.payload > 0 && price > 0 && settingsForm.api_provider === "managed") {
         const left = Math.floor(event.payload / MICRO_PER_COIN / price);
         if (left <= COINS_LOW && !coinsLowSeen) {
           coinsLowSeen = true;
@@ -5860,7 +5861,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 
     <!-- Before the wall, not at it: the exhausted modal arrives mid-task, when the user has
          a problem half solved and is least able to stop and read it. -->
-    {#if coinsLowOffer && settingsForm.api_provider === "managed" && billing.purchased === false && (billing.coinBalanceMicro ?? 0) > 0}
+    {#if coinsLowOffer && settingsForm.api_provider === "managed" && (billing.coinBalanceMicro ?? 0) > 0}
       <div class="stale-banner notarget-banner" role="status">
         <span class="stale-icon">🪙</span>
         <span class="stale-text">
@@ -5871,7 +5872,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
         <button class="stale-dismiss" onclick={() => { coinsLowOffer = false; }} title={t("panel.dismiss")}>✕</button>
         <div class="notarget-actions">
           <button class="stale-action" onclick={() => { coinsLowOffer = false; openSettings("account"); }}>{t("panel.buyCoins")}</button>
-          <button class="stale-action" onclick={() => { coinsLowOffer = false; openContactEmail(); }}>{t("panel.contactUs")}</button>
+          {#if billing.purchased === false}
+            <button class="stale-action" onclick={() => { coinsLowOffer = false; openContactEmail(); }}>{t("panel.contactUs")}</button>
+          {/if}
         </div>
       </div>
     {/if}

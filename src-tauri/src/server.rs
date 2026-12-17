@@ -45,8 +45,8 @@ pub struct BalanceResponse {
     #[serde(default)]
     pub promo_offer: Option<PromoOffer>,
     /// The account has bought coins at least once (relay, from 2026-12-16). `None` from an
-    /// older relay or a failed check: the panel's low-coins banner, which is only for those
-    /// who never bought, then stays hidden.
+    /// older relay or a failed check: the panel's low-coins banner then leaves out Contact us,
+    /// which is only for those who never bought.
     #[serde(default)]
     pub purchased: Option<bool>,
 }
